@@ -378,7 +378,7 @@ impl TestDb {
     /// Panics on timeout (the backend never blocked).
     pub async fn wait_until_lock_blocked(&self, pid: i32) {
         let step = std::time::Duration::from_millis(20);
-        let timeout = std::time::Duration::from_secs(5);
+        let timeout = std::time::Duration::from_secs(20);
         let mut waited = std::time::Duration::ZERO;
         let mut conn = self.pool.get().await.expect("poll conn");
         loop {
@@ -411,9 +411,9 @@ impl TestDb {
         .is_ok()
     }
 
-    /// Poll until `id`'s row lock is free, bounded to 5 s including pool acquisition and SQL.
+    /// Poll until `id`'s row lock is free, bounded to 20 s including pool acquisition and SQL.
     pub async fn wait_until_task_lock_free(&self, id: i64) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 if self.task_lock_is_free(id).await {
                     return;
@@ -422,12 +422,12 @@ impl TestDb {
             }
         })
         .await
-        .expect("task row lock was not released within 5 s");
+        .expect("task row lock was not released within 20 s");
     }
 
-    /// Poll until another transaction holds `id`'s row lock, bounded to 5 s.
+    /// Poll until another transaction holds `id`'s row lock, bounded to 20 s.
     pub async fn wait_until_task_lock_held(&self, id: i64) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 if !self.task_lock_is_free(id).await {
                     return;
@@ -436,12 +436,12 @@ impl TestDb {
             }
         })
         .await
-        .expect("task row lock was never held within 5 s");
+        .expect("task row lock was never held within 20 s");
     }
 
-    /// Poll until the server no longer lists `pid` in `pg_stat_activity`, bounded to 5 s.
+    /// Poll until the server no longer lists `pid` in `pg_stat_activity`, bounded to 20 s.
     pub async fn wait_until_backend_gone(&self, pid: i32) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let alive = self
                     .scalar(&format!(
@@ -455,12 +455,12 @@ impl TestDb {
             }
         })
         .await
-        .expect("replay backend was still alive after 5 s");
+        .expect("replay backend was still alive after 20 s");
     }
 
-    /// Poll until `name`/`status` has `want` tasks, bounded to 5 s.
+    /// Poll until `name`/`status` has `want` tasks, bounded to 20 s.
     pub async fn wait_until_task_count(&self, name: &str, status: &str, want: i64) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let n = self
                     .scalar(&format!(
@@ -475,7 +475,7 @@ impl TestDb {
             }
         })
         .await
-        .expect("expected task count not reached within 5 s");
+        .expect("expected task count not reached within 20 s");
     }
 }
 

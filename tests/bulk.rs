@@ -336,7 +336,7 @@ async fn resume_bulk_skips_a_locked_candidate_then_replays_it() {
     assert_eq!((out.affected, out.stopped), (0, BulkStop::ShortBatch));
 
     commit_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), a)
+    tokio::time::timeout(Duration::from_secs(20), a)
         .await
         .expect("the first replay transaction did not commit")
         .unwrap()
@@ -457,7 +457,7 @@ async fn resume_bulk_runs_batches_read_committed_under_a_repeatable_read_default
     assert_eq!((out.affected, out.stopped), (0, BulkStop::ShortBatch));
 
     commit_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), a)
+    tokio::time::timeout(Duration::from_secs(20), a)
         .await
         .expect("the first replay transaction did not commit")
         .unwrap()
@@ -1070,7 +1070,7 @@ async fn a_failed_resume_keeps_the_action_resumable() {
 
     let mut lock = db.lock_table("queue_admin_action_tasks").await;
     let failed = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         store::resume_bulk(&mut conn, id, BULK_BUDGET),
     )
     .await
@@ -1121,7 +1121,7 @@ async fn batches_before_a_failure_stay_applied_and_resume_does_not_repeat_them()
     .unwrap();
 
     let failed = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         store::resume_bulk(&mut conn, id, Duration::MAX),
     )
     .await

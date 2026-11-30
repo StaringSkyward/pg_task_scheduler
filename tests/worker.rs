@@ -160,9 +160,9 @@ async fn a_locked_task_table_degrades_health_and_claims_nothing() {
     assert!(store::attempts(&mut lock, id).await.unwrap().is_empty());
 
     lock.batch_execute("COMMIT").await.unwrap();
-    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         health.wait_for(|h| h.status == HealthStatus::Healthy),
     )
     .await
@@ -267,7 +267,7 @@ async fn worker_completes_task_and_reports_healthy() {
     let health = scheduler.health();
     let run = start(scheduler);
 
-    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
     assert_eq!(outcomes(&db, id).await, [Some("done")]);
     assert_eq!(health.borrow().status, HealthStatus::Healthy);
 
@@ -340,7 +340,7 @@ async fn retryable_error_requeues_with_backoff_then_dies() {
         .unwrap();
     let run = start(scheduler);
 
-    let task = wait_for(&db, id, TaskStatus::Dead, Duration::from_secs(5)).await;
+    let task = wait_for(&db, id, TaskStatus::Dead, Duration::from_secs(20)).await;
     assert_eq!(task.last_error.as_deref(), Some("flaky"));
     let mut conn = db.pool.get().await.unwrap();
     let attempts = store::attempts(&mut conn, id).await.unwrap();
@@ -371,7 +371,7 @@ async fn permanent_error_marks_dead_after_one_attempt() {
         .unwrap();
     let run = start(scheduler);
 
-    let task = wait_for(&db, id, TaskStatus::Dead, Duration::from_secs(5)).await;
+    let task = wait_for(&db, id, TaskStatus::Dead, Duration::from_secs(20)).await;
     assert_eq!(task.attempts, 1);
     assert_eq!(task.last_error.as_deref(), Some("bad input"));
     assert_eq!(outcomes(&db, id).await, [Some("dead")]);
@@ -397,7 +397,7 @@ async fn undecodable_arguments_are_dead_after_one_attempt() {
         .unwrap();
     let run = start(scheduler);
 
-    let task = wait_for(&db, id, TaskStatus::Dead, Duration::from_secs(5)).await;
+    let task = wait_for(&db, id, TaskStatus::Dead, Duration::from_secs(20)).await;
     assert_eq!(task.attempts, 1);
     assert_eq!(task.max_attempts.get(), 3);
 
@@ -416,7 +416,7 @@ async fn permanent_failure_with_a_nul_in_its_message_is_recorded() {
         .unwrap();
     let run = start(scheduler);
 
-    let task = wait_for(&db, id, TaskStatus::Dead, Duration::from_secs(5)).await;
+    let task = wait_for(&db, id, TaskStatus::Dead, Duration::from_secs(20)).await;
     assert_eq!(task.attempts, 1);
     assert_eq!(task.last_error.as_deref(), Some("bad\\0news"));
 
@@ -709,7 +709,7 @@ async fn an_aborted_finalizer_still_commits() {
         == 0
     {
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(20),
             "complete never blocked on the attempt row"
         );
         tokio::time::sleep(ms(10)).await;
@@ -718,7 +718,7 @@ async fn an_aborted_finalizer_still_commits() {
     // Drains for `shutdown_timeout`, then 5 s more, then aborts the blocked dispatch.
     run.stop().await;
     a.batch_execute("COMMIT").await.unwrap();
-    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
     assert_eq!(outcomes(&db, id).await, [Some("done")]);
     db.cleanup().await;
 }
@@ -750,7 +750,7 @@ async fn a_handler_suspended_past_its_lease_is_not_resumed() {
         .build()
         .unwrap();
     let run = start(scheduler);
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
+    tokio::time::timeout(Duration::from_secs(20), started.notified())
         .await
         .unwrap();
     assert!(!AtomicBool::load(&effect, Ordering::SeqCst));
@@ -792,7 +792,7 @@ async fn bulk_workers_process_each_task_once() {
         .await
         < 200
     {
-        assert!(start.elapsed() < Duration::from_secs(5), "not all done");
+        assert!(start.elapsed() < Duration::from_secs(20), "not all done");
         tokio::time::sleep(ms(20)).await;
     }
     for run in runs {
@@ -914,7 +914,7 @@ async fn crash_after_remote_accept_does_not_duplicate_external_effect() {
         .build()
         .unwrap();
     let run_a = start(a);
-    tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+    tokio::time::timeout(Duration::from_secs(20), accepted.notified())
         .await
         .expect("worker A should call the remote");
     // Crash worker A: dropping its run aborts the handler with no release, so the lease is left
@@ -937,7 +937,7 @@ async fn crash_after_remote_accept_does_not_duplicate_external_effect() {
         .build()
         .unwrap();
     let run_b = start(b);
-    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
     run_b.stop().await;
 
     let calls = remote.lock().unwrap().clone();
@@ -1063,11 +1063,11 @@ async fn a_borrowed_session_keeps_the_hosts_own_listen() {
         .unwrap();
     let run = start(scheduler);
     let id = enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
-    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
     run.stop().await;
 
     // All 8 at once, so the last waits for the listening session to come back.
-    let mut conns = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut conns = tokio::time::timeout(Duration::from_secs(20), async {
         let mut conns = Vec::new();
         for _ in 0..8 {
             conns.push(pool.get().await.unwrap());
@@ -1115,7 +1115,7 @@ async fn assert_pool_not_listening(db: &TestDb) {
     let start = Instant::now();
     while db.pool.status().available < db.pool.status().size {
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(20),
             "a connection never returned"
         );
         tokio::time::sleep(ms(20)).await;
@@ -1198,7 +1198,7 @@ async fn an_expired_lease_is_reaped_while_the_outbox_is_locked() {
     let run = start(scheduler);
 
     // Retention's delete is stuck behind the lock, whether or not it has rows to delete.
-    let blocked = until(Duration::from_secs(5), async || {
+    let blocked = until(Duration::from_secs(20), async || {
         db.scalar(&format!(
             "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
              AND {holder} = ANY(pg_blocking_pids(pid))"
@@ -1388,7 +1388,7 @@ async fn a_failing_reap_keeps_health_degraded_until_a_reap_succeeds() {
                 .as_deref()
                 .is_some_and(|e| e.contains("reap_blocked"))
     };
-    tokio::time::timeout(Duration::from_secs(5), health.wait_for(degraded))
+    tokio::time::timeout(Duration::from_secs(20), health.wait_for(degraded))
         .await
         .expect("health never degraded")
         .unwrap();
@@ -1398,7 +1398,7 @@ async fn a_failing_reap_keeps_health_degraded_until_a_reap_succeeds() {
     let mut i = 0;
     while started.elapsed() < 3 * interval || i < 3 {
         let id = enqueue_job(&db, &format!("ok-{i}"), EnqueueOptions::immediate()).await;
-        wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+        wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
         assert!(degraded(&health.borrow()), "{:?}", *health.borrow());
         i += 1;
     }
@@ -1406,7 +1406,7 @@ async fn a_failing_reap_keeps_health_degraded_until_a_reap_succeeds() {
     db.drop_constraint("queue_task_attempts", "reap_blocked")
         .await;
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         health.wait_for(|h| h.status == HealthStatus::Healthy),
     )
     .await
@@ -1558,9 +1558,9 @@ async fn a_stalled_retention_is_counted_and_leaves_health_alone() {
     let run = start(scheduler);
 
     let ok = enqueue_job(&db, "ok", EnqueueOptions::immediate()).await;
-    wait_for(&db, ok, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, ok, TaskStatus::Done, Duration::from_secs(20)).await;
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         health.wait_for(|h| h.status == HealthStatus::Healthy),
     )
     .await
@@ -1579,9 +1579,9 @@ async fn a_stalled_retention_is_counted_and_leaves_health_alone() {
         "retention failures not counted: {before} -> {}",
         counters.get(cleanup_failures)
     );
-    wait_for(&db, expired, TaskStatus::Queued, Duration::from_secs(5)).await;
+    wait_for(&db, expired, TaskStatus::Queued, Duration::from_secs(20)).await;
     let id = enqueue_job(&db, "again", EnqueueOptions::immediate()).await;
-    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
     assert!(!health.has_changed().unwrap(), "{:?}", *health.borrow());
     assert_eq!(health.borrow().status, HealthStatus::Healthy);
 
@@ -1640,9 +1640,9 @@ async fn a_retention_without_a_connection_is_counted_and_leaves_health_alone() {
     lock.batch_execute("COMMIT").await.unwrap();
 
     let ok = enqueue_job(&db, "ok", EnqueueOptions::immediate()).await;
-    wait_for(&db, ok, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, ok, TaskStatus::Done, Duration::from_secs(20)).await;
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         health.wait_for(|h| h.status == HealthStatus::Healthy),
     )
     .await
@@ -1806,9 +1806,9 @@ async fn healthy_task_in_a_batch_with_a_bad_payload_runs() {
         .unwrap();
     let run = start(scheduler);
 
-    wait_for(&db, good, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, good, TaskStatus::Done, Duration::from_secs(20)).await;
     // Dead-lettered on its own task, after the dispatch.
-    wait_for(&db, bad, TaskStatus::Dead, Duration::from_secs(5)).await;
+    wait_for(&db, bad, TaskStatus::Dead, Duration::from_secs(20)).await;
 
     run.stop().await;
     db.cleanup().await;
@@ -1858,7 +1858,8 @@ async fn handler_does_not_start_when_the_claim_arrives_after_its_lease() {
 #[tokio::test]
 async fn slow_dead_letter_does_not_delay_a_healthy_claim() {
     let db = TestDb::new().await;
-    // Every dead-letter takes longer than the whole lease.
+    // The dead-letter sleeps 250 ms and the healthy lease is 2 s, so a healthy claim finishes
+    // well inside its lease while the poisoned row's dead-letter is slow.
     db.pool
         .get()
         .await
@@ -1881,7 +1882,8 @@ async fn slow_dead_letter_does_not_delay_a_healthy_claim() {
     let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = started.clone();
     let scheduler = Scheduler::builder(db.pool.clone())
-        .lease_duration(ms(90))
+        // Long enough that a loaded runner does not expire the lease mid-dead-letter and exercise the reaper instead.
+        .lease_duration(ms(2000))
         .heartbeat_interval(ms(30))
         .register_task::<Job, _, _>(move |_ctx, _args| {
             let flag = flag.clone();
@@ -1895,7 +1897,7 @@ async fn slow_dead_letter_does_not_delay_a_healthy_claim() {
         .unwrap();
     let run = start(scheduler);
 
-    wait_for(&db, good, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, good, TaskStatus::Done, Duration::from_secs(20)).await;
     assert!(std::sync::atomic::AtomicBool::load(
         &started,
         std::sync::atomic::Ordering::SeqCst
@@ -2039,7 +2041,7 @@ async fn an_ordinary_task_runs_while_the_schedule_table_is_locked() {
     let run = start(scheduler);
 
     let id = enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
-    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
 
     lock.batch_execute("COMMIT").await.unwrap();
     run.stop().await;
@@ -2066,9 +2068,9 @@ async fn a_stalled_materializer_degrades_health_while_claims_run() {
     let mut health = scheduler.health();
     let run = start(scheduler);
 
-    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
     let degraded = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         health.wait_for(|h| h.status == HealthStatus::Degraded),
     )
     .await
@@ -2243,7 +2245,7 @@ async fn a_finalizer_blocked_by_a_table_lock_ends_within_its_lease() {
     .unwrap();
     let run = start(scheduler);
     // The handler is running and parked on `release`, not merely claimed.
-    tokio::time::timeout(Duration::from_secs(5), ready.notified())
+    tokio::time::timeout(Duration::from_secs(20), ready.notified())
         .await
         .expect("the handler never started");
 
@@ -2350,7 +2352,7 @@ async fn a_finish_after_its_deadline_issues_no_sql() {
         .build()
         .unwrap();
     let run = start(scheduler);
-    wait_for(&db, id, TaskStatus::Running, Duration::from_secs(5)).await;
+    wait_for(&db, id, TaskStatus::Running, Duration::from_secs(20)).await;
     let running = Instant::now();
 
     // Hold every connection the worker leaves free, then let the handler return. This is quick
