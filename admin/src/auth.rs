@@ -240,12 +240,14 @@ mod tests {
     use std::sync::atomic::Ordering::SeqCst;
     use std::time::Duration;
 
+    use uuid::Uuid;
+
     use super::*;
 
     fn user(name: &str) -> BasicUser {
         BasicUser {
             name: name.into(),
-            password_hash: hash_password("x"),
+            password_hash: hash_password(&Uuid::new_v4().to_string()),
         }
     }
 

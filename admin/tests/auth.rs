@@ -21,6 +21,7 @@ use pg_task_scheduler_admin::auth::with_basic_auth;
 use pg_task_scheduler_admin::auth::with_trusted_header;
 use pg_task_scheduler_admin::router;
 use tower::ServiceExt; // for `oneshot`
+use uuid::Uuid;
 
 struct AdminTask;
 
@@ -148,7 +149,7 @@ async fn responses_forbid_framing() {
             bare(),
             vec![BasicUser {
                 name: "alice".into(),
-                password_hash: hash_password("s3cret"),
+                password_hash: hash_password(&Uuid::new_v4().to_string()),
             }],
         )
         .unwrap(),
@@ -186,9 +187,10 @@ fn basic(user: &str, password: &str) -> String {
 async fn basic_auth_accepts_valid_rejects_invalid() {
     let db = TestDb::new().await;
     let id = enqueue_one(&db).await;
+    let password = Uuid::new_v4().to_string();
     let users = vec![BasicUser {
         name: "alice".into(),
-        password_hash: hash_password("s3cret"),
+        password_hash: hash_password(&password),
     }];
     let app = with_basic_auth(router(db.pool.clone(), AdminConfig::default()), users).unwrap();
     let uri = format!("/api/tasks/{id}");
@@ -197,16 +199,16 @@ async fn basic_auth_accepts_valid_rejects_invalid() {
         &app,
         Method::GET,
         &uri,
-        &[("authorization", &basic("alice", "s3cret"))],
+        &[("authorization", &basic("alice", &password))],
     )
     .await;
     assert_eq!(ok.status(), StatusCode::OK);
 
     for bad in [
-        vec![("authorization", basic("alice", "wrong"))],
-        vec![("authorization", basic("mallory", "s3cret"))],
+        vec![("authorization", basic("alice", &Uuid::new_v4().to_string()))],
+        vec![("authorization", basic("mallory", &password))],
         // A NUL in the decoded name can never match a configured operator.
-        vec![("authorization", basic("ops\0x", "s3cret"))],
+        vec![("authorization", basic("ops\0x", &password))],
         vec![("authorization", "Basic not-base64!".to_owned())],
         vec![("authorization", "Bearer abc".to_owned())],
         vec![],
@@ -222,7 +224,7 @@ async fn basic_auth_accepts_valid_rejects_invalid() {
     }
 
     // Config errors: a hash that does not parse, or is not argon2id.
-    let argon2i = hash_password("s3cret").replacen("$argon2id$", "$argon2i$", 1);
+    let argon2i = hash_password(&password).replacen("$argon2id$", "$argon2i$", 1);
     for hash in ["not a hash".to_owned(), argon2i] {
         let users = vec![BasicUser {
             name: "bob".into(),
@@ -378,7 +380,7 @@ async fn csrf_requires_fetch_metadata_or_exact_public_origin() {
 
 #[test]
 fn an_unsupported_argon2_version_fails_at_load() {
-    let password_hash = hash_password("x").replacen("v=19", "v=99", 1);
+    let password_hash = hash_password(&Uuid::new_v4().to_string()).replacen("v=19", "v=99", 1);
     let result = with_basic_auth(
         Router::new(),
         vec![BasicUser {
@@ -403,7 +405,7 @@ fn an_incomplete_argon2_hash_fails_at_load() {
 
 #[test]
 fn a_hash_missing_only_its_output_fails_at_load() {
-    let complete = hash_password("x");
+    let complete = hash_password(&Uuid::new_v4().to_string());
     let password_hash = complete.rsplit_once('$').unwrap().0.to_owned();
     let result = with_basic_auth(
         Router::new(),
@@ -421,7 +423,7 @@ fn a_valid_hash_still_loads() {
         Router::new(),
         vec![BasicUser {
             name: "alice".into(),
-            password_hash: hash_password("x"),
+            password_hash: hash_password(&Uuid::new_v4().to_string()),
         }],
     );
     assert!(result.is_ok());
@@ -433,7 +435,7 @@ fn with_basic_auth_rejects_a_nul_name() {
         Router::new(),
         vec![BasicUser {
             name: "ops\0x".into(),
-            password_hash: hash_password("x"),
+            password_hash: hash_password(&Uuid::new_v4().to_string()),
         }],
     );
     assert!(matches!(result, Err(AuthConfigError::InvalidUser { ref user }) if user == "ops\0x"));
