@@ -14,21 +14,70 @@ concurrency:
 env:
   DATABASE_URL: postgres://postgres:password@localhost:5432/pg_scheduler_test
 
+permissions:
+  contents: read
+
 jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.88
+      - name: Cache cargo
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-msrv-${{ hashFiles('**/Cargo.lock') }}
+      - name: Check on the MSRV
+        run: cargo +1.88 check --workspace --all-features --locked
+
+  consumer:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: pg_scheduler_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.88
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev postgresql-client
+      - name: Package the core crate
+        run: cargo +1.88 package -p pg_task_scheduler --locked
+      - name: Build and run the README consumer
+        run: bash .github/consumer/run.sh
+
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['14', '18']
 
     steps:
       - uses: actions/checkout@v6
 
-      - name: Start PostgreSQL with SSL
+      - name: Start PostgreSQL ${{ matrix.postgres }}
         run: |
           docker run -d --name postgres \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=password \
             -e POSTGRES_DB=pg_scheduler_test \
             -p 5432:5432 \
-            postgres:13
+            postgres:${{ matrix.postgres }}
           until docker exec postgres pg_isready -U postgres; do sleep 1; done
 
       - name: Install system dependencies

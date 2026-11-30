@@ -4,10 +4,10 @@
 use diesel::QueryableByName;
 use diesel::sql_query;
 use diesel::sql_types::BigInt;
+use diesel::sql_types::Bool;
 use diesel::sql_types::Int4;
 use diesel::sql_types::Nullable;
 use diesel::sql_types::Text;
-use diesel::sql_types::Timestamptz;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 
@@ -36,8 +36,10 @@ pub struct OutboxRow {
     pub topic: String,
     #[diesel(sql_type = Nullable<BigInt>)]
     pub order_id: Option<i64>,
-    #[diesel(sql_type = Nullable<Timestamptz>)]
-    pub published_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[diesel(sql_type = Bool)]
+    pub published: bool,
+    #[diesel(sql_type = Bool)]
+    pub rejected: bool,
 }
 
 #[derive(QueryableByName)]
@@ -67,8 +69,11 @@ pub async fn load(conn: &mut AsyncPgConnection) -> Result<Panel, diesel::result:
     .load::<OrderRow>(conn)
     .await?;
     let outbox = sql_query(
-        "SELECT topic, (payload->>'order_id')::bigint AS order_id, published_at
-         FROM queue_outbox ORDER BY id DESC LIMIT 10",
+        "SELECT o.topic, CASE WHEN o.payload->>'order_id' ~ '^[0-9]{1,18}$' THEN (o.payload->>'order_id')::bigint END AS order_id,
+                NOT EXISTS (SELECT 1 FROM queue_outbox_pending p WHERE p.outbox_id = o.id)
+                    AND NOT EXISTS (SELECT 1 FROM outbox_rejected r WHERE r.outbox_id = o.id) AS published,
+                EXISTS (SELECT 1 FROM outbox_rejected r WHERE r.outbox_id = o.id) AS rejected
+         FROM queue_outbox o ORDER BY o.id DESC LIMIT 10",
     )
     .load::<OutboxRow>(conn)
     .await?;

@@ -131,8 +131,14 @@ it was a judgement call made during the work, open to change.
   dependencies need at most 1.86 (Diesel). The workspace was checked with 1.88,
   and failed to build with 1.87.
 - **Expected behaviour:** Cargo reports a clear error on an older toolchain.
-  CI builds only on nightly, so a newer language feature could raise the real
-  minimum without anyone noticing.
+  CI's `msrv` job runs `cargo +1.88 check --workspace --all-features --locked`,
+  so a newer language feature in either crate, or a locked dependency that
+  needs a newer Rust, fails CI. That job only checks: it runs no tests or
+  clippy on 1.88, and does not cover the example app. CI's other cargo builds,
+  clippy runs and tests use the toolchain pinned in `rust-toolchain.toml`
+  (1.100.0), against PostgreSQL 14 and 18; only the format check uses nightly.
+- **Changed by review 02:** no CI job ran on 1.88
+  ([Review decisions, entry 32](ReviewDecisions.md#32-ci-checks-the-minimum-rust-and-postgresql-18)).
 
 ### 11. First release is plain `0.1.0`
 
@@ -147,22 +153,33 @@ it was a judgement call made during the work, open to change.
 - **Source:** call.
 - **Decision:** These notes came out of the READMEs, because no published
   version has ever lacked `0003`:
-  - "Upgrading to `0003`";
+  - how to upgrade to `0003`;
   - behaviour of workers from before `0003`;
-  - `queue_task_replays`;
+  - the replay audit table that `0003` used to replace;
   - the core crate's former `axum` feature.
-- **Expected behaviour:** The upgrade notes stay in git history and in
-  [Admin UI decisions](AdminUI.md).
+
+  Later, review 01 edited `0001`–`0003` in place, so the first release has no
+  schema history at all
+  ([Review decisions, entry 17](ReviewDecisions.md#17-the-migrations-were-edited-in-place)).
+- **Expected behaviour:** The old upgrade notes survive only as history, in git
+  and in section 9 of [Admin UI decisions](AdminUI.md#9-upgrade), which is
+  marked superseded. A database built by an unreleased version must be dropped
+  and recreated; there is no upgrade path from it.
 
 ## Release steps
 
 1. Check that the core crate packages and builds from its packaged sources:
    `cargo publish --dry-run -p pg_task_scheduler`.
-2. Publish it: `cargo publish -p pg_task_scheduler`.
+2. Require CI's `consumer` job to pass on the release commit. It packages the
+   core crate with `--locked`, builds a lockfile-free consumer from the unpacked
+   package on Rust 1.88 using exactly the README's Install dependencies and
+   verbatim Enqueue and Worker samples, then runs its task against PostgreSQL
+   14. The same check is runnable locally with `.github/consumer/run.sh`.
 3. Tag the release and push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
    The README's migrations link and both READMEs' git instructions for the
-   admin crate point at it.
-4. For the next release, bump:
+   admin crate point at it, so they work on release day.
+4. Publish it: `cargo publish -p pg_task_scheduler`.
+5. For the next release, bump:
    - both crates' `version`;
    - the admin crate's `pg_task_scheduler` dependency version;
    - every `v0.1.0` in `README.md` and `admin/README.md`.

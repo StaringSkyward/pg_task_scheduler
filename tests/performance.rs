@@ -14,27 +14,35 @@ struct PlanLine {
 
 #[tokio::test]
 async fn claim_uses_claim_index() {
-    let db = TestDb::new().await;
+    use diesel::pg::data_types::PgInterval;
+    use diesel::sql_types::Array;
+    use diesel::sql_types::BigInt;
+    use diesel::sql_types::Interval;
+    use diesel::sql_types::Text;
+
+    let db = production_shaped_db().await;
     let mut conn = db.pool.get().await.unwrap();
-    conn.batch_execute("SET enable_seqscan = off")
+    conn.batch_execute("ANALYZE queue_task_payloads")
         .await
         .unwrap();
-    let plan = diesel::sql_query(
-        r#"EXPLAIN SELECT id FROM queue_tasks
-           WHERE status = 'queued' AND due_at <= now() AND attempts < max_attempts
-             AND queue = 'default' AND task_name = ANY('{email}')
-             AND NOT EXISTS (SELECT 1 FROM queue_pauses WHERE queue = 'default')
-           ORDER BY priority DESC, due_at, id LIMIT 16"#,
-    )
-    .get_results::<PlanLine>(&mut conn)
-    .await
-    .unwrap()
-    .into_iter()
-    .map(|row| row.line)
-    .collect::<Vec<_>>()
-    .join("\n");
+    let plan = diesel::sql_query(format!("EXPLAIN {}", store::CLAIM))
+        .bind::<Array<Text>, _>(vec!["name1".to_owned()])
+        .bind::<BigInt, _>(16_i64)
+        .bind::<Text, _>("worker")
+        .bind::<Interval, _>(PgInterval::new(0, 0, 30_000_000))
+        .bind::<Text, _>("q1")
+        .get_results::<PlanLine>(&mut conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let candidate = plan.split("CTE claimed").next().unwrap();
     assert!(
-        plan.contains("queue_tasks_claim_idx"),
+        candidate.contains("queue_tasks_claim_idx")
+            && plan.contains("Index Scan using queue_task_payloads_pkey")
+            && !plan.contains("Seq Scan on queue_task_payloads"),
         "unexpected query plan:\n{plan}"
     );
     db.cleanup().await;
@@ -84,35 +92,93 @@ async fn next_due_in_uses_due_index() {
     db.cleanup().await;
 }
 
-/// Published-outbox cleanup reaches eligible rows through an index condition on
-/// `published_at`, so a backlog of old unpublished rows is never walked.
+/// Both outbox cleanup forms take their `LIMIT` window straight off
+/// `queue_outbox_created_idx`, for custom and generic plans. The resume form keeps its cursor
+/// tuple comparison in the index condition even as a generic plan.
 #[tokio::test]
-async fn outbox_cleanup_uses_published_index() {
-    // The query below mirrors CLEANUP_OUTBOX's selection in src/store/maintenance.rs.
+async fn outbox_cleanup_uses_bounded_index_scan() {
     let db = TestDb::new().await;
-    let mut conn = db.pool.get().await.unwrap();
-    conn.batch_execute("SET enable_seqscan = off")
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(
+            "WITH o AS ( \
+                 INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
+                 SELECT 'p' || g, 'e', 'p' || g, 't', '{}', \
+                        now() - interval '9 days' - g * interval '1 second' \
+                 FROM generate_series(1, 5000) AS g RETURNING id \
+             ) INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM o; \
+             INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
+             SELECT 'q' || g, 'e', 'q' || g, 't', '{}', now() - interval '8 days' \
+             FROM generate_series(1, 50) AS g; \
+             ANALYZE queue_outbox; ANALYZE queue_outbox_pending",
+        )
         .await
         .unwrap();
-    let plan = diesel::sql_query(
-        "EXPLAIN SELECT id FROM queue_outbox \
-         WHERE published_at < now() - interval '7 days' \
-         ORDER BY published_at, id LIMIT 1000 FOR UPDATE SKIP LOCKED",
+    let cursor = "now() - interval '9 days' - interval '4000 seconds'";
+    for (sql, args, resume) in [
+        (store::CLEANUP_OUTBOX, "interval '7 days', 1000", false),
+        (
+            store::CLEANUP_OUTBOX_AFTER,
+            &format!("interval '7 days', 1000, {cursor}, 4000"),
+            true,
+        ),
+    ] {
+        let [custom, generic] = custom_and_generic_plans(&db, sql, args).await;
+        for plan in [custom, generic] {
+            let lines: Vec<&str> = plan.lines().collect();
+            let limit = lines.iter().position(|l| l.contains("Limit"));
+            let scan = lines
+                .iter()
+                .position(|l| l.contains("using queue_outbox_created_idx"));
+            let cond = scan.and_then(|s| lines.iter().skip(s).find(|l| l.contains("Index Cond:")));
+            assert!(
+                !plan.contains("Seq Scan on queue_outbox")
+                    && !plan.contains("Seq Scan on queue_outbox_pending")
+                    && plan.contains("queue_outbox_pending_pkey")
+                    && limit.is_some_and(|i| scan.is_some_and(|s| i < s))
+                    && cond
+                        .is_some_and(|c| c.contains("created_at") && (!resume || c.contains("id"))),
+                "unbounded or cursor-free outbox cleanup plan:\n{plan}"
+            );
+        }
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn relay_poll_reads_the_pending_key() {
+    use diesel::sql_types::BigInt;
+
+    const POLL: &str = "SELECT o.id, o.command_key, o.topic, o.payload \
+         FROM queue_outbox_pending p JOIN queue_outbox o ON o.id = p.outbox_id \
+         ORDER BY p.outbox_id LIMIT $1 FOR UPDATE OF p SKIP LOCKED";
+
+    let db = production_shaped_db().await;
+    let mut conn = db.pool.get().await.unwrap();
+    conn.batch_execute(
+        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload) \
+         SELECT 'x' || g, 'effect', 'command' || g, 'orders', '{}'::jsonb \
+         FROM generate_series(1, 20000) g; \
+         INSERT INTO queue_outbox_pending (outbox_id) \
+         SELECT id FROM queue_outbox WHERE id % 100 = 0; \
+         ANALYZE queue_outbox, queue_outbox_pending",
     )
-    .get_results::<PlanLine>(&mut conn)
     .await
-    .unwrap()
-    .into_iter()
-    .map(|row| row.line)
-    .collect::<Vec<_>>()
-    .join("\n");
-    // An ordered Index Scan or a Bitmap Index Scan (the planner's pick on a small table)
-    // both qualify: either way `published_at` bounds the scan.
+    .unwrap();
+    let plan = diesel::sql_query(format!("EXPLAIN {POLL}"))
+        .bind::<BigInt, _>(100_i64)
+        .get_results::<PlanLine>(&mut conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.line)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        plan.contains("queue_outbox_published_idx")
-            && plan
-                .lines()
-                .any(|l| l.contains("Index Cond:") && l.contains("published_at")),
+        plan.contains("queue_outbox_pending_pkey")
+            && !plan.contains("Seq Scan on queue_outbox_pending"),
         "unexpected query plan:\n{plan}"
     );
     db.cleanup().await;
@@ -157,35 +223,59 @@ async fn cleanup_cancelled_uses_terminal_index() {
 /// A bulk replay batch finds dead and cancelled rows by name through the failed-name index.
 #[tokio::test]
 async fn replay_matching_uses_failed_name_index() {
-    use diesel::sql_types::BigInt;
-    use diesel::sql_types::Nullable;
-    use diesel::sql_types::Text;
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
-    conn.batch_execute("SET enable_seqscan = off")
+    // Production-shaped history: 20,000 done rows and a 5,000-row dead tail spread over 50
+    // names. Half the dead rows carry the error we replay; the rest have none, so the exact
+    // filter is selective on the error table too.
+    conn.batch_execute(&common::with_payloads(
+        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+         SELECT 'd' || g, 'name' || (g % 50), 'done', now() - g * interval '1 second' \
+         FROM generate_series(1, 20000) g",
+    ))
+    .await
+    .unwrap();
+    conn.batch_execute(&common::with_payloads(
+        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+         SELECT 'z' || g, 'name' || (g % 50), 'dead', now() - g * interval '1 second' \
+         FROM generate_series(1, 5000) g",
+    ))
+    .await
+    .unwrap();
+    conn.batch_execute(
+        "INSERT INTO queue_task_errors (task_id, last_error) \
+         SELECT id, 'boom' FROM queue_tasks WHERE status = 'dead' AND id % 2 = 0; \
+         ANALYZE queue_tasks; ANALYZE queue_task_errors; ANALYZE queue_admin_action_tasks",
+    )
+    .await
+    .unwrap();
+    let action = store::BulkAction::Replay {
+        error: store::ErrorFilter::Exact("boom".into()),
+    };
+    let filter = store::BulkFilter {
+        task_name: pg_task_scheduler::TaskName::try_from("name2").unwrap(),
+        queue: None,
+    };
+    let action_id = store::start_bulk(&mut conn, &action, &filter, "op", "why")
         .await
         .unwrap();
-    let plan = diesel::sql_query(format!(
-        "EXPLAIN {}",
-        pg_task_scheduler::store::REPLAY_BATCH
-    ))
-    .bind::<Text, _>("a")
-    .bind::<Nullable<Text>, _>(None::<String>)
-    .bind::<Nullable<Text>, _>(None::<String>)
-    .bind::<BigInt, _>(1000_i64)
-    .bind::<BigInt, _>(1_i64)
-    .bind::<BigInt, _>(500_i64)
-    .get_results::<PlanLine>(&mut conn)
-    .await
-    .unwrap()
-    .into_iter()
-    .map(|row| row.line)
-    .collect::<Vec<_>>()
-    .join("\n");
-    assert!(
-        plan.contains("queue_tasks_failed_name_idx") && !plan.contains("Seq Scan on queue_tasks"),
-        "unexpected query plan:\n{plan}"
-    );
+    // $1 task_name, $2 queue, $3 error mode and $4 its text, $5 max_task_id, $6 action id,
+    // $7 batch size. Every name2 dead row has an even id, so all 100 carry 'boom'.
+    let args = format!("'name2', NULL, 'exact', 'boom', 100000, {action_id}, 500");
+    for plan in custom_and_generic_plans(&db, store::REPLAY_BATCH, &args).await {
+        assert!(
+            plan.contains("queue_tasks_failed_name_idx")
+                && plan.contains("queue_task_errors_pkey")
+                && !plan.contains("Seq Scan on queue_tasks")
+                && !plan.contains("Seq Scan on queue_task_errors"),
+            "unexpected query plan:\n{plan}"
+        );
+    }
+    let out = store::resume_bulk(&mut conn, action_id, store::BULK_BUDGET)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.affected, 100);
     db.cleanup().await;
 }
 
@@ -217,64 +307,73 @@ async fn seqscan_off_conn(
 #[tokio::test]
 async fn queued_page_uses_claim_and_due_indexes() {
     use diesel::sql_types::BigInt;
+    use diesel::sql_types::Nullable;
     use diesel::sql_types::Text;
     use diesel::sql_types::Timestamptz;
     let db = TestDb::new().await;
     let mut conn = seqscan_off_conn(&db).await;
-    let now = chrono::Utc::now();
-    let due = diesel::sql_query(format!("EXPLAIN {}", store::QUEUED_DUE))
-        .bind::<Text, _>("default")
-        .bind::<BigInt, _>(5_i64)
-        .bind::<Timestamptz, _>(now)
-        .bind::<BigInt, _>(7_i64)
-        .bind::<BigInt, _>(51_i64)
-        .get_results::<PlanLine>(&mut conn)
-        .await
-        .unwrap();
-    browse_plan(due, "queue_tasks_claim_idx");
-    let future = diesel::sql_query(format!("EXPLAIN {}", store::QUEUED_FUTURE))
-        .bind::<Text, _>("default")
-        .bind::<Timestamptz, _>(now)
-        .bind::<BigInt, _>(7_i64)
-        .bind::<BigInt, _>(51_i64)
-        .get_results::<PlanLine>(&mut conn)
-        .await
-        .unwrap();
-    browse_plan(future, "queue_tasks_due_idx");
+    // A first page (NULL) and a continuation.
+    for after in [None, Some(chrono::Utc::now())] {
+        let due = diesel::sql_query(format!("EXPLAIN {}", store::QUEUED_DUE))
+            .bind::<Text, _>("default")
+            .bind::<BigInt, _>(5_i64)
+            .bind::<Nullable<Timestamptz>, _>(after)
+            .bind::<BigInt, _>(7_i64)
+            .bind::<BigInt, _>(51_i64)
+            .get_results::<PlanLine>(&mut conn)
+            .await
+            .unwrap();
+        browse_plan(due, "queue_tasks_claim_idx");
+        let future = diesel::sql_query(format!("EXPLAIN {}", store::QUEUED_FUTURE))
+            .bind::<Text, _>("default")
+            .bind::<Nullable<Timestamptz>, _>(after)
+            .bind::<BigInt, _>(7_i64)
+            .bind::<BigInt, _>(51_i64)
+            .get_results::<PlanLine>(&mut conn)
+            .await
+            .unwrap();
+        browse_plan(future, "queue_tasks_due_idx");
+    }
     db.cleanup().await;
 }
 
 #[tokio::test]
 async fn running_page_uses_lease_index() {
     use diesel::sql_types::BigInt;
+    use diesel::sql_types::Nullable;
     use diesel::sql_types::Timestamptz;
     let db = TestDb::new().await;
     let mut conn = seqscan_off_conn(&db).await;
-    let plan = diesel::sql_query(format!("EXPLAIN {}", store::RUNNING))
-        .bind::<Timestamptz, _>(chrono::Utc::now())
-        .bind::<BigInt, _>(7_i64)
-        .bind::<BigInt, _>(51_i64)
-        .get_results::<PlanLine>(&mut conn)
-        .await
-        .unwrap();
-    browse_plan(plan, "queue_tasks_expired_lease_idx");
+    for after in [None, Some(chrono::Utc::now())] {
+        let plan = diesel::sql_query(format!("EXPLAIN {}", store::RUNNING))
+            .bind::<Nullable<Timestamptz>, _>(after)
+            .bind::<BigInt, _>(7_i64)
+            .bind::<BigInt, _>(51_i64)
+            .get_results::<PlanLine>(&mut conn)
+            .await
+            .unwrap();
+        browse_plan(plan, "queue_tasks_expired_lease_idx");
+    }
     db.cleanup().await;
 }
 
 #[tokio::test]
 async fn done_page_uses_terminal_index() {
     use diesel::sql_types::BigInt;
+    use diesel::sql_types::Nullable;
     use diesel::sql_types::Timestamptz;
     let db = TestDb::new().await;
     let mut conn = seqscan_off_conn(&db).await;
-    let plan = diesel::sql_query(format!("EXPLAIN {}", store::DONE))
-        .bind::<Timestamptz, _>(chrono::Utc::now())
-        .bind::<BigInt, _>(7_i64)
-        .bind::<BigInt, _>(51_i64)
-        .get_results::<PlanLine>(&mut conn)
-        .await
-        .unwrap();
-    browse_plan(plan, "queue_tasks_terminal_cleanup_idx");
+    for after in [None, Some(chrono::Utc::now())] {
+        let plan = diesel::sql_query(format!("EXPLAIN {}", store::DONE))
+            .bind::<Nullable<Timestamptz>, _>(after)
+            .bind::<BigInt, _>(7_i64)
+            .bind::<BigInt, _>(51_i64)
+            .get_results::<PlanLine>(&mut conn)
+            .await
+            .unwrap();
+        browse_plan(plan, "queue_tasks_terminal_cleanup_idx");
+    }
     db.cleanup().await;
 }
 
@@ -286,16 +385,19 @@ async fn failed_page_uses_failed_index() {
     use diesel::sql_types::Timestamptz;
     let db = TestDb::new().await;
     let mut conn = seqscan_off_conn(&db).await;
-    let plan = diesel::sql_query(format!("EXPLAIN {}", store::FAILED))
-        .bind::<Text, _>("dead")
-        .bind::<Nullable<Text>, _>(Some("boom"))
-        .bind::<Timestamptz, _>(chrono::Utc::now())
-        .bind::<BigInt, _>(7_i64)
-        .bind::<BigInt, _>(51_i64)
-        .get_results::<PlanLine>(&mut conn)
-        .await
-        .unwrap();
-    browse_plan(plan, "queue_tasks_failed_idx");
+    for after in [None, Some(chrono::Utc::now())] {
+        let plan = diesel::sql_query(format!("EXPLAIN {}", store::FAILED))
+            .bind::<Text, _>("dead")
+            .bind::<Text, _>("exact")
+            .bind::<Nullable<Text>, _>(Some("boom"))
+            .bind::<Nullable<Timestamptz>, _>(after)
+            .bind::<BigInt, _>(7_i64)
+            .bind::<BigInt, _>(51_i64)
+            .get_results::<PlanLine>(&mut conn)
+            .await
+            .unwrap();
+        browse_plan(plan, "queue_tasks_failed_idx");
+    }
     db.cleanup().await;
 }
 
@@ -309,26 +411,30 @@ async fn failed_page_by_name_uses_failed_name_index() {
     // With real statistics, the selective task_name wins over the status-only index.
     let mut setup = db.pool.get().await.unwrap();
     setup
-        .batch_execute(
+        .batch_execute(&common::with_payloads(
             "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
              SELECT 'k' || g, 'name' || (g % 50), 'dead', now() - g * interval '1 second' \
-             FROM generate_series(1, 5000) g; ANALYZE queue_tasks",
-        )
+             FROM generate_series(1, 5000) g",
+        ))
         .await
         .unwrap();
+    setup.batch_execute("ANALYZE queue_tasks").await.unwrap();
     drop(setup);
     let mut conn = seqscan_off_conn(&db).await;
-    let plan = diesel::sql_query(format!("EXPLAIN {}", store::FAILED_BY_NAME))
-        .bind::<Text, _>("dead")
-        .bind::<Nullable<Text>, _>(None::<&str>)
-        .bind::<Timestamptz, _>(chrono::Utc::now())
-        .bind::<BigInt, _>(7_i64)
-        .bind::<BigInt, _>(51_i64)
-        .bind::<Text, _>("email")
-        .get_results::<PlanLine>(&mut conn)
-        .await
-        .unwrap();
-    browse_plan(plan, "queue_tasks_failed_name_idx");
+    for after in [None, Some(chrono::Utc::now())] {
+        let plan = diesel::sql_query(format!("EXPLAIN {}", store::FAILED_BY_NAME))
+            .bind::<Text, _>("dead")
+            .bind::<Text, _>("any")
+            .bind::<Nullable<Text>, _>(None::<&str>)
+            .bind::<Nullable<Timestamptz>, _>(after)
+            .bind::<BigInt, _>(7_i64)
+            .bind::<BigInt, _>(51_i64)
+            .bind::<Text, _>("email")
+            .get_results::<PlanLine>(&mut conn)
+            .await
+            .unwrap();
+        browse_plan(plan, "queue_tasks_failed_name_idx");
+    }
     db.cleanup().await;
 }
 
@@ -473,18 +579,26 @@ async fn overview_no_handler_probe_is_a_limited_due_index_scan() {
 async fn production_shaped_db() -> TestDb {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
-    conn.batch_execute(
+    for insert in [
         "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
          SELECT 'x' || g, 'name' || (g % 50), 'done', now() - g * interval '1 second' \
-         FROM generate_series(1, 20000) g; \
-         INSERT INTO queue_tasks (task_key, task_name, queue) \
-         SELECT 'q' || g, 'name' || (g % 50), 'q' || (g % 5) FROM generate_series(1, 200) g; \
-         INSERT INTO queue_tasks (task_key, task_name, status, locked_by, locked_until) \
-         SELECT 'r' || g, 'name' || (g % 50), 'running', 'w', now() + interval '1 minute' \
-         FROM generate_series(1, 20) g; \
-         INSERT INTO queue_tasks (task_key, task_name, status, completed_at, last_error) \
-         SELECT 'z' || g, 'name' || (g % 50), 'dead', now() - g * interval '1 second', 'boom' \
-         FROM generate_series(1, 1000) g; \
+         FROM generate_series(1, 20000) g",
+        "INSERT INTO queue_tasks (task_key, task_name, queue) \
+         SELECT 'q' || g, 'name' || (g % 50), 'q' || (g % 5) FROM generate_series(1, 200) g",
+        "INSERT INTO queue_tasks (task_key, task_name, status, attempts, locked_by, locked_until) \
+         SELECT 'r' || g, 'name' || (g % 50), 'running', 1, 'w', now() + interval '1 minute' \
+         FROM generate_series(1, 20) g",
+        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+         SELECT 'z' || g, 'name' || (g % 50), 'dead', now() - g * interval '1 second' \
+         FROM generate_series(1, 1000) g",
+    ] {
+        conn.batch_execute(&common::with_payloads(insert))
+            .await
+            .unwrap();
+    }
+    conn.batch_execute(
+        "INSERT INTO queue_task_errors (task_id, last_error) \
+         SELECT id, 'boom' FROM queue_tasks WHERE task_key LIKE 'z%'; \
          ANALYZE queue_tasks",
     )
     .await
@@ -505,7 +619,13 @@ async fn custom_and_generic_plans(db: &TestDb, sql: &str, args: &str) -> [String
         conn.batch_execute(&format!("SET plan_cache_mode = {mode}"))
             .await
             .unwrap();
-        let rows = diesel::sql_query(format!("EXPLAIN EXECUTE probe({args})"))
+        // `EXECUTE probe()` is a syntax error: a statement without parameters takes no list.
+        let params = if args.is_empty() {
+            String::new()
+        } else {
+            format!("({args})")
+        };
+        let rows = diesel::sql_query(format!("EXPLAIN EXECUTE probe{params}"))
             .get_results::<PlanLine>(&mut conn)
             .await
             .unwrap();
@@ -553,6 +673,56 @@ async fn count_cancellable_reads_only_live_rows() {
     db.cleanup().await;
 }
 
+/// With only live leases, the reaper bounds its lease-index scan by `locked_until` instead of
+/// reading every running row and filtering it.
+#[tokio::test]
+async fn reaper_with_only_live_leases_bounds_the_lease_index() {
+    let db = production_shaped_db().await;
+    // $1 batch size, $2 crash-retry delay.
+    for plan in custom_and_generic_plans(&db, store::REAP, "100, interval '0'").await {
+        assert!(
+            plan.contains("queue_tasks_expired_lease_idx")
+                && plan
+                    .lines()
+                    .any(|l| l.contains("Index Cond:") && l.contains("locked_until")),
+            "unexpected query plan:\n{plan}"
+        );
+    }
+    db.cleanup().await;
+}
+
+/// The due-schedule scan reaches due cursors through an index condition on `next_run_at`, so
+/// schedules due later are never read.
+#[cfg(feature = "cron")]
+#[tokio::test]
+async fn due_schedule_scan_reads_the_cursor_index() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    // 2,000 schedules, 10 of them due; ANALYZEd, so the plan is the planner's real choice.
+    conn.batch_execute(
+        "WITH j AS (INSERT INTO scheduler_jobs (name, task_name, cron_expression) \
+                    SELECT 'j' || g, 't', '*/5 * * * *' FROM generate_series(1, 2000) g \
+                    RETURNING id, name) \
+         INSERT INTO scheduler_job_cursors (job_id, next_run_at) \
+         SELECT id, now() + (substr(name, 2)::int - 10) * interval '1 minute' FROM j; \
+         ANALYZE scheduler_jobs, scheduler_job_cursors",
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    for plan in custom_and_generic_plans(&db, store::SELECT_DUE, "").await {
+        assert!(
+            plan.contains("scheduler_job_cursors_due_idx")
+                && plan
+                    .lines()
+                    .any(|l| l.contains("Index Cond:") && l.contains("next_run_at"))
+                && !plan.contains("Seq Scan on scheduler_job"),
+            "unexpected query plan:\n{plan}"
+        );
+    }
+    db.cleanup().await;
+}
+
 fn assert_index_no_seq_scan(plans: [String; 2], index: &str) {
     for plan in plans {
         assert!(
@@ -565,9 +735,14 @@ fn assert_index_no_seq_scan(plans: [String; 2], index: &str) {
 #[tokio::test]
 async fn count_replayable_uses_failed_name_index() {
     let db = production_shaped_db().await;
-    let plans =
-        custom_and_generic_plans(&db, store::COUNT_REPLAYABLE, "'name1', NULL, NULL, 10000").await;
-    assert_index_no_seq_scan(plans, "queue_tasks_failed_name_idx");
+    // $1 task_name, $2 queue, $3 error mode, $4 error text, $5 cap.
+    for args in [
+        "'name1', NULL, 'any', NULL, 10000",
+        "'name1', NULL, 'exact', 'boom', 10000",
+    ] {
+        let plans = custom_and_generic_plans(&db, store::COUNT_REPLAYABLE, args).await;
+        assert_index_no_seq_scan(plans, "queue_tasks_failed_name_idx");
+    }
     db.cleanup().await;
 }
 
@@ -576,20 +751,29 @@ async fn count_replayable_uses_failed_name_index() {
 #[tokio::test]
 async fn failed_page_generic_plan_uses_failed_index() {
     let db = production_shaped_db().await;
-    // $1 status, $2 last_error, $3 completed_at, $4 id, $5 limit.
-    let args = "'dead', NULL, '9999-12-31', 0, 51";
-    let plans = custom_and_generic_plans(&db, store::FAILED, args).await;
-    assert_index_no_seq_scan(plans, "queue_tasks_failed_idx");
+    // $1 status, $2 error mode, $3 error text, $4 completed_at, $5 id, $6 limit: a first page,
+    // a continuation.
+    for args in [
+        "'dead', 'any', NULL, NULL, 0, 51",
+        "'dead', 'missing', NULL, now() - interval '500 seconds', 500, 51",
+    ] {
+        let plans = custom_and_generic_plans(&db, store::FAILED, args).await;
+        assert_index_no_seq_scan(plans, "queue_tasks_failed_idx");
+    }
     db.cleanup().await;
 }
 
 #[tokio::test]
 async fn failed_page_by_name_generic_plan_uses_failed_name_index() {
     let db = production_shaped_db().await;
-    // As FAILED, plus $6 task_name.
-    let args = "'dead', NULL, '9999-12-31', 0, 51, 'name1'";
-    let plans = custom_and_generic_plans(&db, store::FAILED_BY_NAME, args).await;
-    assert_index_no_seq_scan(plans, "queue_tasks_failed_name_idx");
+    // As FAILED, plus $7 task_name.
+    for args in [
+        "'dead', 'any', NULL, NULL, 0, 51, 'name1'",
+        "'dead', 'exact', 'boom', now() - interval '500 seconds', 500, 51, 'name1'",
+    ] {
+        let plans = custom_and_generic_plans(&db, store::FAILED_BY_NAME, args).await;
+        assert_index_no_seq_scan(plans, "queue_tasks_failed_name_idx");
+    }
     db.cleanup().await;
 }
 
@@ -601,7 +785,7 @@ struct IndexDef {
 
 /// Closing an attempt sets `finished_at`, `outcome` and `error`. An index whose key, INCLUDE
 /// list or predicate names one of them makes every close a non-HOT update that writes every
-/// attempts index, so completions would tax the hot path (spec §3).
+/// attempts index, so completions would tax the hot path (docs/AdminUI.md §3.12).
 #[tokio::test]
 async fn attempt_close_stays_hot_eligible() {
     let db = TestDb::new().await;

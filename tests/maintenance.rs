@@ -1,13 +1,14 @@
 mod common;
 
-use std::num::NonZeroUsize;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use common::TestDb;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use pg_task_scheduler::AttemptOutcome;
+use diesel_async::SimpleAsyncConnection;
+use pg_task_scheduler::AttemptNo;
 use pg_task_scheduler::ClaimedTask;
 use pg_task_scheduler::EnqueueOptions;
 use pg_task_scheduler::LockToken;
@@ -30,8 +31,8 @@ impl Task for Email {
     type Args = serde_json::Value;
 }
 
-fn nz(n: usize) -> NonZeroUsize {
-    NonZeroUsize::new(n).unwrap()
+fn nz(n: u32) -> NonZeroU32 {
+    NonZeroU32::new(n).unwrap()
 }
 
 async fn exec(conn: &mut AsyncPgConnection, sql: &str) {
@@ -54,12 +55,13 @@ async fn claim_lease(conn: &mut AsyncPgConnection, lease: Duration) -> Option<Cl
         conn,
         &WorkerId::generate(),
         &pg_task_scheduler::QueueName::default(),
-        &["email".to_owned()],
+        &[pg_task_scheduler::TaskName::try_from("email").unwrap()],
         nz(1),
-        lease,
+        common::lease(lease),
     )
     .await
     .unwrap()
+    .ready
     .pop()
 }
 
@@ -78,7 +80,7 @@ async fn claimed(db: &TestDb, max_attempts: u32) -> ClaimedTask {
 async fn reaper_requeues_with_crash_retry_delay() {
     let db = TestDb::new().await;
     let c = claimed(&db, 3).await;
-    db.expire_lease(c.lease.task_id).await;
+    db.expire_lease(c.lease.task_id()).await;
     let mut conn = db.pool.get().await.unwrap();
     let s = store::reap_expired(&mut conn, nz(100), Duration::from_secs(5))
         .await
@@ -90,26 +92,45 @@ async fn reaper_requeues_with_crash_retry_delay() {
             dead: 0
         }
     );
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(t.status, TaskStatus::Queued);
+    assert_eq!(t.state.status(), TaskStatus::Queued);
     assert_eq!(t.last_error.as_deref(), Some("worker lease expired"));
-    assert_eq!(t.lock_token, c.lease.lock_token);
-    assert_eq!(t.locked_by, None);
+    assert_eq!(t.lock_token, c.lease.lock_token());
     let ok = db
         .scalar(&format!(
             "SELECT count(*) AS n FROM queue_tasks WHERE id = {} \
              AND due_at >= now() + interval '4 seconds'",
-            c.lease.task_id.0
+            c.lease.task_id().0
         ))
         .await;
     assert_eq!(ok, 1);
-    let a = store::attempts(&mut conn, c.lease.task_id).await.unwrap();
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
     assert_eq!(a.len(), 1);
-    assert_eq!(a[0].outcome, Some(AttemptOutcome::LeaseExpired));
-    assert!(a[0].finished_at.is_some());
+    assert_eq!(common::outcome(&a[0]), Some("lease_expired"));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn reap_writes_the_lease_expired_error_row() {
+    let db = TestDb::new().await;
+    let c = claimed(&db, 3).await;
+    db.expire_lease(c.lease.task_id()).await;
+    let mut conn = db.pool.get().await.unwrap();
+    store::reap_expired(&mut conn, nz(100), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) AS n FROM queue_task_errors \
+             WHERE task_id = {} AND last_error = 'worker lease expired'",
+            c.lease.task_id().0
+        ))
+        .await,
+        1
+    );
     db.cleanup().await;
 }
 
@@ -117,7 +138,7 @@ async fn reaper_requeues_with_crash_retry_delay() {
 async fn reaper_kills_exhausted_task() {
     let db = TestDb::new().await;
     let c = claimed(&db, 1).await;
-    db.expire_lease(c.lease.task_id).await;
+    db.expire_lease(c.lease.task_id()).await;
     let mut conn = db.pool.get().await.unwrap();
     let s = store::reap_expired(&mut conn, nz(100), Duration::from_secs(5))
         .await
@@ -129,12 +150,11 @@ async fn reaper_kills_exhausted_task() {
             dead: 1
         }
     );
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(t.status, TaskStatus::Dead);
-    assert!(t.completed_at.is_some());
+    assert_eq!(t.state.status(), TaskStatus::Dead); // Finished carries completed_at
     db.cleanup().await;
 }
 
@@ -157,7 +177,7 @@ async fn concurrent_reapers_reap_each_task_once() {
     for i in 0..10 {
         enqueue_key(&mut conn, &format!("k{i}"), 3).await;
         let c = claim_one(&mut conn).await.unwrap();
-        db.expire_lease(c.lease.task_id).await;
+        db.expire_lease(c.lease.task_id()).await;
     }
     let mut a = db.pool.get().await.unwrap();
     let mut b = db.pool.get().await.unwrap();
@@ -190,9 +210,22 @@ async fn reaper_skips_row_locked_by_db_contained_transaction() {
         Duration::from_secs(20),
         conn_a.transaction::<(), SchedulerError, _>(async |a| {
             store::lock_owned(a, &c.lease).await?;
-            // The lease expires naturally; an UPDATE from B would block on our row lock.
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            while_locked = Some(store::reap_expired(&mut conn_b, nz(100), delay).await);
+            // The lease expires naturally; an UPDATE from B would block on our row lock. Two
+            // statements, each within the lease left that `lock_owned` set as their timeout,
+            // and no idle gap, so the bounds do not end the transaction.
+            let b = &mut conn_b;
+            let (slept, reaped) = tokio::join!(
+                async {
+                    diesel::sql_query("SELECT pg_sleep(0.6)").execute(a).await?;
+                    diesel::sql_query("SELECT pg_sleep(0.6)").execute(a).await
+                },
+                async {
+                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                    store::reap_expired(b, nz(100), delay).await
+                }
+            );
+            slept?;
+            while_locked = Some(reaped);
             // Ownership is gone; the error rolls the transaction back.
             store::complete(a, &c.lease).await
         }),
@@ -202,7 +235,7 @@ async fn reaper_skips_row_locked_by_db_contained_transaction() {
 
     assert_eq!(while_locked.unwrap().unwrap(), ReapSummary::default());
     match outcome {
-        Err(SchedulerError::LostOwnership(id)) => assert_eq!(id, c.lease.task_id),
+        Err(SchedulerError::LostOwnership(id)) => assert_eq!(id, c.lease.task_id()),
         other => panic!("expected LostOwnership, got {other:?}"),
     }
     let s = store::reap_expired(&mut conn_b, nz(100), delay)
@@ -218,16 +251,146 @@ async fn reaper_skips_row_locked_by_db_contained_transaction() {
     db.cleanup().await;
 }
 
+/// Reaper A's statement takes its snapshot, then a gate holds it before it locks a row. While
+/// it waits, B's transaction reaps the task, reclaims it (token 2, 1 µs lease) and commits. A
+/// then locks token 2's version, whose lease ended before A's statement began, and reaps it.
+/// Token 2's attempt was inserted after A's snapshot: only an upsert can find and close it.
+/// B reaps and reclaims before A starts so that token 2's lease is already expired at A's
+/// statement timestamp; reclaiming after A started, A's cutoff would skip the row instead.
+#[tokio::test]
+async fn a_reaper_resumed_after_a_reclaim_closes_the_new_attempt() {
+    let db = TestDb::new().await;
+    let mut h = db.pool.get().await.unwrap();
+    let mut a = db.pool.get().await.unwrap();
+    let mut b = db.pool.get().await.unwrap();
+    // A statement-level BEFORE trigger fires when REAP's `reaped` starts: after the statement's
+    // snapshot, before `expired` locks any row.
+    h.batch_execute(
+        "CREATE FUNCTION reap_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF current_setting('pgts.reap_gate', true) = 'on' THEN \
+             PERFORM pg_advisory_lock(5757); PERFORM pg_advisory_unlock(5757); \
+           END IF; \
+           RETURN NULL; \
+         END $$; \
+         CREATE TRIGGER reap_gate BEFORE UPDATE ON queue_tasks \
+           FOR EACH STATEMENT EXECUTE FUNCTION reap_gate(); \
+         SELECT pg_advisory_lock(5757)",
+    )
+    .await
+    .unwrap();
+    enqueue_key(&mut b, "k", 3).await;
+    let first = claim_lease(&mut b, Duration::from_micros(1)).await.unwrap();
+    b.batch_execute("BEGIN").await.unwrap();
+    let s = store::reap_expired(&mut b, nz(100), Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(s.requeued, 1);
+    let second = claim_lease(&mut b, Duration::from_micros(1)).await.unwrap();
+    assert_eq!(
+        second.lease.lock_token(),
+        LockToken(first.lease.lock_token().0 + 1)
+    );
+
+    let pid = common::backend_pid(&mut a).await;
+    a.batch_execute("SET pgts.reap_gate = 'on'").await.unwrap();
+    let gated = async {
+        let waiting = format!(
+            "SELECT count(*) AS n FROM pg_locks \
+             WHERE pid = {pid} AND locktype = 'advisory' AND NOT granted"
+        );
+        let mut polls = 0;
+        while db.scalar(&waiting).await == 0 {
+            polls += 1;
+            assert!(polls < 250, "reaper A never waited at the gate");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        b.batch_execute("COMMIT").await.unwrap();
+        h.batch_execute("SELECT pg_advisory_unlock(5757)")
+            .await
+            .unwrap();
+    };
+    let (reaped, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(store::reap_expired(&mut a, nz(100), Duration::ZERO), gated)
+    })
+    .await
+    .expect("test must not hang");
+
+    let open = db
+        .scalar(
+            "SELECT count(*) AS n FROM queue_task_attempts a \
+             JOIN queue_tasks t ON t.id = a.task_id \
+             WHERE a.finished_at IS NULL AND t.status <> 'running'",
+        )
+        .await;
+    assert_eq!(
+        open, 0,
+        "an attempt is open under a task that is not running"
+    );
+    // A reaped token 2: the interleaving happened.
+    assert_eq!(
+        reaped.unwrap(),
+        ReapSummary {
+            requeued: 1,
+            dead: 0
+        }
+    );
+    h.batch_execute("DROP TRIGGER reap_gate ON queue_tasks")
+        .await
+        .unwrap();
+    db.cleanup().await;
+}
+
 /// Insert a terminal row `age` old.
 async fn insert_terminal(conn: &mut AsyncPgConnection, key: &str, status: &str, age: &str) {
     exec(
         conn,
-        &format!(
+        &common::with_payloads(&format!(
             "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
              VALUES ('{key}', 'email', '{status}', now() - interval '{age}')"
+        )),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn retention_deletes_a_tasks_payload() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    exec(
+        &mut conn,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+             VALUES ('done-old', 'email', 'done', now() - interval '31 days')",
         ),
     )
     .await;
+    exec(
+        &mut conn,
+        "INSERT INTO queue_task_errors (task_id, last_error) \
+         SELECT id, 'done error' FROM queue_tasks WHERE task_key = 'done-old'",
+    )
+    .await;
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_task_errors")
+            .await,
+        1
+    );
+    let summary = store::cleanup(&mut conn, &Retention::default())
+        .await
+        .unwrap();
+    assert_eq!(summary.done, 1);
+    drop(conn);
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_task_payloads")
+            .await,
+        0
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_task_errors")
+            .await,
+        0
+    );
+    db.cleanup().await;
 }
 
 #[tokio::test]
@@ -242,13 +405,15 @@ async fn cleanup_deletes_only_eligible_terminal_rows_in_batches() {
     insert_terminal(&mut conn, "dead-31", "dead", "31 days").await;
     exec(
         &mut conn,
-        "INSERT INTO queue_tasks (task_key, task_name) VALUES ('queued', 'email')",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name) VALUES ('queued', 'email')",
+        ),
     )
     .await;
     exec(
         &mut conn,
-        "INSERT INTO queue_tasks (task_key, task_name, status, locked_by, locked_until) \
-         VALUES ('running', 'email', 'running', 'w', now() + interval '1 hour')",
+        &common::with_payloads("INSERT INTO queue_tasks (task_key, task_name, status, attempts, locked_by, locked_until) \
+         VALUES ('running', 'email', 'running', 1, 'w', now() + interval '1 hour')"),
     )
     .await;
     // Attempt rows of a doomed task must cascade away.
@@ -263,9 +428,9 @@ async fn cleanup_deletes_only_eligible_terminal_rows_in_batches() {
         batch_size: nz(2),
         ..Default::default()
     };
-    for expected in [2, 2, 0] {
+    for expected in [3, 1, 0] {
         let s = store::cleanup(&mut conn, &r).await.unwrap();
-        assert_eq!(s.tasks, expected);
+        assert_eq!(s.tasks(), expected);
     }
     let left = db
         .scalar(
@@ -284,22 +449,167 @@ async fn cleanup_deletes_only_eligible_terminal_rows_in_batches() {
 }
 
 #[tokio::test]
-async fn cleanup_deletes_published_outbox_rows_only() {
+async fn cleanup_serves_every_terminal_status_each_call() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    for i in 0..25 {
+        insert_terminal(&mut conn, &format!("done-{i}"), "done", "1 day").await;
+    }
+    for i in 0..3 {
+        insert_terminal(&mut conn, &format!("dead-{i}"), "dead", "1 day").await;
+        insert_terminal(&mut conn, &format!("cancelled-{i}"), "cancelled", "1 day").await;
+    }
+    let r = Retention {
+        done: Duration::from_secs(1),
+        dead: Duration::from_secs(1),
+        outbox_published: Duration::from_secs(1),
+        batch_size: nz(10),
+    };
+    let s = store::cleanup(&mut conn, &r).await.unwrap();
+    assert_eq!((s.done, s.dead, s.cancelled), (10, 3, 3));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn cleanup_rejects_retention_it_cannot_apply_before_deleting() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    insert_terminal(&mut conn, "done-old", "done", "31 days").await;
+    let r = Retention {
+        done: Duration::ZERO,
+        dead: Duration::from_micros(u64::try_from(i64::MAX).unwrap()),
+        ..Default::default()
+    };
+    let err = store::cleanup(&mut conn, &r).await.unwrap_err();
+    assert!(matches!(err, SchedulerError::Config(_)), "{err:?}");
+    assert_eq!(db.scalar("SELECT count(*) AS n FROM queue_tasks").await, 1);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn cleanup_keeps_an_old_pending_outbox_row() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
     exec(
         &mut conn,
-        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, \
-         created_at, published_at) VALUES \
-         ('a', 'e', 'a', 't', '{}', now() - interval '9 days', now() - interval '8 days'), \
-         ('b', 'e', 'b', 't', '{}', now() - interval '9 days', NULL)",
+        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
+         VALUES ('a', 'e', 'a', 't', '{}', now() - interval '9 days'), \
+                ('b', 'e', 'b', 't', '{}', now() - interval '9 days')",
     )
     .await;
-    let s = store::cleanup(&mut conn, &Retention::default())
-        .await
-        .unwrap();
-    assert_eq!((s.tasks, s.outbox), (0, 1));
+    exec(
+        &mut conn,
+        "INSERT INTO queue_outbox_pending (outbox_id) \
+         SELECT id FROM queue_outbox WHERE task_key = 'b'",
+    )
+    .await;
+    let retention = Retention {
+        outbox_published: Duration::from_micros(1),
+        ..Default::default()
+    };
+    let s = store::cleanup(&mut conn, &retention).await.unwrap();
+    assert_eq!((s.tasks(), s.outbox), (0, 1));
     assert_eq!(db.scalar("SELECT count(*) AS n FROM queue_outbox").await, 1);
+    assert_eq!(
+        db.scalar(
+            "SELECT count(*) AS n FROM queue_outbox o \
+             JOIN queue_outbox_pending p ON p.outbox_id = o.id WHERE o.task_key = 'b'",
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE task_key = 'a'")
+            .await,
+        0
+    );
+    db.cleanup().await;
+}
+
+/// An old pending backlog larger than one batch must not hide published rows behind it.
+#[tokio::test]
+async fn cleanup_deletes_published_outbox_behind_old_pending_backlog() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    exec(
+        &mut conn,
+        "WITH o AS ( \
+             INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
+             SELECT 'p' || g, 'e', 'p' || g, 't', '{}', now() - interval '9 days' \
+             FROM generate_series(1, 5) AS g RETURNING id \
+         ) INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM o",
+    )
+    .await;
+    exec(
+        &mut conn,
+        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
+         SELECT 'q' || g, 'e', 'q' || g, 't', '{}', now() - interval '8 days' \
+         FROM generate_series(1, 3) AS g",
+    )
+    .await;
+    let retention = Retention {
+        outbox_published: Duration::from_secs(1),
+        batch_size: nz(4), // the 5 pending rows exceed one batch
+        ..Default::default()
+    };
+    let s = store::cleanup(&mut conn, &retention).await.unwrap();
+    assert_eq!(s.outbox, 3);
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE task_key LIKE 'q%'")
+            .await,
+        0
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_outbox_pending")
+            .await,
+        5
+    );
+    db.cleanup().await;
+}
+
+/// One `store::cleanup` call deletes at most `batch_size` published rows, and shrinks each
+/// later window to what is left of that budget.
+#[tokio::test]
+async fn cleanup_outbox_deletion_budget_bounds_one_call() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    exec(
+        &mut conn,
+        "WITH o AS ( \
+             INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
+             SELECT 'p' || g, 'e', 'p' || g, 't', '{}', now() - interval '9 days' \
+             FROM generate_series(1, 3) AS g RETURNING id \
+         ) INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM o",
+    )
+    .await;
+    exec(
+        &mut conn,
+        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
+         SELECT 'q' || g, 'e', 'q' || g, 't', '{}', \
+                now() - interval '8 days' + g * interval '1 minute' \
+         FROM generate_series(1, 5) AS g",
+    )
+    .await;
+    let retention = Retention {
+        outbox_published: Duration::from_secs(1),
+        batch_size: nz(4),
+        ..Default::default()
+    };
+    // Window 1 (4 rows): 3 pending + 1 published -> deletes 1, budget left 3.
+    // Window 2 (3 rows): 3 published -> deletes 3, budget met. The fifth published row waits
+    // for the next call.
+    let s = store::cleanup(&mut conn, &retention).await.unwrap();
+    assert_eq!(s.outbox, 4);
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE task_key LIKE 'q%'")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_outbox_pending")
+            .await,
+        3
+    );
     db.cleanup().await;
 }
 
@@ -312,27 +622,25 @@ async fn replay_requeues_dead_task_and_audits() {
         .await
         .unwrap();
     assert!(
-        replay(&mut conn, c.lease.task_id, "ops@example", "fixed config")
+        replay(&mut conn, c.lease.task_id(), "ops@example", "fixed config")
             .await
             .unwrap()
     );
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(t.status, TaskStatus::Queued);
+    assert_eq!(t.state.status(), TaskStatus::Queued);
     assert_eq!(t.attempts, 0);
-    assert_eq!(t.lock_token, LockToken(c.lease.lock_token.0 + 1));
+    assert_eq!(t.lock_token, LockToken(c.lease.lock_token().0 + 1));
     assert_eq!(t.last_error, None);
-    assert_eq!(t.completed_at, None);
     let n = db
         .scalar(&format!(
-            "SELECT count(*) AS n FROM queue_admin_actions WHERE action = 'replay' AND task_id = {} \
-             AND operator = 'ops@example' AND reason = 'fixed config' AND affected = 1 \
-             AND task_name = 'email' AND queue = 'default' \
-             AND id = {}",
-            c.lease.task_id.0,
-            t.admin_action_id.unwrap()
+            "SELECT count(*) AS n FROM queue_admin_actions a \
+             WHERE a.action = 'replay' AND a.task_id = {} AND a.max_task_id IS NULL \
+             AND operator = 'ops@example' AND reason = 'fixed config' \
+             AND task_name = 'email' AND queue = 'default'",
+            c.lease.task_id().0,
         ))
         .await;
     assert_eq!(n, 1);
@@ -349,7 +657,7 @@ async fn replay_refuses_non_dead_task() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
     enqueue_key(&mut conn, "k", 3).await;
-    let id = claim_one(&mut conn).await.unwrap().lease.task_id; // running
+    let id = claim_one(&mut conn).await.unwrap().lease.task_id(); // running
     assert!(!replay(&mut conn, id, "op", "r").await.unwrap());
     assert!(
         !replay(&mut conn, pg_task_scheduler::TaskId(999_999), "op", "r")
@@ -368,18 +676,22 @@ async fn replay_refuses_non_dead_task() {
 async fn replayed_task_is_claimable_and_records_new_attempt() {
     let db = TestDb::new().await;
     let c = claimed(&db, 1).await;
-    assert_eq!(c.lease.lock_token, LockToken(1));
+    assert_eq!(c.lease.lock_token(), LockToken(1));
     let mut conn = db.pool.get().await.unwrap();
     store::fail_permanently(&mut conn, &c.lease, "boom")
         .await
         .unwrap();
-    assert!(replay(&mut conn, c.lease.task_id, "op", "r").await.unwrap());
+    assert!(
+        replay(&mut conn, c.lease.task_id(), "op", "r")
+            .await
+            .unwrap()
+    );
     let again = claim_one(&mut conn).await.unwrap();
-    assert_eq!(again.lease.attempt_no, 1);
-    assert_eq!(again.lease.lock_token, LockToken(3));
-    let a = store::attempts(&mut conn, c.lease.task_id).await.unwrap();
+    assert_eq!(again.lease.attempt_no(), AttemptNo::FIRST);
+    assert_eq!(again.lease.lock_token(), LockToken(3));
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
     assert_eq!(a.len(), 2);
-    assert!(a.iter().all(|x| x.attempt_no == 1));
+    assert!(a.iter().all(|x| x.attempt_no == AttemptNo::FIRST));
     db.cleanup().await;
 }
 
@@ -389,23 +701,27 @@ async fn queue_stats_reports_counts_depth_and_outbox() {
     let mut conn = db.pool.get().await.unwrap();
     exec(
         &mut conn,
-        "INSERT INTO queue_tasks (task_key, task_name, due_at) VALUES \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, due_at) VALUES \
          ('q1', 'email', now() - interval '1 minute'), \
          ('q2', 'email', now() + interval '1 hour')",
+        ),
     )
     .await;
     exec(
         &mut conn,
-        "INSERT INTO queue_tasks (task_key, task_name, status, locked_by, locked_until) \
-         VALUES ('r', 'email', 'running', 'w', now() + interval '1 hour')",
+        &common::with_payloads("INSERT INTO queue_tasks (task_key, task_name, status, attempts, locked_by, locked_until) \
+         VALUES ('r', 'email', 'running', 1, 'w', now() + interval '1 hour')"),
     )
     .await;
     insert_terminal(&mut conn, "d", "done", "1 day").await;
     insert_terminal(&mut conn, "x", "dead", "1 day").await;
     exec(
         &mut conn,
-        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
-         VALUES ('o', 'e', 'o', 't', '{}', now() - interval '1 minute')",
+        "WITH o AS (INSERT INTO queue_outbox \
+             (task_key, effect_name, command_key, topic, payload, created_at) \
+         VALUES ('o', 'e', 'o', 't', '{}', now() - interval '1 minute') RETURNING id) \
+         INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM o",
     )
     .await;
 
@@ -435,7 +751,7 @@ async fn cleanup_deletes_expired_cancelled_tasks() {
     let s = store::cleanup(&mut conn, &Retention::default())
         .await
         .unwrap();
-    assert_eq!(s.tasks, 1);
+    assert_eq!(s.tasks(), 1);
     assert_eq!(
         db.scalar("SELECT count(*) AS n FROM queue_tasks WHERE task_key = 'cancelled-1'")
             .await,
@@ -449,9 +765,9 @@ async fn cleanup_deletes_expired_cancelled_tasks() {
 async fn cancelled_rows_obey_terminal_check() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
-    let err = diesel::sql_query(
+    let err = diesel::sql_query(common::with_payloads(
         "INSERT INTO queue_tasks (task_key, task_name, status) VALUES ('c', 'email', 'cancelled')",
-    )
+    ))
     .execute(&mut conn)
     .await
     .unwrap_err();
