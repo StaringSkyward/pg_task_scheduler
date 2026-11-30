@@ -3,9 +3,11 @@
 pub enum HealthStatus {
     /// No claim cycle has finished yet.
     Starting,
-    /// The last claim cycle succeeded, and (with `cron`) the materializer's last run succeeded.
+    /// No error is standing: the last claim cycle, the last reap pass and (with `cron`) the
+    /// materializer's last run all succeeded.
     Healthy,
-    /// The last claim cycle failed, or the materializer's last run failed.
+    /// The last claim cycle failed, the last reap pass failed, or the materializer's last run
+    /// failed. A reap failure stays until a reap pass succeeds, whatever the claims do.
     Degraded,
     /// `run_until_shutdown` returned, or its future was dropped.
     Stopped,
@@ -16,9 +18,13 @@ pub enum HealthStatus {
 pub struct WorkerHealth {
     /// The overall state.
     pub status: HealthStatus,
-    /// Failed cycles in a row; reset by a success.
+    /// Failures since health was last [`Healthy`](HealthStatus::Healthy). Each failed reap pass
+    /// counts once from the cumulative snapshot delta, even if snapshots coalesce or a later pass
+    /// succeeds before health is next published. A failed claim cycle and a failed materializer
+    /// run reported together count as one. Reset to 0 only when no error is standing.
     pub consecutive_failures: u64,
-    /// The latest failure's message, cleared by a success.
+    /// The message of the failure reported as the cause (the claim's, else the materializer's,
+    /// else the reaper's), cleared when no error is standing.
     pub last_error: Option<String>,
 }
 

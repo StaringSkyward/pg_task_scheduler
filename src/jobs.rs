@@ -385,10 +385,15 @@ pub async fn reschedule(
                 CronExpression::parse_stored(id, &cron_str)?.next_after(db_now)?
             }
         };
-        diesel::update(cur::scheduler_job_cursors.find(id))
+        let updated = diesel::update(cur::scheduler_job_cursors.find(id))
             .set(cur::next_run_at.eq(next))
             .execute(c)
             .await?;
+        if updated != 1 {
+            return Err(SchedulerError::Invariant(
+                "reschedule did not update exactly one cursor",
+            ));
+        }
         load(c, id).await
     })
     .await

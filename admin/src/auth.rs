@@ -57,15 +57,15 @@ pub enum AuthConfigError {
         /// The repeated name.
         user: String,
     },
-    /// A user name is blank, so its audit rows could name no operator, or contains `:`, which a
-    /// Basic credential cannot carry (it splits at the first one).
-    #[error("user name {user:?} is blank or contains ':'")]
+    /// A user name is blank or contains NUL, so its audit rows could name no operator, or
+    /// contains `:`, which a Basic credential cannot carry (it splits at the first one).
+    #[error("user name {user:?} is blank, contains NUL, or contains ':'")]
     InvalidUser {
         /// The offending name.
         user: String,
     },
-    /// A user's `password_hash` is not an argon2id PHC string.
-    #[error("user {user:?}: password_hash is not an argon2id PHC string")]
+    /// A user's `password_hash` is not an argon2id PHC string the verifier supports.
+    #[error("user {user:?}: password_hash is not a supported argon2id PHC string")]
     InvalidHash {
         /// The user's name.
         user: String,
@@ -90,20 +90,29 @@ struct Users {
 }
 
 /// Require HTTP basic auth against `users`; the user name becomes the [`Operator`].
-/// Fails on an empty list, a blank name or one with `:`, a repeated name, or a hash that is not
-/// an argon2id PHC string.
+/// Fails on an empty list, a blank name, one with NUL, or one with `:`, a repeated name, or a
+/// hash that is not an argon2id PHC string supported by the verifier. Each hash is verified
+/// once at startup.
 pub fn with_basic_auth(router: Router, users: Vec<BasicUser>) -> Result<Router, AuthConfigError> {
     if users.is_empty() {
         return Err(AuthConfigError::NoUsers);
     }
     let mut hashes = HashMap::new();
     for u in users {
-        if u.name.trim().is_empty() || u.name.contains(':') {
+        if Operator::new(u.name.clone()).is_none() || u.name.contains(':') {
             return Err(AuthConfigError::InvalidUser { user: u.name });
         }
-        match PasswordHash::new(&u.password_hash) {
-            Ok(h) if h.algorithm == ARGON2ID_IDENT => {}
-            _ => return Err(AuthConfigError::InvalidHash { user: u.name }),
+        let valid = match PasswordHash::new(&u.password_hash) {
+            Ok(h) if h.algorithm == ARGON2ID_IDENT && h.salt.is_some() && h.hash.is_some() => {
+                matches!(
+                    Argon2::default().verify_password(b"", &h),
+                    Ok(()) | Err(argon2::password_hash::Error::PasswordInvalid)
+                )
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(AuthConfigError::InvalidHash { user: u.name });
         }
         if hashes.contains_key(&u.name) {
             return Err(AuthConfigError::DuplicateUser { user: u.name });
@@ -144,7 +153,10 @@ async fn basic(State(users): State<Arc<Users>>, mut req: Request, next: Next) ->
     .await;
     match verified {
         Some(Some(name)) => {
-            req.extensions_mut().insert(Operator(name));
+            let Some(operator) = Operator::new(name) else {
+                return challenge();
+            };
+            req.extensions_mut().insert(operator);
             next.run(req).await
         }
         _ => challenge(),
@@ -200,19 +212,25 @@ pub fn with_trusted_header(router: Router, header: HeaderName) -> Router {
         .layer(middleware::map_response(crate::no_framing))
 }
 
+/// The operator named by a trusted header's raw value. NUL is rejected through
+/// [`Operator::new`], like any other invalid name.
+fn trusted_operator(value: &[u8]) -> Option<Operator> {
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|s| Operator::new(s.to_owned()))
+}
+
 async fn trusted(State(header): State<HeaderName>, mut req: Request, next: Next) -> Response {
     let mut values = req.headers().get_all(&header).iter();
     // A second value means the proxy appended to a client-supplied one.
-    let name = match (values.next(), values.next()) {
-        (Some(v), None) => std::str::from_utf8(v.as_bytes())
-            .ok()
-            .filter(|s| !s.is_empty()),
+    let operator = match (values.next(), values.next()) {
+        (Some(v), None) => trusted_operator(v.as_bytes()),
         _ => None,
     };
-    let Some(name) = name.map(str::to_owned) else {
+    let Some(operator) = operator else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    req.extensions_mut().insert(Operator(name));
+    req.extensions_mut().insert(operator);
     next.run(req).await
 }
 
@@ -255,6 +273,17 @@ mod tests {
             let r = with_basic_auth(Router::new(), vec![user(name)]);
             assert!(matches!(r, Err(AuthConfigError::InvalidUser { ref user }) if user == name));
         }
+    }
+
+    #[test]
+    fn with_basic_auth_rejects_a_nul_name() {
+        let r = with_basic_auth(Router::new(), vec![user("a\0b")]);
+        assert!(matches!(r, Err(AuthConfigError::InvalidUser { ref user }) if user == "a\0b"));
+    }
+
+    #[test]
+    fn trusted_operator_rejects_nul() {
+        assert!(trusted_operator(b"a\0b").is_none());
     }
 
     /// At most `N` verifies run at once, even when callers give up mid-verify.

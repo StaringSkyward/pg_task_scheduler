@@ -19,7 +19,8 @@ async fn sql(db: &TestDb, stmt: &str) {
 }
 
 fn app(db: &TestDb) -> Router {
-    router(db.pool.clone(), AdminConfig::default()).layer(Extension(Operator("ops@example".into())))
+    router(db.pool.clone(), AdminConfig::default())
+        .layer(Extension(Operator::new("ops@example".into()).unwrap()))
 }
 
 async fn get(app: Router, uri: &str) -> (StatusCode, String, String) {
@@ -39,16 +40,25 @@ async fn get(app: Router, uri: &str) -> (StatusCode, String, String) {
     (status, ctype, String::from_utf8(body.to_vec()).unwrap())
 }
 
-const DUE_EMAIL: &str = "INSERT INTO queue_tasks (task_key, task_name, queue, due_at) \
-    VALUES ('e1', 'send', 'email', now() - interval '1 minute')";
+const DUE_EMAIL: &str = "WITH t AS (INSERT INTO queue_tasks (task_key, task_name, queue, due_at) \
+    VALUES ('e1', 'send', 'email', now() - interval '1 minute') RETURNING id) \
+    INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{}'::jsonb FROM t";
 
 /// A worker row serving `queue` (limit 4), seen now and finished a task 5s ago.
-fn worker_sql(queue: &str, lost_after: &str) -> String {
+fn worker_sql(queue: &str, last_seen_at: &str, lost_after: &str) -> String {
     format!(
-        "INSERT INTO queue_workers (worker_id, label, lost_after, status) \
-         VALUES ('w1', 'box', {lost_after}, 'healthy'); \
-         INSERT INTO queue_worker_queues (worker_id, queue, slot_limit, in_use, last_finished_at) \
-         VALUES ('w1', '{queue}', 4, 0, now() - interval '5 seconds'); \
+        "WITH w AS (\
+             INSERT INTO queue_workers (worker_id, last_seen_at, lost_after) \
+             VALUES ('w1', {last_seen_at}, {lost_after}) \
+             RETURNING worker_id\
+         ) \
+         INSERT INTO queue_worker_statuses (worker_id, status) \
+         SELECT worker_id, 'healthy' FROM w; \
+         INSERT INTO queue_worker_labels (worker_id, label) VALUES ('w1', 'box'); \
+         INSERT INTO queue_worker_queues (worker_id, queue, slot_limit, in_use) \
+         VALUES ('w1', '{queue}', 4, 0); \
+         INSERT INTO queue_worker_queue_finishes (worker_id, queue, last_finished_at) \
+         VALUES ('w1', '{queue}', now() - interval '5 seconds'); \
          INSERT INTO queue_worker_task_names (worker_id, task_name) VALUES ('w1', 'send')"
     )
 }
@@ -104,11 +114,13 @@ async fn overview_shows_queued_total_beside_due() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, queue, due_at) \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue, due_at) \
          SELECT 'k' || g, 'send', 'email', \
                 CASE WHEN g <= 2 THEN now() - interval '1 minute' \
                      ELSE now() + interval '1 hour' END \
          FROM generate_series(1, 5) g",
+        ),
     )
     .await;
     let (status, _, body) = get(app(&db), "/").await;
@@ -135,7 +147,11 @@ async fn overview_alerts_unserved_queue() {
 async fn overview_shows_registered_worker_and_healthy_queue() {
     let db = TestDb::new().await;
     sql(&db, DUE_EMAIL).await;
-    sql(&db, &worker_sql("email", "now() + interval '1 minute'")).await;
+    sql(
+        &db,
+        &worker_sql("email", "now()", "now() + interval '1 minute'"),
+    )
+    .await;
     let (_, _, body) = get(app(&db), "/").await;
     assert!(body.contains("box"), "{body}");
     assert!(body.contains("healthy"), "{body}");
@@ -147,7 +163,15 @@ async fn overview_shows_registered_worker_and_healthy_queue() {
 async fn lost_worker_does_not_serve_queue() {
     let db = TestDb::new().await;
     sql(&db, DUE_EMAIL).await;
-    sql(&db, &worker_sql("email", "now() - interval '1 second'")).await;
+    sql(
+        &db,
+        &worker_sql(
+            "email",
+            "now() - interval '1 minute'",
+            "now() - interval '1 second'",
+        ),
+    )
+    .await;
     let (_, _, body) = get(app(&db), "/").await;
     let alert = body.split("data-alert-key").nth(1).expect("alert present");
     assert!(alert.contains("email"), "{body}");
@@ -166,7 +190,7 @@ async fn overview_links_respect_base_path() {
     };
     let app = Router::new()
         .nest("/admin", router(db.pool.clone(), config))
-        .layer(Extension(Operator("ops@example".into())));
+        .layer(Extension(Operator::new("ops@example".into()).unwrap()));
     let (status, _, body) = get(app.clone(), "/admin").await;
     assert_eq!(status, StatusCode::OK);
     let mut seen = 0;
@@ -241,10 +265,12 @@ async fn queued_page_lists_in_dequeue_order_with_next_link() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, queue, priority, due_at) \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue, priority, due_at) \
          SELECT 'k' || g, 'n', 'q', CASE WHEN g = 60 THEN 9 ELSE 0 END, \
                 now() - interval '1 hour' + g * interval '1 second' \
          FROM generate_series(1, 60) g",
+        ),
     )
     .await;
     let (status, _, body) = get(app(&db), "/queued?queue=q").await;
@@ -293,10 +319,13 @@ async fn all_list_routes_resolve() {
     db.cleanup().await;
 }
 
-const DEAD: &str = "INSERT INTO queue_tasks (task_key, task_name, queue, status, last_error, completed_at) \
-    VALUES ('d1', 'a', 'q', 'dead', 'boom', now()), ('d2', 'b', 'q', 'dead', 'boom', now()), \
-           ('d3', 'a', 'q', 'dead', 'other', now()), \
-           ('c1', 'a', 'q', 'cancelled', NULL, now())";
+const DEAD: &str = "WITH t AS (INSERT INTO queue_tasks (task_key, task_name, queue, status, completed_at) \
+    VALUES ('d1', 'a', 'q', 'dead', now()), ('d2', 'b', 'q', 'dead', now()), \
+           ('d3', 'a', 'q', 'dead', now()), ('c1', 'a', 'q', 'cancelled', now()) \
+    RETURNING id, task_key), p AS (\
+    INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{}'::jsonb FROM t) \
+    INSERT INTO queue_task_errors (task_id, last_error) \
+    SELECT id, CASE WHEN task_key = 'd3' THEN 'other' ELSE 'boom' END FROM t WHERE task_key <> 'c1'";
 
 #[tokio::test]
 async fn failed_page_filters_by_group() {
@@ -339,16 +368,26 @@ async fn names_with_url_characters_round_trip() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, queue, due_at) \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue, due_at) \
          VALUES ('u1', 'a&b=c', 'eu/bulk & co #1', now() - interval '1 minute'), \
                 ('u2', 'other', 'plain', now() - interval '1 minute')",
+        ),
     )
     .await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, queue, status, last_error, completed_at) \
-         VALUES ('u3', 'a&b=c', 'q', 'dead', 'x&y', now()), \
-                ('u4', 'a&b=c', 'q', 'dead', 'x', now())",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue, status, completed_at) \
+         VALUES ('u3', 'a&b=c', 'q', 'dead', now()), ('u4', 'a&b=c', 'q', 'dead', now())",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO queue_task_errors (task_id, last_error) \
+         SELECT id, CASE task_key WHEN 'u3' THEN 'x&y' ELSE 'x' END \
+         FROM queue_tasks WHERE task_key IN ('u3', 'u4')",
     )
     .await;
     let (_, _, body) = get(app(&db), "/").await;
@@ -381,8 +420,15 @@ async fn task_page_shows_why_a_task_key_is_invalid() {
         .await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, queue, status, last_error, completed_at) \
-         VALUES (repeat('k', 300), 'n', 'q', 'dead', 'e', now())",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue, status, completed_at) \
+         VALUES (repeat('k', 300), 'n', 'q', 'dead', now())",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO queue_task_errors (task_id, last_error) SELECT id, 'e' FROM queue_tasks",
     )
     .await;
     let (status, _, body) = get(app(&db), "/tasks/1").await;
@@ -402,22 +448,30 @@ async fn task_data_is_escaped() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, queue, status, payload, last_error, completed_at) \
-         VALUES ('x1', 'n', 'q', 'dead', '{\"x\":\"<script>alert(1)</script>\"}', '<b>boom</b>', now())",
+        "WITH t AS (INSERT INTO queue_tasks (task_key, task_name, queue, status, completed_at) \
+         VALUES ('x1', 'n', 'q', 'dead', now()) RETURNING id), p AS (\
+         INSERT INTO queue_task_payloads (task_id, payload) \
+         SELECT id, '{\"x\":\"<script>alert(1)</script>\"}' FROM t) \
+         INSERT INTO queue_task_errors (task_id, last_error) SELECT id, '<b>boom</b>' FROM t",
     )
     .await;
     sql(
         &db,
-        "WITH a AS (INSERT INTO queue_admin_actions (action, task_name, queue, operator, reason) \
-         SELECT 'cancel', task_name, queue, 'op', '<i>r</i>' FROM queue_tasks RETURNING id) \
-         INSERT INTO queue_admin_action_tasks (action_id, action, task_id) \
-         SELECT a.id, 'cancel', t.id FROM a, queue_tasks t",
+        "INSERT INTO queue_admin_actions (action, task_id, task_name, queue, operator, reason) \
+         SELECT 'cancel', id, task_name, queue, 'op', '<i>r</i>' FROM queue_tasks",
     )
     .await;
     sql(
         &db,
-        "INSERT INTO queue_workers (worker_id, label, lost_after, status) \
-         VALUES ('w1', '<u>w</u>', now() + interval '1 minute', 'healthy')",
+        "WITH w AS (\
+             INSERT INTO queue_workers (worker_id, lost_after) \
+             VALUES ('w1', now() + interval '1 minute') RETURNING worker_id\
+         ), s AS (\
+             INSERT INTO queue_worker_statuses (worker_id, status) \
+             SELECT worker_id, 'healthy' FROM w\
+         ) \
+         INSERT INTO queue_worker_labels (worker_id, label) \
+         SELECT worker_id, '<u>w</u>' FROM w",
     )
     .await;
     for (path, want, raw) in [
@@ -453,9 +507,15 @@ async fn failed_attempts_header_shows_covered_span() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
-           VALUES ('k1', 'send', 'done', now()); \
-         INSERT INTO queue_task_attempts \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+             VALUES ('k1', 'send', 'done', now())",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO queue_task_attempts \
            (task_id, attempt_no, lock_token, worker_id, started_at, finished_at, outcome, error) \
            SELECT (SELECT id FROM queue_tasks), g, g, 'w', now() - g * interval '1 minute', \
                   now(), 'retry', 'boom' \
@@ -471,7 +531,8 @@ async fn failed_attempts_header_shows_covered_span() {
         },
         ..Default::default()
     };
-    let capped = router(db.pool.clone(), config).layer(Extension(Operator("ops@example".into())));
+    let capped = router(db.pool.clone(), config)
+        .layer(Extension(Operator::new("ops@example".into()).unwrap()));
     let (_, _, body) = get(capped, "/").await;
     assert!(body.contains("<th>Failed attempts (last 2m"), "{body}");
     db.cleanup().await;

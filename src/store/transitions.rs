@@ -17,7 +17,9 @@ use crate::ids::LockToken;
 use crate::ids::TaskId;
 use crate::ids::TaskKey;
 use crate::ids::WorkerId;
+use crate::models::AttemptClose;
 use crate::models::AttemptOutcome;
+use crate::models::FailureOutcome;
 use crate::models::LeaseDuration;
 use crate::models::OutboxCommand;
 use crate::models::OutboxWrite;
@@ -25,6 +27,7 @@ use crate::models::RetryOutcome;
 use crate::models::TaskLease;
 use crate::models::TaskStatus;
 use crate::models::pg_interval;
+use crate::store::bounds::set_timeouts;
 
 // Ownership guard shared by every worker-owned mutation. Binds: $1 task id, $2 worker, $3 token.
 //
@@ -51,24 +54,11 @@ const HEARTBEAT: &str = concat!(
     " RETURNING locked_until"
 );
 
-// Transaction-local (`is_local`), so both end with the heartbeat's transaction. `lock_timeout`
-// applies to each lock wait, and a statement can wait more than once, so `statement_timeout`
-// bounds each statement as a whole. A current value that is non-zero (0 means none) and
-// smaller than `$1` is kept: the host's stricter bound, or the lease left that `BOUND`, which
-// runs first, set. So the two compose as a minimum.
-const SET_TIMEOUTS: &str = "SELECT \
-     set_config('lock_timeout', CASE WHEN current_setting('lock_timeout')::interval > interval '0' \
-              AND current_setting('lock_timeout')::interval < $1::interval \
-         THEN current_setting('lock_timeout') ELSE $1 END, true), \
-     set_config('statement_timeout', CASE WHEN current_setting('statement_timeout')::interval > interval '0' \
-              AND current_setting('statement_timeout')::interval < $1::interval \
-         THEN current_setting('statement_timeout') ELSE $1 END, true)";
-
 // Bounds the rest of the caller's transaction by the lease left, transaction-locally, before a
 // transition locks anything: a call dropped while it waits or idles has its session ended by
 // the server within the lease left after its last statement, which releases its row locks.
 // Whole milliseconds, rounded up, in `1..=i32::MAX` (0 would mean no timeout). Keeps a
-// non-zero host setting that is stricter (the `SET_TIMEOUTS` pattern). Reads without a lock.
+// non-zero host setting that is stricter (the `SET_TIMEOUTS` pattern, in `bounds`). Reads without a lock.
 // Only a live lease under this token matches. No row sets nothing, and `bound` reports
 // `LostOwnership` at once: an expired lease's 1 ms idle bound would end the session before its
 // next statement arrived. Binds: $1 task id, $2 lock token.
@@ -108,6 +98,8 @@ const COMPLETE_WITH_OUTBOX: &str = concat!(
         SELECT completed.task_key, $4, $5, $6, $7 FROM completed
         ON CONFLICT (task_key, effect_name) DO NOTHING
         RETURNING id
+    ), pend AS (
+        INSERT INTO queue_outbox_pending SELECT id FROM outbox_insert
     )
     SELECT completed.id AS completed_task_id, completed.at,
            completed.task_key AS completed_task_key,
@@ -119,21 +111,35 @@ const COMPLETE_WITH_OUTBOX: &str = concat!(
 );
 
 const RETRY: &str = concat!(
-    "UPDATE queue_tasks SET
-        status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
-        due_at = CASE WHEN attempts >= max_attempts THEN due_at ELSE statement_timestamp() + $4::interval END,
-        locked_by = NULL, locked_until = NULL, last_error = $5,
-        completed_at = CASE WHEN attempts >= max_attempts THEN statement_timestamp() ELSE NULL END,
-        updated_at = statement_timestamp() ",
+    "WITH retried AS (
+        UPDATE queue_tasks SET
+            status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+            due_at = CASE WHEN attempts >= max_attempts THEN due_at ELSE statement_timestamp() + $4::interval END,
+            locked_by = NULL, locked_until = NULL,
+            completed_at = CASE WHEN attempts >= max_attempts THEN statement_timestamp() ELSE NULL END,
+            updated_at = statement_timestamp() ",
     owned!(),
-    " RETURNING status, due_at, statement_timestamp() AS at"
+    " RETURNING id, status, due_at, statement_timestamp() AS at
+    ), errors AS (
+        INSERT INTO queue_task_errors (task_id, last_error)
+        SELECT id, $5 FROM retried
+        ON CONFLICT (task_id) DO UPDATE SET last_error = excluded.last_error
+    )
+    SELECT status = 'dead' AS dead, due_at, at FROM retried"
 );
 
 const FAIL: &str = concat!(
-    "UPDATE queue_tasks SET status = 'dead', locked_by = NULL, locked_until = NULL,
-        last_error = $4, completed_at = statement_timestamp(), updated_at = statement_timestamp() ",
+    "WITH failed AS (
+        UPDATE queue_tasks SET status = 'dead', locked_by = NULL, locked_until = NULL,
+            completed_at = statement_timestamp(), updated_at = statement_timestamp() ",
     owned!(),
-    " RETURNING statement_timestamp() AS at"
+    " RETURNING id, statement_timestamp() AS at
+    ), errors AS (
+        INSERT INTO queue_task_errors (task_id, last_error)
+        SELECT id, $4 FROM failed
+        ON CONFLICT (task_id) DO UPDATE SET last_error = excluded.last_error
+    )
+    SELECT at FROM failed"
 );
 
 // Keyed by (task_id, lock_token): lock_token never repeats for a task, attempt_no can.
@@ -188,8 +194,8 @@ struct OutboxRow {
 
 #[derive(diesel::QueryableByName)]
 struct RetryRow {
-    #[diesel(sql_type = sql_types::Text)]
-    status: String,
+    #[diesel(sql_type = sql_types::Bool)]
+    dead: bool,
     #[diesel(sql_type = sql_types::Timestamptz)]
     due_at: DateTime<Utc>,
     #[diesel(sql_type = sql_types::Timestamptz)]
@@ -206,9 +212,9 @@ struct DoneRow {
 macro_rules! owned_query {
     ($sql:expr, $lease:expr) => {
         diesel::sql_query($sql)
-            .bind::<sql_types::BigInt, _>(&$lease.task_id)
-            .bind::<sql_types::Text, _>(&$lease.worker_id)
-            .bind::<sql_types::BigInt, _>(&$lease.lock_token)
+            .bind::<sql_types::BigInt, _>(&$lease.task_id())
+            .bind::<sql_types::Text, _>($lease.worker_id())
+            .bind::<sql_types::BigInt, _>(&$lease.lock_token())
     };
 }
 
@@ -219,7 +225,7 @@ async fn lock_task_row(
     conn: &mut AsyncPgConnection,
     lease: &TaskLease,
 ) -> Result<(), SchedulerError> {
-    lock_task_row_by(conn, lease.task_id, &lease.worker_id, lease.lock_token).await
+    lock_task_row_by(conn, lease.task_id(), lease.worker_id(), lease.lock_token()).await
 }
 
 async fn lock_task_row_by(
@@ -241,13 +247,18 @@ async fn lock_task_row_by(
         })
 }
 
-/// Run `BOUND` for this lease: every transition's first statement, before it locks anything.
+/// Run `BOUND` for this lease: every transition's first read, before it locks anything. With a
+/// `budget` it is preceded by `set_timeouts(budget)`, so `BOUND`'s own read is bounded too.
 /// No live lease under this token is `LostOwnership`, which the guarded statement would report.
 async fn bound(
     conn: &mut AsyncPgConnection,
     task_id: TaskId,
     lock_token: LockToken,
+    budget: Option<Duration>,
 ) -> Result<(), SchedulerError> {
+    if let Some(budget) = budget {
+        set_timeouts(conn, budget).await?;
+    }
     let n = diesel::sql_query(BOUND)
         .bind::<sql_types::BigInt, _>(&task_id)
         .bind::<sql_types::BigInt, _>(&lock_token)
@@ -260,7 +271,7 @@ async fn bound(
 }
 
 fn lost(lease: &TaskLease) -> SchedulerError {
-    SchedulerError::LostOwnership(lease.task_id)
+    SchedulerError::LostOwnership(lease.task_id())
 }
 
 /// Task error text made safe to bind: PostgreSQL `TEXT` cannot hold NUL, and a bind failure would
@@ -277,26 +288,37 @@ impl Diagnostic {
 async fn close_attempt(
     conn: &mut AsyncPgConnection,
     lease: &TaskLease,
-    outcome: AttemptOutcome,
-    error: Option<&Diagnostic>,
+    close: &AttemptClose,
     at: DateTime<Utc>,
 ) -> Result<(), SchedulerError> {
-    close_attempt_by(conn, lease.task_id, lease.lock_token, outcome, error, at).await
+    close_attempt_by(conn, lease.task_id(), lease.lock_token(), close, at).await
 }
 
 async fn close_attempt_by(
     conn: &mut AsyncPgConnection,
     task_id: TaskId,
     lock_token: LockToken,
-    outcome: AttemptOutcome,
-    error: Option<&Diagnostic>,
+    close: &AttemptClose,
     at: DateTime<Utc>,
 ) -> Result<(), SchedulerError> {
+    let (outcome, error) = match close {
+        AttemptClose::Done => (AttemptOutcome::Done, None),
+        AttemptClose::Released => (AttemptOutcome::Released, None),
+        AttemptClose::Failed { outcome, error } => {
+            let outcome = match outcome {
+                FailureOutcome::Retry => AttemptOutcome::Retry,
+                FailureOutcome::Dead => AttemptOutcome::Dead,
+                FailureOutcome::LeaseExpired => AttemptOutcome::LeaseExpired,
+                FailureOutcome::Cancelled => AttemptOutcome::Cancelled,
+            };
+            (outcome, Some(error.as_str()))
+        }
+    };
     let n = diesel::sql_query(CLOSE_ATTEMPT)
         .bind::<sql_types::BigInt, _>(&task_id)
         .bind::<sql_types::BigInt, _>(&lock_token)
         .bind::<sql_types::Text, _>(outcome.as_str())
-        .bind::<sql_types::Nullable<sql_types::Text>, _>(error.map(|d| d.0.as_str()))
+        .bind::<sql_types::Nullable<sql_types::Text>, _>(error)
         .bind::<sql_types::Timestamptz, _>(at)
         .execute(conn)
         .await?;
@@ -319,7 +341,7 @@ pub async fn heartbeat(
 ) -> Result<DateTime<Utc>, SchedulerError> {
     let duration = pg_interval(duration.get())?;
     conn.transaction::<_, SchedulerError, _>(async |c| {
-        bound(c, lease.task_id, lease.lock_token).await?;
+        bound(c, lease.task_id(), lease.lock_token(), None).await?;
         lock_task_row(c, lease).await?;
         extend_lease(c, lease, duration).await
     })
@@ -343,11 +365,9 @@ pub async fn heartbeat_bounded(
 ) -> Result<DateTime<Utc>, SchedulerError> {
     let duration = pg_interval(duration.get())?;
     conn.transaction::<_, SchedulerError, _>(async |c| {
-        bound(c, lease.task_id, lease.lock_token).await?;
-        diesel::sql_query(SET_TIMEOUTS)
-            .bind::<sql_types::Text, _>(timeout_budget(lock_wait))
-            .execute(c)
-            .await?;
+        // Before `BOUND`, whose read of the task table must wait at most `lock_wait` too.
+        set_timeouts(c, lock_wait).await?;
+        bound(c, lease.task_id(), lease.lock_token(), None).await?;
         lock_task_row(c, lease).await?;
         if stop.is_cancelled() {
             return Err(lost(lease));
@@ -355,17 +375,6 @@ pub async fn heartbeat_bounded(
         extend_lease(c, lease, duration).await
     })
     .await
-}
-
-/// `lock_wait` as a timeout budget for `lock_timeout` and `statement_timeout`: milliseconds
-/// rounded up, at least 1 because 0 means no timeout, and at most `i32::MAX` (about 24.8 days),
-/// the largest PostgreSQL accepts. A lease longer than that still ends its keeper at the local
-/// deadline; only the spawned heartbeat's waits are capped there.
-fn timeout_budget(lock_wait: Duration) -> String {
-    let ms = i32::try_from(lock_wait.as_micros().div_ceil(1000))
-        .unwrap_or(i32::MAX)
-        .max(1);
-    format!("{ms}ms")
 }
 
 /// The guarded `HEARTBEAT` update, after `lock_task_row` in the same transaction.
@@ -410,7 +419,7 @@ pub async fn lock_owned(
             "lock_owned must run inside a transaction".into(),
         ));
     }
-    bound(conn, lease.task_id, lease.lock_token).await?;
+    bound(conn, lease.task_id(), lease.lock_token(), None).await?;
     lock_task_row(conn, lease).await?;
     let rows = owned_query!(LOCK_OWNED, lease)
         .get_results::<IdRow>(conn)
@@ -428,8 +437,19 @@ pub async fn complete(
     conn: &mut AsyncPgConnection,
     lease: &TaskLease,
 ) -> Result<(), SchedulerError> {
+    complete_within(conn, lease, None).await
+}
+
+/// [`complete`] whose first statement is bounded by `budget` (the worker's lease left), so even
+/// its initial read of the task cannot wait past it. `None` is [`complete`].
+#[doc(hidden)]
+pub async fn complete_within(
+    conn: &mut AsyncPgConnection,
+    lease: &TaskLease,
+    budget: Option<Duration>,
+) -> Result<(), SchedulerError> {
     conn.transaction::<_, SchedulerError, _>(async |c| {
-        bound(c, lease.task_id, lease.lock_token).await?;
+        bound(c, lease.task_id(), lease.lock_token(), budget).await?;
         lock_task_row(c, lease).await?;
         let rows = owned_query!(COMPLETE, lease)
             .get_results::<AtRow>(c)
@@ -437,7 +457,7 @@ pub async fn complete(
         let Some(row) = rows.into_iter().next() else {
             return Err(lost(lease));
         };
-        close_attempt(c, lease, AttemptOutcome::Done, None, row.at).await
+        close_attempt(c, lease, &AttemptClose::Done, row.at).await
     })
     .await
 }
@@ -450,14 +470,24 @@ pub async fn release(
     conn: &mut AsyncPgConnection,
     lease: &TaskLease,
 ) -> Result<(), SchedulerError> {
+    release_within(conn, lease, None).await
+}
+
+/// [`release`] whose first statement is bounded by `budget`. `None` is [`release`].
+#[doc(hidden)]
+pub async fn release_within(
+    conn: &mut AsyncPgConnection,
+    lease: &TaskLease,
+    budget: Option<Duration>,
+) -> Result<(), SchedulerError> {
     conn.transaction::<_, SchedulerError, _>(async |c| {
-        bound(c, lease.task_id, lease.lock_token).await?;
+        bound(c, lease.task_id(), lease.lock_token(), budget).await?;
         lock_task_row(c, lease).await?;
         let rows = owned_query!(RELEASE, lease).get_results::<AtRow>(c).await?;
         let Some(row) = rows.into_iter().next() else {
             return Err(lost(lease));
         };
-        close_attempt(c, lease, AttemptOutcome::Released, None, row.at).await
+        close_attempt(c, lease, &AttemptClose::Released, row.at).await
     })
     .await
 }
@@ -475,8 +505,20 @@ pub async fn complete_with_outbox(
     lease: &TaskLease,
     command: &OutboxCommand,
 ) -> Result<OutboxWrite, SchedulerError> {
+    complete_with_outbox_within(conn, lease, command, None).await
+}
+
+/// [`complete_with_outbox`] whose first statement is bounded by `budget`. `None` is
+/// [`complete_with_outbox`].
+#[doc(hidden)]
+pub async fn complete_with_outbox_within(
+    conn: &mut AsyncPgConnection,
+    lease: &TaskLease,
+    command: &OutboxCommand,
+    budget: Option<Duration>,
+) -> Result<OutboxWrite, SchedulerError> {
     conn.transaction::<_, SchedulerError, _>(async |c| {
-        bound(c, lease.task_id, lease.lock_token).await?;
+        bound(c, lease.task_id(), lease.lock_token(), budget).await?;
         lock_task_row(c, lease).await?;
         let rows = owned_query!(COMPLETE_WITH_OUTBOX, lease)
             .bind::<sql_types::Text, _>(&command.effect_name)
@@ -489,10 +531,10 @@ pub async fn complete_with_outbox(
             return Err(lost(lease));
         };
         if row.inserted_outbox_row {
-            close_attempt(c, lease, AttemptOutcome::Done, None, row.at).await?;
+            close_attempt(c, lease, &AttemptClose::Done, row.at).await?;
             Ok(OutboxWrite::Inserted)
         } else if row.same_content {
-            close_attempt(c, lease, AttemptOutcome::Done, None, row.at).await?;
+            close_attempt(c, lease, &AttemptClose::Done, row.at).await?;
             Ok(OutboxWrite::AlreadyPresent)
         } else {
             Err(SchedulerError::OutboxConflict {
@@ -513,10 +555,22 @@ pub async fn retry(
     error: &str,
     delay: Duration,
 ) -> Result<RetryOutcome, SchedulerError> {
+    retry_within(conn, lease, error, delay, None).await
+}
+
+/// [`retry`] whose first statement is bounded by `budget`. `None` is [`retry`].
+#[doc(hidden)]
+pub async fn retry_within(
+    conn: &mut AsyncPgConnection,
+    lease: &TaskLease,
+    error: &str,
+    delay: Duration,
+    budget: Option<Duration>,
+) -> Result<RetryOutcome, SchedulerError> {
     let delay = pg_interval(delay)?;
     let error = Diagnostic::new(error);
     conn.transaction::<_, SchedulerError, _>(async |c| {
-        bound(c, lease.task_id, lease.lock_token).await?;
+        bound(c, lease.task_id(), lease.lock_token(), budget).await?;
         lock_task_row(c, lease).await?;
         let rows = owned_query!(RETRY, lease)
             .bind::<sql_types::Interval, _>(delay)
@@ -526,21 +580,17 @@ pub async fn retry(
         let Some(row) = rows.into_iter().next() else {
             return Err(lost(lease));
         };
-        let dead = match row.status.parse::<TaskStatus>() {
-            Ok(TaskStatus::Queued) => false,
-            Ok(TaskStatus::Dead) => true,
-            _ => {
-                return Err(SchedulerError::Invariant(
-                    "retry returned an unexpected status",
-                ));
-            }
-        };
+        let dead = row.dead;
         let outcome = if dead {
-            AttemptOutcome::Dead
+            FailureOutcome::Dead
         } else {
-            AttemptOutcome::Retry
+            FailureOutcome::Retry
         };
-        close_attempt(c, lease, outcome, Some(&error), row.at).await?;
+        let close = AttemptClose::Failed {
+            outcome,
+            error: error.0.clone(),
+        };
+        close_attempt(c, lease, &close, row.at).await?;
         Ok(if dead {
             RetryOutcome::Dead
         } else {
@@ -558,12 +608,25 @@ pub async fn fail_permanently(
     lease: &TaskLease,
     error: &str,
 ) -> Result<(), SchedulerError> {
+    fail_permanently_within(conn, lease, error, None).await
+}
+
+/// [`fail_permanently`] whose first statement is bounded by `budget`. `None` is
+/// [`fail_permanently`].
+#[doc(hidden)]
+pub async fn fail_permanently_within(
+    conn: &mut AsyncPgConnection,
+    lease: &TaskLease,
+    error: &str,
+    budget: Option<Duration>,
+) -> Result<(), SchedulerError> {
     fail_owned(
         conn,
-        lease.task_id,
-        &lease.worker_id,
-        lease.lock_token,
+        lease.task_id(),
+        lease.worker_id(),
+        lease.lock_token(),
         error,
+        budget,
     )
     .await
 }
@@ -575,10 +638,11 @@ pub(crate) async fn fail_owned(
     worker: &WorkerId,
     lock_token: LockToken,
     error: &str,
+    budget: Option<Duration>,
 ) -> Result<(), SchedulerError> {
     let error = Diagnostic::new(error);
     conn.transaction::<_, SchedulerError, _>(async |c| {
-        bound(c, task_id, lock_token).await?;
+        bound(c, task_id, lock_token, budget).await?;
         lock_task_row_by(c, task_id, worker, lock_token).await?;
         let rows = diesel::sql_query(FAIL)
             .bind::<sql_types::BigInt, _>(&task_id)
@@ -590,15 +654,11 @@ pub(crate) async fn fail_owned(
         let Some(row) = rows.into_iter().next() else {
             return Err(SchedulerError::LostOwnership(task_id));
         };
-        close_attempt_by(
-            c,
-            task_id,
-            lock_token,
-            AttemptOutcome::Dead,
-            Some(&error),
-            row.at,
-        )
-        .await
+        let close = AttemptClose::Failed {
+            outcome: FailureOutcome::Dead,
+            error: error.0.clone(),
+        };
+        close_attempt_by(c, task_id, lock_token, &close, row.at).await
     })
     .await
 }
@@ -609,8 +669,8 @@ pub async fn completed_by(
     lease: &TaskLease,
 ) -> Result<bool, SchedulerError> {
     Ok(diesel::sql_query(COMPLETED_BY)
-        .bind::<sql_types::BigInt, _>(&lease.task_id)
-        .bind::<sql_types::BigInt, _>(&lease.lock_token)
+        .bind::<sql_types::BigInt, _>(&lease.task_id())
+        .bind::<sql_types::BigInt, _>(&lease.lock_token())
         .get_result::<DoneRow>(conn)
         .await?
         .done)
@@ -624,8 +684,8 @@ pub async fn lease_status(
     lease: &TaskLease,
 ) -> Result<Option<TaskStatus>, SchedulerError> {
     diesel::sql_query(LEASE_STATUS)
-        .bind::<sql_types::BigInt, _>(&lease.task_id)
-        .bind::<sql_types::BigInt, _>(&lease.lock_token)
+        .bind::<sql_types::BigInt, _>(&lease.task_id())
+        .bind::<sql_types::BigInt, _>(&lease.lock_token())
         .get_result::<StatusRow>(conn)
         .await
         .optional()?
@@ -639,22 +699,141 @@ pub async fn lease_status(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+    use std::panic::AssertUnwindSafe;
     use std::time::Duration;
 
+    use diesel_async::AsyncConnection;
+    use diesel_async::AsyncPgConnection;
+    use diesel_async::SimpleAsyncConnection;
+    use futures::FutureExt;
+    use uuid::Uuid;
+
     use super::Diagnostic;
-    use super::timeout_budget;
+    use crate::EnqueueOptions;
+    use crate::LeaseDuration;
+    use crate::QueueName;
+    use crate::SchedulerError;
+    use crate::Task;
+    use crate::TaskKey;
+    use crate::TaskLease;
+    use crate::TaskName;
+    use crate::WorkerId;
+    use crate::enqueue;
+    use crate::store;
 
     #[test]
     fn diagnostic_escapes_every_nul() {
         assert_eq!(Diagnostic::new("a\0b\0").0, "a\\0b\\0");
     }
 
-    #[test]
-    fn timeout_budget_is_whole_ms_at_least_one_at_most_i32_max() {
-        assert_eq!(timeout_budget(Duration::ZERO), "1ms");
-        assert_eq!(timeout_budget(Duration::from_micros(1)), "1ms");
-        assert_eq!(timeout_budget(Duration::from_micros(1_001)), "2ms");
-        assert_eq!(timeout_budget(Duration::from_millis(100)), "100ms");
-        assert_eq!(timeout_budget(Duration::MAX), "2147483647ms");
+    struct Email;
+
+    impl Task for Email {
+        const NAME: &'static str = "email";
+        type Args = serde_json::Value;
+    }
+
+    /// A scratch schema with migration `0001` installed, like `tests/common/mod.rs` gives the
+    /// external suites. In-crate tests cannot share that module (it names the crate externally),
+    /// so this provides just the single connection and schema this test needs.
+    async fn scratch_schema() -> (AsyncPgConnection, String) {
+        let _ = dotenvy::dotenv();
+        let url = std::env::var("DATABASE_URL")
+            .expect("DATABASE_URL must be set to run this test (PostgreSQL 13+)");
+        let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+        let schema = format!("pgts_unit_{}", Uuid::new_v4().simple());
+        let sql = format!(
+            "CREATE SCHEMA \"{schema}\"; SET search_path TO \"{schema}\"; {}{}{}",
+            include_str!("../../migrations/0001_create_queue_tables/up.sql"),
+            include_str!("../../migrations/0003_admin/up.sql"),
+            if cfg!(feature = "cron") {
+                include_str!("../../migrations/0002_create_schedule_tables/up.sql")
+            } else {
+                ""
+            },
+        );
+        conn.batch_execute(&sql)
+            .await
+            .expect("create scratch schema");
+        (conn, schema)
+    }
+
+    #[tokio::test]
+    async fn wrong_worker_cannot_complete() {
+        let (mut conn, schema) = scratch_schema().await;
+        // Catch any assertion failure so the scratch schema is dropped before unwinding.
+        let result = AssertUnwindSafe(async {
+            enqueue::<Email>(
+                &mut conn,
+                TaskKey::try_from("k").unwrap(),
+                serde_json::json!({}),
+                EnqueueOptions::immediate(),
+            )
+            .await
+            .unwrap();
+            let names = vec![TaskName::try_from(Email::NAME).unwrap()];
+            let claimed = store::claim(
+                &mut conn,
+                &WorkerId::generate(),
+                &QueueName::default(),
+                &names,
+                NonZeroU32::new(1).unwrap(),
+                LeaseDuration::try_from(Duration::from_secs(60)).unwrap(),
+            )
+            .await
+            .unwrap()
+            .ready
+            .pop()
+            .unwrap();
+            let task_id = claimed.lease.task_id();
+            let before = store::task(&mut conn, task_id).await.unwrap().unwrap();
+            let before_attempts = store::attempts(&mut conn, task_id).await.unwrap();
+            // Right task and token, wrong worker: the ownership guard must fence it.
+            let imposter = TaskLease::from_parts(
+                task_id,
+                WorkerId::generate(),
+                claimed.lease.lock_token(),
+                claimed.lease.attempt_no(),
+            );
+            match store::complete(&mut conn, &imposter).await {
+                Err(SchedulerError::LostOwnership(id)) => assert_eq!(id, imposter.task_id()),
+                other => panic!("expected LostOwnership, got {other:?}"),
+            }
+            // The failed completion must leave the whole task row untouched. `TaskView` has
+            // no `PartialEq`, so its `Debug` output is the stable projection of every field
+            // (status, lease columns, attempts, due_at, last_error, updated_at, ...).
+            let after = store::task(&mut conn, task_id).await.unwrap().unwrap();
+            assert_eq!(
+                format!("{after:?}"),
+                format!("{before:?}"),
+                "rejected completion changed the task row"
+            );
+            let after_attempts = store::attempts(&mut conn, task_id).await.unwrap();
+            assert_eq!(after_attempts.len(), before_attempts.len());
+            for (after, before) in after_attempts.iter().zip(&before_attempts) {
+                assert_eq!(after.attempt_no, before.attempt_no);
+                assert_eq!(after.lock_token, before.lock_token);
+                assert_eq!(after.worker_id, before.worker_id);
+                assert_eq!(after.started_at, before.started_at);
+                assert_eq!(after.state, before.state);
+            }
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = conn
+            .batch_execute(&format!(
+                "SET search_path TO pg_catalog; DROP SCHEMA \"{schema}\" CASCADE"
+            ))
+            .await;
+        match result {
+            Err(payload) => {
+                if let Err(error) = cleanup {
+                    eprintln!("scratch schema cleanup failed: {error}");
+                }
+                std::panic::resume_unwind(payload);
+            }
+            Ok(()) => cleanup.expect("drop scratch schema"),
+        }
     }
 }

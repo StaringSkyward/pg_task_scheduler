@@ -18,7 +18,7 @@ pub struct TaskContext {
     pub task_key: TaskKey,
     /// The task's name.
     pub task_name: TaskName,
-    /// Attempts allowed in total; `lease.attempt_no` is this attempt.
+    /// Attempts allowed in total; `lease.attempt_no()` is this attempt.
     pub max_attempts: MaxAttempts,
     /// Lease expiry as of claim; not updated by heartbeats.
     pub locked_until: DateTime<Utc>,

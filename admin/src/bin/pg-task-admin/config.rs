@@ -32,6 +32,11 @@ pub enum ConfigError {
     BasePath(String),
     #[error("invalid config: auth.header {0:?} is not a valid header name")]
     Header(String),
+    #[error(
+        "invalid config: public_origin {0:?} must be http:// or https:// followed by a host, \
+         with no trailing slash, path, query or fragment"
+    )]
+    PublicOrigin(String),
 }
 
 #[derive(Deserialize)]
@@ -160,6 +165,11 @@ pub fn parse_with_env(text: &str, env: Option<String>) -> Result<StandaloneConfi
         message: e.message().to_string(),
     })?;
     let database_url = raw.database_url.or(env).ok_or(ConfigError::NoDatabaseUrl)?;
+    if let Some(origin) = &raw.public_origin
+        && !AdminConfig::valid_public_origin(origin)
+    {
+        return Err(ConfigError::PublicOrigin(origin.clone()));
+    }
     if !(raw.base_path.is_empty()
         || raw.base_path.starts_with('/') && !raw.base_path.ends_with('/'))
     {
@@ -339,6 +349,50 @@ password_hash = "$argon2id$x"
         assert_eq!(c.bind, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(c.pool_size.get(), 4);
         assert!(matches!(c.auth, Auth::TrustedHeader(ref h) if h.as_str() == "x-forwarded-user"));
+    }
+
+    #[test]
+    fn rejects_an_invalid_public_origin() {
+        for origin in [
+            "admin.example.com",
+            "ftp://admin.example.com",
+            "https://",
+            "https://admin.example.com/",
+            "https://admin.example.com/admin",
+            "https://admin.example.com?x=1",
+            "https://admin.example.com#x",
+            "https://:443",
+            "https://user@host",
+            "https://host:bogus",
+            "https://host:",
+            "https://host:0",
+            "https://host:65536",
+            "https://[::1",
+            "https://[::1]junk",
+            "https://bad host",
+        ] {
+            let t = auth(&format!(
+                "public_origin = \"{origin}\"\n[auth]\nmode = \"trusted_header\"\n"
+            ));
+            assert!(
+                matches!(
+                    parse_with_env(&t, None),
+                    Err(ConfigError::PublicOrigin(ref o)) if o == origin
+                ),
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_a_valid_public_origin() {
+        for origin in ["https://admin.example.com", "https://[::1]:8443"] {
+            let t = auth(&format!(
+                "public_origin = \"{origin}\"\n[auth]\nmode = \"trusted_header\"\n"
+            ));
+            let c = parse_with_env(&t, None).unwrap();
+            assert_eq!(c.public_origin.as_deref(), Some(origin));
+        }
     }
 
     #[test]

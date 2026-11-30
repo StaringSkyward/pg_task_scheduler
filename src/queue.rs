@@ -1,10 +1,15 @@
 //! Transactional, idempotent task enqueueing.
 
+use std::time::Duration;
+
 use chrono::DateTime;
 use chrono::Utc;
 use diesel::sql_types;
+use diesel_async::AnsiTransactionManager;
+use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
+use diesel_async::TransactionManager;
 use serde::de::DeserializeOwned;
 
 use crate::error::SchedulerError;
@@ -169,10 +174,12 @@ impl EnqueuedRow {
 // nothing changed; PostgreSQL delivers one notification per transaction however many are sent.
 const INSERT: &str = r#"
     WITH ins AS (
-        INSERT INTO queue_tasks (task_key, task_name, payload, priority, due_at, max_attempts, queue)
-        VALUES ($1, $2, $3, $4, COALESCE($5, statement_timestamp()), $6, $7)
+        INSERT INTO queue_tasks (task_key, task_name, priority, due_at, max_attempts, queue)
+        VALUES ($1, $2, $4, COALESCE($5, statement_timestamp()), $6, $7)
         ON CONFLICT (task_key) DO NOTHING
         RETURNING id, status, due_at
+    ), p AS (
+        INSERT INTO queue_task_payloads (task_id, payload) SELECT id, $3 FROM ins
     )
     SELECT id, status, due_at, pg_notify('queue_available', '') FROM ins
 "#;
@@ -181,9 +188,9 @@ const INSERT: &str = r#"
 // decodes it (text, then `Value`, then `T::Args`), equals the new arguments by `PartialEq`.
 // Equal sets match in any serialization order, and `Value` still tells `1` from `1.0`.
 const EXISTING: &str = r#"
-    SELECT id, status, due_at, task_name = $2 AS same_name, payload::text AS stored
-    FROM queue_tasks
-    WHERE task_key = $1
+    SELECT t.id, t.status, t.due_at, t.task_name = $2 AS same_name, p.payload::text AS stored
+    FROM queue_tasks t JOIN queue_task_payloads p ON p.task_id = t.id
+    WHERE t.task_key = $1
 "#;
 
 /// Enqueue a task on the caller's connection. If that connection is in a
@@ -275,8 +282,7 @@ pub async fn enqueue<T: Task>(
 }
 
 // Administrative replay: dead or cancelled → queued with the same task_key, and lock_token + 1
-// fences a very late worker. The audit row and its one membership row (the task it changed,
-// queue_admin_action_tasks) commit with the transition.
+// fences a very late worker. The audit row names the task and commits with the transition.
 #[doc(hidden)]
 pub const REPLAY: &str = r#"
     WITH target AS (
@@ -284,39 +290,61 @@ pub const REPLAY: &str = r#"
         WHERE id = $1 AND status IN ('dead', 'cancelled')
         FOR UPDATE
     ), act AS (
-        INSERT INTO queue_admin_actions (action, task_name, queue, operator, reason)
-        SELECT 'replay', task_name, queue, $2, $3 FROM target
+        INSERT INTO queue_admin_actions (action, task_id, task_name, queue, operator, reason)
+        SELECT 'replay', id, task_name, queue, $2, $3 FROM target
         RETURNING id
     ), replayed AS (
         UPDATE queue_tasks t
         SET status = 'queued', attempts = 0, due_at = statement_timestamp(), locked_by = NULL,
-            lock_token = lock_token + 1, locked_until = NULL, last_error = NULL,
+            lock_token = lock_token + 1, locked_until = NULL,
             completed_at = NULL, updated_at = statement_timestamp()
         FROM target
         WHERE t.id = target.id
         RETURNING t.id
-    ), member AS (
-        INSERT INTO queue_admin_action_tasks (action_id, action, task_id)
-        SELECT act.id, 'replay', replayed.id FROM act, replayed
     )
     SELECT pg_notify('queue_available', '') FROM replayed
 "#;
 
+/// Bound on a top-level [`replay`] transaction, so a dropped replay cannot hold its row locks.
+pub(crate) const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Requeue a dead or cancelled task with a fresh attempt budget and audit it. `false` if the task
 /// is missing or neither. Keeps the same `task_key`; use a new key for a genuinely new effect.
+///
+/// A top-level call sets `lock_timeout`, `statement_timeout` and
+/// `idle_in_transaction_session_timeout` to 30 s, keeping a stricter non-zero session value, so a
+/// dropped replay's server session ends and releases its locks. A nested call sets none of them,
+/// so it does not shorten the caller's outer transaction timeouts.
 pub async fn replay(
     conn: &mut AsyncPgConnection,
     id: TaskId,
     operator: &str,
     reason: &str,
 ) -> Result<bool, SchedulerError> {
-    let n = diesel::sql_query(REPLAY)
-        .bind::<sql_types::BigInt, _>(id)
-        .bind::<sql_types::Text, _>(operator)
-        .bind::<sql_types::Text, _>(reason)
-        .execute(conn)
-        .await?;
-    Ok(n == 1)
+    let top_level = AnsiTransactionManager::transaction_manager_status_mut(conn)
+        .transaction_depth()?
+        .is_none();
+    conn.transaction::<bool, SchedulerError, _>(async |conn| {
+        if top_level {
+            crate::store::bounds::set_timeouts(conn, REPLAY_TIMEOUT).await?;
+        }
+        let n = diesel::sql_query(REPLAY)
+            .bind::<sql_types::BigInt, _>(id)
+            .bind::<sql_types::Text, _>(operator)
+            .bind::<sql_types::Text, _>(reason)
+            .execute(conn)
+            .await?;
+        if n == 1 {
+            // The CTE cannot see errors committed during its lock wait; READ COMMITTED
+            // gives this subsequent statement a later snapshot.
+            diesel::sql_query("DELETE FROM queue_task_errors WHERE task_id = $1")
+                .bind::<sql_types::BigInt, _>(id)
+                .execute(conn)
+                .await?;
+        }
+        Ok(n == 1)
+    })
+    .await
 }
 
 /// Serialize `args` to the JSON the worker will later parse. `serde_json::to_value`

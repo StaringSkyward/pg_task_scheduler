@@ -21,7 +21,8 @@ impl pg_task_scheduler::Task for AdminTask {
 
 /// The admin router as an authenticated `ops@example` sees it.
 fn app(db: &TestDb) -> Router {
-    router(db.pool.clone(), AdminConfig::default()).layer(Extension(Operator("ops@example".into())))
+    router(db.pool.clone(), AdminConfig::default())
+        .layer(Extension(Operator::new("ops@example".into()).unwrap()))
 }
 
 /// Send one request through the router and return the response status. `oneshot`
@@ -32,6 +33,7 @@ async fn status_of(app: Router, method: Method, uri: String) -> StatusCode {
         Request::builder()
             .method(method)
             .uri(uri)
+            .header("sec-fetch-site", "same-origin")
             .body(Body::empty())
             .unwrap(),
     )
@@ -191,7 +193,10 @@ async fn send(
     uri: String,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, Vec<u8>) {
-    let mut req = Request::builder().method(method).uri(uri);
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("sec-fetch-site", "same-origin");
     let body = match body {
         Some(v) => {
             req = req.header("content-type", "application/json");
@@ -251,9 +256,10 @@ async fn task_route_payload_is_json_or_unreadable() {
     let readable = enqueue_one(&db).await;
     let unreadable = db
         .scalar(
-            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name, payload) \
-             VALUES ('bad', 'admin-task', '{\"x\":1e500}'::jsonb) RETURNING id) \
-             SELECT id AS n FROM t",
+            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
+             VALUES ('bad', 'admin-task') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) \
+             SELECT id, '{\"x\":1e500}'::jsonb FROM t) SELECT id AS n FROM t",
         )
         .await;
     let mut conn = db.pool.get().await.unwrap();
@@ -306,7 +312,9 @@ async fn task_route_task_key_is_valid_or_invalid() {
     let bad = db
         .scalar(
             "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
-             VALUES (repeat('x', 300), 'admin-task') RETURNING id) SELECT id AS n FROM t",
+             VALUES (repeat('x', 300), 'admin-task') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{}'::jsonb FROM t) \
+             SELECT id AS n FROM t",
         )
         .await;
     let get = |id: i64| send(app(&db), Method::GET, format!("/api/tasks/{id}"), None);
@@ -357,8 +365,9 @@ async fn replay_route_requeues_dead_task_and_409s_otherwise() {
     let mut conn = db.pool.get().await.unwrap();
     diesel_async::RunQueryDsl::execute(
         diesel::sql_query(format!(
-            "UPDATE queue_tasks SET status = 'dead', attempts = max_attempts, \
-             last_error = 'boom', completed_at = now() WHERE id = {}",
+            "WITH dead AS (UPDATE queue_tasks SET status = 'dead', attempts = max_attempts, \
+             completed_at = now() WHERE id = {} RETURNING id) \
+             INSERT INTO queue_task_errors (task_id, last_error) SELECT id, 'boom' FROM dead",
             id.0
         )),
         &mut conn,
@@ -376,8 +385,7 @@ async fn replay_route_requeues_dead_task_and_409s_otherwise() {
     let n = db
         .scalar(&format!(
             "SELECT count(*) AS n FROM queue_admin_actions a \
-             JOIN queue_admin_action_tasks m ON m.action_id = a.id \
-             WHERE a.action = 'replay' AND m.task_id = {} \
+             WHERE a.action = 'replay' AND a.task_id = {} \
              AND operator = 'ops@example' AND reason = 'fixed config'",
             id.0
         ))
@@ -399,8 +407,9 @@ async fn replay_route_requires_reason() {
     let mut conn = db.pool.get().await.unwrap();
     diesel_async::RunQueryDsl::execute(
         diesel::sql_query(format!(
-            "UPDATE queue_tasks SET status = 'dead', attempts = max_attempts, \
-             last_error = 'boom', completed_at = now() WHERE id = {}",
+            "WITH dead AS (UPDATE queue_tasks SET status = 'dead', attempts = max_attempts, \
+             completed_at = now() WHERE id = {} RETURNING id) \
+             INSERT INTO queue_task_errors (task_id, last_error) SELECT id, 'boom' FROM dead",
             id.0
         )),
         &mut conn,
@@ -408,7 +417,7 @@ async fn replay_route_requires_reason() {
     .await
     .unwrap();
     let uri = format!("/api/tasks/{}/replay", id.0);
-    for reason in ["", "   "] {
+    for reason in ["", "   ", "\u{a0}"] {
         let req = serde_json::json!({ "reason": reason });
         let (status, body) = send(app(&db), Method::POST, uri.clone(), Some(req)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{reason:?}");

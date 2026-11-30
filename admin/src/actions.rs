@@ -64,11 +64,15 @@ fn fail(
     )
 }
 
-fn db_fail(state: &AppState<impl SchedulerPool>, e: SchedulerError) -> Response {
-    let status = match e {
+fn db_status(e: &SchedulerError) -> StatusCode {
+    match e {
         SchedulerError::Pool(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
+    }
+}
+
+fn db_fail(state: &AppState<impl SchedulerPool>, e: SchedulerError) -> Response {
+    let status = db_status(&e);
     fail(state, status, e.to_string())
 }
 
@@ -92,7 +96,7 @@ struct ReasonForm {
 
 async fn cancel<P: SchedulerPool>(
     State(state): State<AppState<P>>,
-    Operator(op): Operator,
+    op: Operator,
     Path(id): Path<i64>,
     Form(f): Form<ReasonForm>,
 ) -> Response {
@@ -104,7 +108,7 @@ async fn cancel<P: SchedulerPool>(
         Ok(c) => c,
         Err(e) => return db_fail(&state, SchedulerError::Pool(e)),
     };
-    match store::cancel(&mut conn, TaskId(id), &op, &reason).await {
+    match store::cancel(&mut conn, TaskId(id), op.as_str(), &reason).await {
         Ok(CancelOutcome::Cancelled) => to_task(&state, id),
         Ok(CancelOutcome::Busy) => fail(&state, StatusCode::CONFLICT, "Task is busy; try again."),
         Ok(CancelOutcome::NotCancellable) => fail(
@@ -118,7 +122,7 @@ async fn cancel<P: SchedulerPool>(
 
 async fn replay_task<P: SchedulerPool>(
     State(state): State<AppState<P>>,
-    Operator(op): Operator,
+    op: Operator,
     Path(id): Path<i64>,
     Form(f): Form<ReasonForm>,
 ) -> Response {
@@ -130,7 +134,7 @@ async fn replay_task<P: SchedulerPool>(
         Ok(c) => c,
         Err(e) => return db_fail(&state, SchedulerError::Pool(e)),
     };
-    match replay(&mut conn, TaskId(id), &op, &reason).await {
+    match replay(&mut conn, TaskId(id), op.as_str(), &reason).await {
         Ok(true) => to_task(&state, id),
         Ok(false) => fail(
             &state,
@@ -155,7 +159,7 @@ struct QueueForm {
 
 async fn queue<P: SchedulerPool>(
     State(state): State<AppState<P>>,
-    Operator(op): Operator,
+    op: Operator,
     Form(f): Form<QueueForm>,
     pause: bool,
 ) -> Response {
@@ -171,9 +175,9 @@ async fn queue<P: SchedulerPool>(
         Err(e) => return db_fail(&state, SchedulerError::Pool(e)),
     };
     let r = if pause {
-        store::pause_queue(&mut conn, &queue, &op, &reason).await
+        store::pause_queue(&mut conn, &queue, op.as_str(), &reason).await
     } else {
-        store::resume_queue(&mut conn, &queue, &op, &reason).await
+        store::resume_queue(&mut conn, &queue, op.as_str(), &reason).await
     };
     match r {
         Ok(_) => Redirect::to(&format!("{}/overview", state.config.base_path)).into_response(),
@@ -258,8 +262,9 @@ struct ResultPage<'a> {
     p: &'a BulkParams,
     verb: &'a str,
     action_id: i64,
-    affected: i64,
+    affected: Option<i64>,
     budget_spent: bool,
+    failure: Option<String>,
 }
 
 async fn confirm<P: SchedulerPool>(
@@ -313,7 +318,7 @@ async fn confirm<P: SchedulerPool>(
 
 async fn bulk<P: SchedulerPool>(
     State(state): State<AppState<P>>,
-    Operator(op): Operator,
+    op: Operator,
     Form(p): Form<BulkParams>,
 ) -> Response {
     if !p.action_id.is_empty() {
@@ -338,18 +343,42 @@ async fn bulk<P: SchedulerPool>(
         Ok(c) => c,
         Err(e) => return db_fail(&state, SchedulerError::Pool(e)),
     };
-    let out = match &b.action {
-        BulkAction::Replay { error } => {
-            store::replay_matching(&mut conn, &b.filter, error, &op, &reason, BULK_BUDGET).await
-        }
-        BulkAction::Cancel => {
-            store::cancel_matching(&mut conn, &b.filter, &op, &reason, BULK_BUDGET).await
-        }
+    let id = match store::start_bulk(&mut conn, &b.action, &b.filter, op.as_str(), &reason).await {
+        Ok(id) => id,
+        Err(e) => return db_fail(&state, e),
     };
-    match out {
-        Ok(o) => result(&state, &p, &b.action, o),
-        Err(e) => db_fail(&state, e),
+    match store::resume_bulk(&mut conn, id, BULK_BUDGET).await {
+        Ok(Some(o)) => result(&state, &p, &b.action, id, o),
+        Ok(None) => db_fail(
+            &state,
+            SchedulerError::Invariant("bulk action disappeared after start"),
+        ),
+        Err(e) => bulk_failure(&state, &p, &b.action, id, e),
     }
+}
+
+/// The bulk result page for a failed run, keeping the action id so Continue can retry it.
+fn bulk_failure(
+    state: &AppState<impl SchedulerPool>,
+    p: &BulkParams,
+    action: &BulkAction,
+    action_id: i64,
+    e: SchedulerError,
+) -> Response {
+    let status = db_status(&e);
+    render(
+        ResultPage {
+            base: &state.config.base_path,
+            refresh: 0,
+            p,
+            verb: verb(action),
+            action_id,
+            affected: None,
+            budget_spent: false,
+            failure: Some(e.to_string()),
+        },
+        status,
+    )
 }
 
 /// Continue: more batches of the bulk action `id`, under its own filter, operator and reason.
@@ -358,13 +387,16 @@ async fn resume<P: SchedulerPool>(state: &AppState<P>, id: &str) -> Response {
         return fail(state, StatusCode::BAD_REQUEST, "Invalid action id.");
     };
     let not_found = || fail(state, StatusCode::NOT_FOUND, "No bulk action has that id.");
+    // The real action and filter are unknown if the lookup fails, but the failure page only
+    // needs the id: keeping it lets Continue retry the same durable action.
+    let failure = |e| bulk_failure(state, &BulkParams::default(), &BulkAction::Cancel, id, e);
     let mut conn = match state.pool.acquire().await {
         Ok(c) => c,
-        Err(e) => return db_fail(state, SchedulerError::Pool(e)),
+        Err(e) => return failure(SchedulerError::Pool(e)),
     };
     let found = match store::admin_action(&mut conn, id, state.config.overview.count_cap).await {
         Ok(a) => a,
-        Err(e) => return db_fail(state, e),
+        Err(e) => return failure(e),
     };
     let Some(AdminAction {
         target:
@@ -401,9 +433,9 @@ async fn resume<P: SchedulerPool>(state: &AppState<P>, id: &str) -> Response {
         ..Default::default()
     };
     match store::resume_bulk(&mut conn, id, BULK_BUDGET).await {
-        Ok(Some(o)) => result(state, &p, &action, o),
+        Ok(Some(o)) => result(state, &p, &action, id, o),
         Ok(None) => not_found(),
-        Err(e) => db_fail(state, e),
+        Err(e) => bulk_failure(state, &p, &action, id, e),
     }
 }
 
@@ -411,6 +443,7 @@ fn result(
     state: &AppState<impl SchedulerPool>,
     p: &BulkParams,
     action: &BulkAction,
+    action_id: i64,
     o: BulkOutcome,
 ) -> Response {
     render(
@@ -422,9 +455,10 @@ fn result(
                 BulkAction::Replay { .. } => "replayed",
                 BulkAction::Cancel => "cancelled",
             },
-            action_id: o.action_id,
-            affected: o.affected,
+            action_id,
+            affected: Some(o.affected),
             budget_spent: o.stopped == BulkStop::BudgetSpent,
+            failure: None,
         },
         StatusCode::OK,
     )
@@ -498,8 +532,9 @@ mod tests {
             p: &p,
             verb: "cancelled",
             action_id: 7,
-            affected: 500,
+            affected: Some(500),
             budget_spent: true,
+            failure: None,
         }
         .render()
         .unwrap();

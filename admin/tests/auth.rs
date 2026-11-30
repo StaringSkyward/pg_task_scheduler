@@ -14,6 +14,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use common::TestDb;
 use pg_task_scheduler_admin::AdminConfig;
 use pg_task_scheduler_admin::Operator;
+use pg_task_scheduler_admin::auth::AuthConfigError;
 use pg_task_scheduler_admin::auth::BasicUser;
 use pg_task_scheduler_admin::auth::hash_password;
 use pg_task_scheduler_admin::auth::with_basic_auth;
@@ -46,8 +47,9 @@ async fn kill(db: &TestDb, id: i64) {
     let mut conn = db.pool.get().await.unwrap();
     diesel_async::RunQueryDsl::execute(
         diesel::sql_query(format!(
-            "UPDATE queue_tasks SET status = 'dead', attempts = max_attempts, \
-             last_error = 'boom', completed_at = now() WHERE id = {id}"
+            "WITH dead AS (UPDATE queue_tasks SET status = 'dead', attempts = max_attempts, \
+             completed_at = now() WHERE id = {id} RETURNING id) \
+             INSERT INTO queue_task_errors (task_id, last_error) SELECT id, 'boom' FROM dead"
         )),
         &mut conn,
     )
@@ -133,7 +135,7 @@ async fn responses_forbid_framing() {
     let db = TestDb::new().await;
     let bare = || router(db.pool.clone(), AdminConfig::default());
     let page = send(
-        &bare().layer(Extension(Operator("ops".into()))),
+        &bare().layer(Extension(Operator::new("ops".into()).unwrap())),
         Method::GET,
         "/",
         &[],
@@ -203,6 +205,8 @@ async fn basic_auth_accepts_valid_rejects_invalid() {
     for bad in [
         vec![("authorization", basic("alice", "wrong"))],
         vec![("authorization", basic("mallory", "s3cret"))],
+        // A NUL in the decoded name can never match a configured operator.
+        vec![("authorization", basic("ops\0x", "s3cret"))],
         vec![("authorization", "Basic not-base64!".to_owned())],
         vec![("authorization", "Bearer abc".to_owned())],
         vec![],
@@ -256,13 +260,21 @@ async fn trusted_header_sets_operator() {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{headers:?}");
     }
 
-    let resp = send(&app, Method::POST, &uri, &[("x-forwarded-user", "carol")]).await;
+    let resp = send(
+        &app,
+        Method::POST,
+        &uri,
+        &[
+            ("x-forwarded-user", "carol"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     let n = db
         .scalar(&format!(
             "SELECT count(*) AS n FROM queue_admin_actions a \
-             JOIN queue_admin_action_tasks m ON m.action_id = a.id \
-             WHERE a.action = 'replay' AND m.task_id = {id} AND operator = 'carol'"
+             WHERE a.action = 'replay' AND a.task_id = {id} AND operator = 'carol'"
         ))
         .await;
     assert_eq!(n, 1);
@@ -270,15 +282,16 @@ async fn trusted_header_sets_operator() {
 }
 
 #[tokio::test]
-async fn csrf_rejects_cross_site_post() {
+async fn csrf_requires_fetch_metadata_or_exact_public_origin() {
     let db = TestDb::new().await;
     let authed = |config: AdminConfig| {
-        router(db.pool.clone(), config).layer(Extension(Operator("ops@example".into())))
+        router(db.pool.clone(), config)
+            .layer(Extension(Operator::new("ops@example".into()).unwrap()))
     };
     let app = authed(AdminConfig::default());
     // A missing task: a request past the CSRF guard gets 409, a rejected one 403.
     let uri = "/api/tasks/999999/replay";
-    let cases: [(&[(&str, &str)], StatusCode); 7] = [
+    let cases: [(&[(&str, &str)], StatusCode); 6] = [
         (&[("sec-fetch-site", "cross-site")], StatusCode::FORBIDDEN),
         (&[("sec-fetch-site", "same-site")], StatusCode::FORBIDDEN),
         (
@@ -289,16 +302,17 @@ async fn csrf_rejects_cross_site_post() {
             &[("origin", "null"), ("host", "admin.local")],
             StatusCode::FORBIDDEN,
         ),
-        (
-            &[("origin", "http://admin.local"), ("host", "admin.local")],
-            StatusCode::CONFLICT,
-        ),
-        (&[("sec-fetch-site", "same-origin")], StatusCode::CONFLICT),
-        (&[], StatusCode::CONFLICT),
+        (&[("origin", "http://admin.local")], StatusCode::FORBIDDEN),
+        (&[], StatusCode::FORBIDDEN),
     ];
     for (headers, want) in cases {
         let resp = send(&app, Method::POST, uri, headers).await;
         assert_eq!(resp.status(), want, "{headers:?}");
+    }
+    // Fetch metadata passes even without public_origin.
+    for site in ["same-origin", "none"] {
+        let resp = send(&app, Method::POST, uri, &[("sec-fetch-site", site)]).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{site}");
     }
     // Sec-Fetch-Site wins over a matching Origin.
     let resp = send(
@@ -313,15 +327,26 @@ async fn csrf_rejects_cross_site_post() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    // GETs are not checked.
-    let resp = send(
-        &app,
-        Method::GET,
-        "/api/tasks/999999",
-        &[("sec-fetch-site", "cross-site")],
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // Safe methods are not checked.
+    for (method, want) in [
+        (Method::GET, StatusCode::NOT_FOUND),
+        (Method::HEAD, StatusCode::NOT_FOUND),
+        (Method::OPTIONS, StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let resp = send(&app, method.clone(), "/api/tasks/999999", &[]).await;
+        assert_eq!(resp.status(), want, "{method}");
+    }
+    #[cfg(feature = "cron")]
+    {
+        let resp = send(
+            &app,
+            Method::DELETE,
+            "/api/jobs/00000000-0000-0000-0000-000000000000",
+            &[],
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
 
     // Behind a proxy that rewrites Host, public_origin is what matches.
     let behind_proxy = authed(AdminConfig {
@@ -329,7 +354,7 @@ async fn csrf_rejects_cross_site_post() {
         ..AdminConfig::default()
     });
     let resp = send(
-        &behind_proxy,
+        &behind_proxy.clone(),
         Method::POST,
         uri,
         &[
@@ -339,5 +364,87 @@ async fn csrf_rejects_cross_site_post() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
+    // A scheme mismatch is rejected even though the host matches.
+    let resp = send(
+        &behind_proxy,
+        Method::POST,
+        uri,
+        &[("origin", "http://admin.example.com")],
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     db.cleanup().await;
+}
+
+#[test]
+fn an_unsupported_argon2_version_fails_at_load() {
+    let password_hash = hash_password("x").replacen("v=19", "v=99", 1);
+    let result = with_basic_auth(
+        Router::new(),
+        vec![BasicUser {
+            name: "alice".into(),
+            password_hash,
+        }],
+    );
+    assert!(matches!(result, Err(AuthConfigError::InvalidHash { ref user }) if user == "alice"));
+}
+
+#[test]
+fn an_incomplete_argon2_hash_fails_at_load() {
+    let result = with_basic_auth(
+        Router::new(),
+        vec![BasicUser {
+            name: "alice".into(),
+            password_hash: "$argon2id$v=99$m=19456,t=2,p=1".into(),
+        }],
+    );
+    assert!(matches!(result, Err(AuthConfigError::InvalidHash { ref user }) if user == "alice"));
+}
+
+#[test]
+fn a_hash_missing_only_its_output_fails_at_load() {
+    let complete = hash_password("x");
+    let password_hash = complete.rsplit_once('$').unwrap().0.to_owned();
+    let result = with_basic_auth(
+        Router::new(),
+        vec![BasicUser {
+            name: "alice".into(),
+            password_hash,
+        }],
+    );
+    assert!(matches!(result, Err(AuthConfigError::InvalidHash { ref user }) if user == "alice"));
+}
+
+#[test]
+fn a_valid_hash_still_loads() {
+    let result = with_basic_auth(
+        Router::new(),
+        vec![BasicUser {
+            name: "alice".into(),
+            password_hash: hash_password("x"),
+        }],
+    );
+    assert!(result.is_ok());
+}
+
+#[test]
+fn with_basic_auth_rejects_a_nul_name() {
+    let result = with_basic_auth(
+        Router::new(),
+        vec![BasicUser {
+            name: "ops\0x".into(),
+            password_hash: hash_password("x"),
+        }],
+    );
+    assert!(matches!(result, Err(AuthConfigError::InvalidUser { ref user }) if user == "ops\0x"));
+}
+
+#[tokio::test]
+async fn a_whitespace_trusted_header_is_unauthorized() {
+    let app = with_trusted_header(
+        Router::new().route("/", axum::routing::get(|| async { StatusCode::OK })),
+        HeaderName::from_static("x-forwarded-user"),
+    );
+    let response = send(&app, Method::GET, "/", &[("x-forwarded-user", "\u{a0}")]).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

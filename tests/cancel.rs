@@ -11,7 +11,6 @@ use std::time::Instant;
 use common::TestDb;
 use diesel_async::AsyncPgConnection;
 use diesel_async::SimpleAsyncConnection;
-use pg_task_scheduler::AttemptOutcome;
 use pg_task_scheduler::ClaimedTask;
 use pg_task_scheduler::EnqueueOptions;
 use pg_task_scheduler::QueueName;
@@ -71,10 +70,10 @@ async fn claim_one(conn: &mut AsyncPgConnection) -> ClaimedTask {
 /// Insert a task already in `status` (terminal statuses need `completed_at`).
 async fn insert_with_status(db: &TestDb, key: &str, status: &str) -> TaskId {
     let mut conn = db.pool.get().await.unwrap();
-    conn.batch_execute(&format!(
+    conn.batch_execute(&common::with_payloads(&format!(
         "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
          VALUES ('{key}', 'job', '{status}', now())"
-    ))
+    )))
     .await
     .unwrap();
     TaskId(
@@ -149,10 +148,7 @@ async fn cancel_running_task_closes_attempt_and_fences_worker() {
     assert_eq!(t.state.status(), TaskStatus::Cancelled); // and no lock fields
     let attempts = store::attempts(&mut conn, id).await.unwrap();
     assert_eq!(attempts.len(), 1);
-    assert_eq!(
-        common::outcome(&attempts[0]),
-        Some(AttemptOutcome::Cancelled)
-    );
+    assert_eq!(common::outcome(&attempts[0]), Some("cancelled"));
     assert_eq!(
         common::error_of(&attempts[0]),
         Some("cancelled by operator")
@@ -183,13 +179,14 @@ async fn lease_status_is_none_for_another_token() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
     enqueue_job(&mut conn, "k").await;
-    let mut lease = claim_one(&mut conn).await.lease;
+    let stale = claim_one(&mut conn).await.lease;
     assert_eq!(
-        store::lease_status(&mut conn, &lease).await.unwrap(),
+        store::lease_status(&mut conn, &stale).await.unwrap(),
         Some(TaskStatus::Running)
     );
-    lease.lock_token.0 += 1;
-    assert_eq!(store::lease_status(&mut conn, &lease).await.unwrap(), None);
+    store::release(&mut conn, &stale).await.unwrap();
+    let _current = claim_one(&mut conn).await;
+    assert_eq!(store::lease_status(&mut conn, &stale).await.unwrap(), None);
     drop(conn);
     db.cleanup().await;
 }

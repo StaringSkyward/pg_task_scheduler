@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![doc = "Items marked `#[doc(hidden)]` are not part of the public API and carry no semver promise."]
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -50,13 +51,14 @@ pub use crate::jobs::CreateJob;
 #[cfg(feature = "cron")]
 pub use crate::jobs::ScheduleUpdate;
 pub use crate::models::Attempt;
+pub use crate::models::AttemptClose;
 pub use crate::models::AttemptNo;
 pub use crate::models::AttemptNoError;
-pub use crate::models::AttemptOutcome;
 pub use crate::models::AttemptRun;
 pub use crate::models::AttemptState;
 pub use crate::models::ClaimedTask;
 pub use crate::models::CleanupSummary;
+pub use crate::models::FailureOutcome;
 #[cfg(feature = "cron")]
 pub use crate::models::Job;
 #[cfg(feature = "cron")]

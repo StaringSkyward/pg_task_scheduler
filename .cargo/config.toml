@@ -1,0 +1,5 @@
+[env]
+# Plain `cargo test` sizes its threads by CPU count (22 here), overrunning PostgreSQL's
+# 100-connection limit. Match nextest's 14 threads (14 x 7 connections); an explicit
+# RUST_TEST_THREADS or --test-threads still wins.
+RUST_TEST_THREADS = "14"

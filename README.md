@@ -8,7 +8,7 @@ scheduled tasks, and retries all use the same `due_at` mechanism.
 **Status: early alpha.** The API and the database schema may change between 0.x
 releases.
 
-Requires PostgreSQL 13 or later, Rust 1.88 or later, Tokio, Diesel 2.3 and
+Requires PostgreSQL 14 or later, Rust 1.88 or later, Tokio, Diesel 2.3 and
 `diesel-async` 0.9. The migrations require a UTF8 database, and fail at once in
 any other encoding.
 
@@ -97,6 +97,31 @@ the worker registry are part of the core crate and always on.
 
 Roles that write the queue tables need EXECUTE on `queue_is_identifier(text)`,
 which PUBLIC has by default.
+
+For a Diesel host, run this from the host crate's root after adding the dependency.
+It locates the packaged source with Cargo, and copies `0001` and `0003` (required by
+the core crate) into ordered host migrations. Uncomment the `0002` lines when using
+`cron`. The database and schema in `DATABASE_URL` must already exist; its
+`search_path` selects the schema for both Diesel's migration table and the queue.
+
+```sh
+set -eu
+manifest_path=$(cargo metadata --format-version 1 |
+  python3 -c 'import json, sys; metadata = json.load(sys.stdin); print(next(package["manifest_path"] for package in metadata["packages"] if package["name"] == "pg_task_scheduler"))')
+crate_dir=$(CDPATH= cd -- "$(dirname -- "$manifest_path")" && pwd)
+stamp=$(date -u +%Y%m%d%H%M%S)
+mkdir -p "migrations/${stamp}_pg_task_scheduler_queue"
+cp "$crate_dir/migrations/0001_create_queue_tables/up.sql" \
+  "migrations/${stamp}_pg_task_scheduler_queue/up.sql"
+# With the `cron` feature, uncomment these two lines:
+# mkdir -p "migrations/$((stamp + 1))_pg_task_scheduler_schedule"
+# cp "$crate_dir/migrations/0002_create_schedule_tables/up.sql" "migrations/$((stamp + 1))_pg_task_scheduler_schedule/up.sql"
+mkdir -p "migrations/$((stamp + 2))_pg_task_scheduler_admin"
+cp "$crate_dir/migrations/0003_admin/up.sql" \
+  "migrations/$((stamp + 2))_pg_task_scheduler_admin/up.sql"
+export DATABASE_URL='postgres://user:password@localhost/app?options=-c%20search_path%3Dapp'
+diesel migration run
+```
 
 ## Enqueue
 
@@ -214,6 +239,14 @@ handler itself never sees that token fire; only work it spawned with a clone of
 the token does, and that work must stop issuing new non-idempotent side
 effects.
 
+One more builder setting bounds every background database wait:
+
+- `.stall_timeout(d)` is the longest one background database wait may take
+  before it counts as failed: a pool acquire, or a lock wait, statement or idle
+  gap in one of the runtime's transactions (default 30 s; `build()` rejects
+  anything under 1 µs or over 5 years). A pool acquire that exceeds it fails
+  with "timed out waiting for a connection".
+
 Handlers classify every failure:
 
 - `TaskError::retry(..)` requeues with exponential backoff and jitter until
@@ -292,10 +325,11 @@ it is released and reclaimed at every deploy and never reaches `dead`. Put
 timeouts on a handler's own awaits.
 
 With the `cron` feature, shutdown can also cut off a materializer transaction,
-which stays open on its pooled connection holding its schedule row lock. The
-transaction sets `idle_in_transaction_session_timeout` to 30 s, so the server
-ends it after 30 s idle; until then, if the host keeps its pool alive after
-`run_until_shutdown` returns, other workers skip that schedule.
+which holds its schedule row lock. The pool discards that connection, which
+ends the session and releases the lock. The transaction also sets
+`idle_in_transaction_session_timeout` to at most `stall_timeout` (default 30 s),
+so the server ends it after that long idle if the connection survives; a
+stricter non-zero host value is preserved.
 
 ```rust,no_run
 use std::time::Duration;
@@ -431,8 +465,23 @@ command key, topic or payload, `complete_with_outbox` returns
 `SchedulerError::OutboxConflict` and the completion rolls back. A retry cannot
 fix it, so classify it with `TaskError::permanent`.
 
-Publishing `queue_outbox` rows is the application's job. The relay must set
-`published_at`, and receivers must deduplicate by `command_key`.
+Publishing `queue_outbox` rows is the application's job. Completion also inserts
+a `queue_outbox_pending` row. In one transaction, poll and lock pending commands:
+
+```sql
+SELECT o.id, o.command_key, o.topic, o.payload FROM queue_outbox_pending p JOIN queue_outbox o ON o.id = p.outbox_id ORDER BY p.outbox_id LIMIT $1 FOR UPDATE OF p SKIP LOCKED
+```
+
+Deliver them, then publish by deleting their pending rows before committing:
+
+```sql
+DELETE FROM queue_outbox_pending WHERE outbox_id = ANY($1)
+```
+
+A crash before that commit leaves the commands pending, so delivery is at least
+once and receivers must deduplicate by `command_key`. Publication time is not
+recorded. Once published, a row is kept for `Retention::outbox_published` after
+its creation; pending rows are never deleted by retention.
 
 ## Running Queues
 
@@ -550,21 +599,33 @@ scanning retained rows (see
 - **Reaper:** every worker runs it every `reaper_interval`. Expired leases go
   back to `queued` after `crash_retry_delay`, or to `dead` when no attempts
   remain. Running it on many instances is safe.
-- **Retention:** the same maintenance task deletes `done`, `dead` and
+  The reaper has a loop and a connection of its own, so nothing else (retention,
+  the registry) can hold it up. A reap that fails keeps health `Degraded` until a
+  reap succeeds.
+- **Retention:** a second loop, on its own connection, deletes `done`, `dead` and
   `cancelled` rows and published outbox rows older than their `Retention`
   periods, in bounded batches. `cancelled` rows are kept for `Retention.dead`,
   and each of the three task deletes has its own `batch_size` budget.
-  Attempt history is deleted with its task. Each round reaps one batch before
-  it deletes one, so a retention backlog never delays lease recovery.
-  Maintenance covers the whole schema: every scheduler on it deletes from the
+  Attempt history is deleted with its task. A retention backlog, or a lock that
+  blocks its deletes, never delays lease recovery. A failed cleanup is logged
+  and counted in `pg_task_scheduler_cleanup_failures_total`; it does not change
+  health. Outbox cleanup runs in its own transaction, separate from the task
+  deletes, so a failing outbox cleanup never rolls back task deletes, and its
+  scan is bounded to one `batch_size` window advanced by a cursor. Retention
+  covers the whole schema: every scheduler on it deletes from the
   same tables. So schedulers sharing a schema must use the same `Retention`, and
   the shortest one sets every producer's idempotency horizon.
 - **Replay:** `queue::replay(conn, task_id, operator, reason)` moves a `dead`
   or `cancelled` task back to `queued`, due now, with the same `task_key`. It
   resets `attempts`, clears `last_error`, bumps `lock_token`, and wakes workers.
-  Each replay is recorded in `queue_admin_actions`, with the task it changed in
-  `queue_admin_action_tasks`. Enqueue a new `task_key` instead if you want a new
-  external effect.
+  Each replay is recorded in `queue_admin_actions`, naming the task it changed
+  in `task_id` (single actions write no `queue_admin_action_tasks` row;
+  membership rows are bulk-only). A top-level `queue::replay` (and each bulk
+  replay batch) runs in a transaction bounded to 30 s (`lock_timeout`,
+  `statement_timeout` and `idle_in_transaction_session_timeout`, keeping a
+  stricter non-zero host value), so a dropped replay's session ends and
+  releases its row locks; a nested call leaves its caller's timeouts alone.
+  Enqueue a new `task_key` instead if you want a new external effect.
 - **Cancel:** `store::cancel(conn, task_id, operator, reason)` moves a `queued`
   or `running` task to `cancelled`, recorded in `queue_admin_actions`. A running
   task's attempt closes with outcome `cancelled`. Its worker's next heartbeat
@@ -578,33 +639,48 @@ scanning retained rows (see
   after 2 s of retries every 100 ms. A cancelled task keeps its `task_key` until
   retention deletes it (after `Retention.dead`), so enqueueing that key again
   returns the cancelled task and does not run it; replay does.
-- **Bulk:** `store::cancel_matching` (queued and running) and
-  `store::replay_matching` (dead and cancelled, whose `last_error` matches an
-  `ErrorFilter`: `Any`, `Missing` for none, or `Exact(text)`, where `Exact("")`
-  matches only an empty error, never a missing one) act on a task name, and
-  optionally one queue. They work in batches of `BULK_BATCH` (500), each one
-  statement and transaction, until a batch comes back short, or until the
-  budget (`BULK_BUDGET`, 10 s) has run out after a full batch.
-  `BulkOutcome::stopped` says which: `BudgetSpent` or
-  `ShortBatch`. Each action records one `queue_admin_actions` row with its
-  `max_task_id`, and touches only tasks with an id up to the highest one when it
-  started, so it ends even while producers keep enqueuing. Each batch records
-  the tasks it changed in `queue_admin_action_tasks` in the same statement, and
-  skips the tasks its action already changed, so an action changes each task at
-  most once: a replayed task that fails or is cancelled again is not replayed
-  again by that action, and a cancelled task that someone replays is not
-  cancelled again by it. After `BudgetSpent`, `store::resume_bulk(conn,
-  action_id, budget)` continues the same action, under its own filter, bound,
-  operator and reason, with no new audit row. Rows locked elsewhere are skipped,
-  so concurrent calls split the work; for the same reason a `ShortBatch` does
-  not prove that nothing matching is left; calling again catches the skipped
-  rows. After an error, earlier batches stay committed, with the tasks they
-  recorded. An action's `affected` (from `store::admin_actions`) is its count of
-  recorded tasks, read up to a count cap; `BulkOutcome::affected` is this call's
-  exact count. `count_cancellable` and `count_replayable` count up to a cap.
-  Cancel by name reads every queued and running row through their partial
-  indexes (never the retained done, dead and cancelled rows) and filters by
-  name: an index on the name there would tax every enqueue.
+- **Bulk:** `store::start_bulk(conn, action, filter, operator, reason)` records
+  one `queue_admin_actions` row and returns its id without running a batch.
+  `BulkAction::Cancel` covers queued and running tasks;
+  `BulkAction::Replay { error }` covers dead and cancelled tasks whose
+  `last_error` matches an `ErrorFilter`: `Any`, `Missing` for none, or
+  `Exact(text)`, where `Exact("")` matches only an empty error, never a missing
+  one. `BulkFilter` selects a task name and optionally one queue.
+  `store::resume_bulk(conn, action_id, budget)` runs batches of `BULK_BATCH`
+  (500), each one statement and transaction, until a batch comes back short or
+  the budget (`BULK_BUDGET`, 10 s) has run out after a full batch.
+  `BulkOutcome::stopped` says which: `BudgetSpent` or `ShortBatch`; `affected`
+  is this call's exact count. `None` means no bulk action has that id.
+
+  `start_bulk` records `max_task_id`: the highest task id visible to its
+  statement. Each batch, on the first run or a Continue, re-evaluates visibility
+  and eligibility. It changes tasks with `id <= max_task_id` that it can see and
+  that match the filter when it runs, each at most once per action. So a task
+  with an earlier id whose producer commits after the start can enter a later
+  batch. So can a task that starts matching after the start, such as one that
+  dies during a bulk replay. A bulk action authorizes "matching tasks up to this
+  id, as the sweep reaches them", not "the tasks eligible when I confirmed".
+  That would need the target ids stored at confirmation, which this crate does
+  not do.
+
+  Both calls require an autocommit connection, so every batch commits on its own
+  and the id remains a valid handle after an error. They return
+  `SchedulerError::Config` when diesel-async reports an open transaction. The
+  check sees only transactions opened through diesel-async's API
+  (`conn.transaction`, `begin_test_transaction`); a `BEGIN` sent as raw SQL goes
+  undetected, and the caller must not use one. After a failed run, earlier
+  batches stay applied; Continue resumes the same action rather than starting
+  another one.
+
+  Each batch records its changed tasks in `queue_admin_action_tasks` in the same
+  statement and skips tasks its action already changed. Rows locked elsewhere
+  are skipped, so concurrent calls split the work; a `ShortBatch` therefore does
+  not prove that nothing matching is left. An action's `affected` (from
+  `store::admin_actions`) is its recorded-task count, read up to a count cap.
+  `count_cancellable` and `count_replayable` count up to a cap. Cancel by name
+  reads every queued and running row through their partial indexes (never the
+  retained done, dead and cancelled rows) and filters by name: an index on the
+  name there would tax every enqueue.
 - **Inspection:** `store::task`, `store::attempts`, and `store::queue_stats`
   (counts of queued, running, done and dead tasks, due count, oldest due age,
   depth by queue, name and priority with due count and oldest due age, and
@@ -614,12 +690,13 @@ scanning retained rows (see
   `store::admin_actions`) are bounded by page size, a count cap or the number of
   queues and workers, so unlike `queue_stats` they are cheap to poll.
 - **Health:** `Scheduler::health()` reports starting, healthy, degraded, or
-  stopped. Claim errors (and, with `cron`, materialize errors) set degraded;
-  heartbeat and maintenance failures do not affect health. A worker with no free
+  stopped. Claim errors, reap errors (and, with `cron`, materialize errors) set
+  degraded; a reap error persists until a reap succeeds, however many claims
+  succeed meanwhile. Heartbeat and cleanup failures do not affect health. A worker with no free
   handler slot in any queue runs no claim cycle, so it keeps its last claim
-  result; a materializer run still reports as soon as it ends.
-  `consecutive_failures` counts failed cycles; a materialize failure counts once
-  until the next materialization, however many claim cycles run meanwhile.
+  result; a materializer run or a reap pass still reports as soon as it ends.
+  `consecutive_failures` counts failed cycles; a materialize or reap failure
+  counts once per failed run, however many claim cycles run meanwhile.
   Status becomes stopped when `run_until_shutdown` returns or its future is
   dropped.
 - **Timeouts:** set `statement_timeout` and `lock_timeout` on pool connections.
@@ -628,26 +705,51 @@ scanning retained rows (see
   `lock_timeout` or `statement_timeout` the host set.
 - **Connections:** each running scheduler holds one pool connection for
   `LISTEN queue_available`, and takes others for claims, heartbeats,
-  finalization, maintenance, the worker registry, and dead-lettering. While it
+  finalization, reaping, retention, the worker registry, and dead-lettering. While it
   holds the `LISTEN` session, it reads and discards that session's other
   notifications, so sessions it borrows must not carry the host's own `LISTEN`s.
   Give the scheduler a pool of its own if the host listens on pooled sessions.
   When it stops, it runs `UNLISTEN queue_available` only. Handlers hold no
-  connection unless they take one. Maintenance, the registry and dead-lettering
-  each run on a task of their own, as does the materializer with `cron`, so a
+  connection unless they take one. The reaper, retention, the registry and
+  dead-lettering each run on a task of their own, as does the materializer with `cron`, so a
   stalled database can hold all of those connections at once.
   Per scheduler sharing a pool, that is one connection each for `LISTEN`, the
-  claim loop, maintenance, the worker registry, dead-lettering claimed rows that
+  claim loop, the reaper, retention, the worker registry, dead-lettering claimed rows that
   direct SQL made unusable (a payload or count the types reject) and, with
   `cron`, the materializer, and up to the sum of queue limits for heartbeats and
   finalization. So set the pool's `max_size` to at least the sum of queue
-  limits + 5 per scheduler, or + 6 with `cron`. On top of that, a handler that
+  limits + 6 per scheduler, or + 7 with `cron`. On top of that, a handler that
   finishes while its heartbeat transaction is still in flight briefly holds a
   second connection, and its finishing update waits on that transaction's row
   lock anyway. Add whatever handlers and the host take. A smaller pool starves
   heartbeats until local deadlines drop handlers. Deadpool's default `max_size`
-  is 2 × the logical CPU count (4 on a 2-vCPU host), well below the 16 + 5 = 21
-  that the default queue's limit of 16 needs (22 with `cron`).
+  is 2 × the logical CPU count (4 on a 2-vCPU host), well below the 16 + 6 = 22
+  that the default queue's limit of 16 needs (23 with `cron`).
+
+#### Timeout contract
+
+Every wait the worker runtime makes has one of the bounds below. **No operation
+has a whole-operation deadline.** A bound applies to each wait: one pool acquire,
+one lock wait, one statement, one idle gap inside a transaction. So an operation
+of several statements can wait several multiples of its bound.
+
+Every expiry is either a pool timeout, which takes nothing, or a PostgreSQL
+error. A PostgreSQL error rolls back its statement or transaction through the
+normal error path, so the connection goes back to the pool usable. Each
+server-side bound is set transaction-locally, and keeps a stricter non-zero value
+the host set.
+
+| Wait | Bound | Enforced by | On expiry |
+| --- | --- | --- | --- |
+| Pool acquire anywhere in the runtime | `stall_timeout`. Lease-owned work (below) also counts it against its lease budget. | `tokio::time::timeout`: a cancelled acquire holds nothing | `SchedulerError::Pool` ("timed out waiting for a connection") |
+| Claim, and `next_due_in` in the claim cycle | `stall_timeout` per lock wait and statement | PostgreSQL: each runs in a short transaction whose first statement sets the timeouts | Rolled back, so nothing is claimed. The cycle fails, and health is `Degraded`. |
+| Reap batch, cleanup batch, materializer job, registry write, prune | `stall_timeout` per lock wait, statement and idle gap | PostgreSQL: the first statement sets the timeouts, including the idle bound where the transaction spans several statements | Rolled back. A reap failure keeps health `Degraded` until a reap succeeds. A cleanup failure is logged and counted. The materializer's failure degrades health. A registry failure is logged. |
+| Lease-owned work: heartbeat, finalizers (`complete`, `complete_with_outbox`, `retry`, `fail`, `release`) and dead-lettering | The local lease deadline (claim send + lease, advanced by each successful heartbeat). The acquire uses that deadline as its bound too; the budget is recomputed after the acquire. | PostgreSQL: the first statement sets the timeouts to that budget, then the ownership read tightens lock, statement and idle bounds to the lease PostgreSQL sees | Rolled back. The reaper recovers the task after its lease. No budget left after the acquire means no SQL is issued. |
+| Status check after a lost transition | `stall_timeout` | PostgreSQL, as above | Treated as lost |
+| The claim loop's wait for a new listener | `max_poll_interval`, inside the claim step | Client: a oneshot receive that holds nothing | The claim proceeds, and polling covers anything the listener misses |
+| The listener's acquire | `stall_timeout` | Client, as for every acquire | The listener ends; the claim loop re-listens next cycle. `LISTEN` itself takes no relation lock. |
+| Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is treated as broken and discarded by the pool. |
+| Direct calls to public `store` functions | The session's own `lock_timeout` and `statement_timeout`, which transition calls then tighten from their first lease-reading statement on | PostgreSQL | **With zero (the default) session timeouts, a call's first statement, including a transition's initial lease read, can wait indefinitely.** Each rustdoc says so. |
 
 ### Observability
 
@@ -677,6 +779,7 @@ them:
 | `pg_task_scheduler_leases_expired_total` | counter | (none; reaper) |
 | `pg_task_scheduler_tasks_materialized_total` | counter | (none; `cron` feature only) |
 | `pg_task_scheduler_cleanup_deleted_total` | counter | `kind` = `task` or `outbox` |
+| `pg_task_scheduler_cleanup_failures_total` | counter | (none; a failed retention pass) |
 | `pg_task_scheduler_registry_failures_total` | counter | (none; a failed worker registry write or prune) |
 | `pg_task_scheduler_claim_latency_seconds` | histogram | `task_name`, `queue` (claim time − `due_at`, database clock) |
 | `pg_task_scheduler_task_duration_seconds` | histogram | `task_name` |

@@ -116,8 +116,13 @@ async fn identifier_constraints_cover_every_identifier_column() {
         ("queue_admin_actions", "queue"),
         ("queue_pauses", "queue"),
         ("queue_workers", "worker_id"),
+        ("queue_worker_statuses", "worker_id"),
+        ("queue_worker_labels", "worker_id"),
+        ("queue_worker_errors", "worker_id"),
         ("queue_worker_queues", "worker_id"),
         ("queue_worker_queues", "queue"),
+        ("queue_worker_queue_finishes", "worker_id"),
+        ("queue_worker_queue_finishes", "queue"),
         ("queue_worker_task_names", "worker_id"),
         ("queue_worker_task_names", "task_name"),
     ];
@@ -144,7 +149,7 @@ async fn identifier_constraints_cover_every_identifier_column() {
     #[cfg_attr(not(feature = "cron"), allow(unused_mut))]
     let mut plain = vec![
         "queue_tasks.status",
-        "queue_tasks.last_error",
+        "queue_task_errors.last_error",
         "queue_task_attempts.outcome",
         "queue_task_attempts.error",
         "queue_outbox.command_key",
@@ -155,9 +160,9 @@ async fn identifier_constraints_cover_every_identifier_column() {
         "queue_admin_actions.last_error_filter",
         "queue_admin_action_tasks.action",
         "queue_pauses.action",
-        "queue_workers.label",
-        "queue_workers.status",
-        "queue_workers.last_error",
+        "queue_worker_statuses.status",
+        "queue_worker_labels.label",
+        "queue_worker_errors.last_error",
     ];
     #[cfg(feature = "cron")]
     plain.push("scheduler_jobs.cron_expression");
@@ -201,10 +206,12 @@ async fn identifier_constraints_cover_every_identifier_column() {
 async fn queue_tasks_rejects_an_invalid_task_name() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
-    let err = diesel::sql_query("INSERT INTO queue_tasks (task_key, task_name) VALUES ('k', ' x')")
-        .execute(&mut conn)
-        .await
-        .unwrap_err();
+    let err = diesel::sql_query(common::with_payloads(
+        "INSERT INTO queue_tasks (task_key, task_name) VALUES ('k', ' x')",
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap_err();
     match &err {
         DieselError::DatabaseError(DatabaseErrorKind::CheckViolation, info) => {
             assert_eq!(
@@ -223,9 +230,13 @@ async fn nullable_identifier_columns_accept_null() {
     use diesel_async::SimpleAsyncConnection;
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
+    conn.batch_execute(&common::with_payloads(
+        "INSERT INTO queue_tasks (task_key, task_name, locked_by) VALUES ('k', 'n', NULL)",
+    ))
+    .await
+    .unwrap();
     conn.batch_execute(
-        "INSERT INTO queue_tasks (task_key, task_name, locked_by) VALUES ('k', 'n', NULL); \
-         INSERT INTO queue_admin_actions \
+        "INSERT INTO queue_admin_actions \
              (action, task_name, queue, error_filter, max_task_id, operator, reason) \
          VALUES ('replay', 'n', NULL, 'any', 1, 'op', 'r'), \
                 ('pause', NULL, 'q', NULL, NULL, 'op', 'r')",
@@ -245,8 +256,10 @@ async fn insert_job_with_names(
 ) -> Result<usize, DieselError> {
     let mut conn = db.pool.get().await.unwrap();
     diesel::sql_query(
-        "INSERT INTO scheduler_jobs (name, task_name, cron_expression) \
-         VALUES ($1, $2, '*/5 * * * *')",
+        "WITH j AS (INSERT INTO scheduler_jobs (name, task_name, cron_expression) \
+                    VALUES ($1, $2, '*/5 * * * *') RETURNING id) \
+         INSERT INTO scheduler_job_cursors (job_id, next_run_at) \
+         SELECT id, statement_timestamp() FROM j",
     )
     .bind::<diesel::sql_types::Text, _>(name)
     .bind::<diesel::sql_types::Text, _>(task_name)
@@ -317,7 +330,9 @@ async fn decode_error_names_the_identifier_rule() {
     let id: i64 = db
         .scalar(
             "WITH t AS (INSERT INTO queue_tasks (task_key, task_name, queue) \
-             VALUES ('k', 'n', '') RETURNING id) SELECT id AS n FROM t",
+             VALUES ('k', 'n', '') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{}'::jsonb FROM t) \
+             SELECT id AS n FROM t",
         )
         .await;
     let err = store::task(&mut conn, TaskId(id)).await.unwrap_err();

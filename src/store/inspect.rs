@@ -85,9 +85,11 @@ pub async fn task(
     id: TaskId,
 ) -> Result<Option<TaskView>, SchedulerError> {
     let row = diesel::sql_query(
-        "SELECT id, task_key::text AS task_key, task_name, queue, payload::text AS payload, status, priority, due_at, attempts, \
-         max_attempts, locked_by, lock_token, locked_until, last_error, created_at, \
-         updated_at, completed_at FROM queue_tasks WHERE id = $1",
+        "SELECT t.id, t.task_key::text AS task_key, t.task_name, t.queue, p.payload::text AS payload, \
+         t.status, t.priority, t.due_at, t.attempts, t.max_attempts, t.locked_by, t.lock_token, \
+         t.locked_until, e.last_error, t.created_at, t.updated_at, t.completed_at \
+         FROM queue_tasks t JOIN queue_task_payloads p ON p.task_id = t.id \
+         LEFT JOIN queue_task_errors e ON e.task_id = t.id WHERE t.id = $1",
     )
     .bind::<sql_types::BigInt, _>(id)
     .get_results::<TaskRow>(conn)
@@ -207,8 +209,8 @@ pub async fn queue_stats(conn: &mut AsyncPgConnection) -> Result<QueueStats, Sch
     .get_results::<DepthRow>(conn)
     .await?;
     let o = diesel::sql_query(
-        "SELECT count(*) AS unpublished, now() - min(created_at) AS oldest_age \
-         FROM queue_outbox WHERE published_at IS NULL",
+        "SELECT count(*) AS unpublished, now() - min(o.created_at) AS oldest_age \
+         FROM queue_outbox_pending p JOIN queue_outbox o ON o.id = p.outbox_id",
     )
     .get_result::<OutboxStatsRow>(conn)
     .await?;

@@ -52,7 +52,8 @@ struct ClaimedRow {
 }
 
 // The claim and its attempt rows commit together (one statement).
-const CLAIM: &str = r#"
+#[doc(hidden)]
+pub const CLAIM: &str = r#"
     WITH candidate AS (
         SELECT id FROM queue_tasks
         WHERE status = 'queued' AND due_at <= statement_timestamp() AND attempts < max_attempts
@@ -67,14 +68,15 @@ const CLAIM: &str = r#"
             lock_token = q.lock_token + 1,
             locked_until = clock_timestamp() + $4::interval, updated_at = statement_timestamp()
         FROM candidate AS c WHERE q.id = c.id
-        RETURNING q.id, q.task_key, q.task_name, q.queue, q.payload::text AS payload, q.attempts, q.max_attempts,
+        RETURNING q.id, q.task_key, q.task_name, q.queue, q.attempts, q.max_attempts,
                   q.lock_token, q.locked_until, q.due_at
     ), recorded AS (
         INSERT INTO queue_task_attempts (task_id, attempt_no, lock_token, worker_id)
         SELECT id, attempts, lock_token, $3 FROM claimed
         RETURNING task_id
     )
-    SELECT claimed.*, statement_timestamp() AS claimed_at FROM claimed
+    SELECT claimed.*, p.payload::text AS payload, statement_timestamp() AS claimed_at
+    FROM claimed JOIN queue_task_payloads p ON p.task_id = claimed.id
     WHERE EXISTS (SELECT 1 FROM recorded WHERE recorded.task_id = claimed.id)
     ORDER BY id
 "#;
@@ -91,16 +93,41 @@ pub struct ClaimBatch {
 /// A row [`claim`] leased but could not turn into a [`ClaimedTask`]: a bad `task_key`, a
 /// payload `serde_json` rejects, or a stored count that is not positive. It is still
 /// `running` under this lease.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PoisonedClaim {
-    /// The leased task.
-    pub task_id: TaskId,
-    /// The worker that holds the lease.
-    pub worker_id: WorkerId,
-    /// The lease's token.
-    pub lock_token: LockToken,
+    task_id: TaskId,
+    worker_id: WorkerId,
+    lock_token: LockToken,
     /// Why the row cannot run, recorded as its error when dead-lettered.
     pub reason: String,
+}
+
+impl std::fmt::Debug for PoisonedClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoisonedClaim")
+            .field("task_id", &self.task_id)
+            .field("worker_id", &self.worker_id)
+            .field("lock_token", &"<redacted>")
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+impl PoisonedClaim {
+    /// The leased task.
+    pub fn task_id(&self) -> TaskId {
+        self.task_id
+    }
+
+    /// The worker that holds the lease.
+    pub fn worker_id(&self) -> &WorkerId {
+        &self.worker_id
+    }
+
+    /// The lease's token.
+    pub fn lock_token(&self) -> LockToken {
+        self.lock_token
+    }
 }
 
 /// Atomically claim up to `limit` due tasks of `queue` whose name is in `task_names`,
@@ -163,12 +190,7 @@ fn convert(r: ClaimedRow, worker: &WorkerId) -> Result<ClaimedTask, PoisonedClai
     let max_attempts = MaxAttempts::from_db_i32(r.max_attempts)
         .map_err(|_| poisoned("invalid max_attempts: stored value is not positive".into()))?;
     Ok(ClaimedTask {
-        lease: TaskLease {
-            task_id: r.id,
-            worker_id: worker.clone(),
-            lock_token: r.lock_token,
-            attempt_no,
-        },
+        lease: TaskLease::from_parts(r.id, worker.clone(), r.lock_token, attempt_no),
         task_key,
         task_name: r.task_name,
         queue: r.queue,
@@ -188,12 +210,23 @@ pub async fn dead_letter(
     conn: &mut AsyncPgConnection,
     claim: &PoisonedClaim,
 ) -> Result<(), SchedulerError> {
+    dead_letter_within(conn, claim, None).await
+}
+
+/// [`dead_letter`] whose first statement is bounded by `budget`. `None` is [`dead_letter`].
+#[doc(hidden)]
+pub async fn dead_letter_within(
+    conn: &mut AsyncPgConnection,
+    claim: &PoisonedClaim,
+    budget: Option<Duration>,
+) -> Result<(), SchedulerError> {
     fail_owned(
         conn,
-        claim.task_id,
-        &claim.worker_id,
-        claim.lock_token,
+        claim.task_id(),
+        claim.worker_id(),
+        claim.lock_token(),
         &claim.reason,
+        budget,
     )
     .await
 }
@@ -231,4 +264,31 @@ pub async fn next_due_in(
     .get_result::<WaitRow>(conn)
     .await?;
     Ok(row.wait.map(interval_to_duration))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClaimBatch;
+    use super::PoisonedClaim;
+    use crate::ids::LockToken;
+    use crate::ids::TaskId;
+    use crate::ids::WorkerId;
+
+    #[test]
+    fn debug_redacts_lock_token() {
+        let claim = PoisonedClaim {
+            task_id: TaskId(1),
+            worker_id: WorkerId::try_from("w").unwrap(),
+            lock_token: LockToken(987654321),
+            reason: "bad payload".into(),
+        };
+        let batch = ClaimBatch {
+            ready: Vec::new(),
+            poisoned: vec![claim.clone()],
+        };
+        for debug in [format!("{claim:?}"), format!("{batch:?}")] {
+            assert!(!debug.contains("987654321"), "{debug}");
+            assert!(debug.contains("<redacted>"), "{debug}");
+        }
+    }
 }

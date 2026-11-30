@@ -29,7 +29,20 @@ mod pages;
 /// The authenticated identity, inserted as a request extension by the auth layer.
 /// Audited actions record it as their operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Operator(pub String);
+pub struct Operator(String);
+
+impl Operator {
+    /// Validates an authenticated name, rejecting empty and Unicode-whitespace-only names,
+    /// and names containing NUL (PostgreSQL text cannot store it).
+    pub fn new(name: String) -> Option<Operator> {
+        (!name.contains('\0') && !name.trim().is_empty()).then_some(Operator(name))
+    }
+
+    /// The validated operator name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 #[axum::async_trait]
 impl<S: Send + Sync> FromRequestParts<S> for Operator {
@@ -84,8 +97,12 @@ impl Thresholds {
 pub struct AdminConfig {
     /// Prefix the router is mounted under, for links and redirects (e.g. `/admin`).
     pub base_path: String,
-    /// The browser-facing origin (e.g. `https://admin.example.com`) when a proxy
-    /// rewrites `Host`; a POST whose `Origin` equals it passes the CSRF check.
+    /// The exact browser-facing origin (e.g. `https://admin.example.com`) that
+    /// an `Origin`-only request must equal, regardless of proxy use; when
+    /// `Sec-Fetch-Site` is present the guard does not consult it. It must be a
+    /// bare origin: `http://` or `https://`, a valid host (or bracketed IPv6
+    /// literal), an optional port, and no userinfo, trailing slash, path,
+    /// query or fragment.
     pub public_origin: Option<String>,
     /// Page auto-refresh interval; 0 turns it off.
     pub refresh_seconds: u64,
@@ -117,6 +134,63 @@ impl Default for AdminConfig {
             thresholds: Thresholds::default(),
         }
     }
+}
+
+impl AdminConfig {
+    /// Whether `origin` is a bare `http://` or `https://` origin with a valid host,
+    /// optional port, and no userinfo, trailing slash, path, query or fragment.
+    pub fn valid_public_origin(origin: &str) -> bool {
+        let Some(authority) = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+        else {
+            return false;
+        };
+        if authority.is_empty()
+            || authority.contains(['/', '?', '#', '@'])
+            || authority
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return false;
+        }
+        let Some(after_bracket) = authority.strip_prefix('[') else {
+            let (host, port) = match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            return host_valid(host) && port.is_none_or(port_valid);
+        };
+        let Some((host, rest)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        rest.is_empty() || rest.strip_prefix(':').is_some_and(port_valid)
+    }
+}
+
+fn host_valid(host: &str) -> bool {
+    host.len() <= 253
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+fn port_valid(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
 }
 
 #[derive(Clone)]
@@ -166,4 +240,55 @@ async fn require_operator(
     next: middleware::Next,
 ) -> axum::response::Response {
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdminConfig;
+    use super::Operator;
+
+    #[test]
+    fn operator_rejects_unicode_whitespace() {
+        assert!(Operator::new("\u{a0}".into()).is_none());
+    }
+
+    #[test]
+    fn operator_rejects_nul() {
+        assert!(Operator::new("ops\0x".into()).is_none());
+    }
+
+    #[test]
+    fn public_origin_must_be_a_bare_http_origin() {
+        for ok in [
+            "https://admin.example.com",
+            "http://localhost:8080",
+            "https://[::1]",
+            "https://[::1]:8443",
+            "http://127.0.0.1:1",
+        ] {
+            assert!(AdminConfig::valid_public_origin(ok), "{ok}");
+        }
+        for bad in [
+            "admin.example.com",
+            "ftp://admin.example.com",
+            "https://",
+            "https://admin.example.com/",
+            "https://admin.example.com/admin",
+            "https://admin.example.com?x=1",
+            "https://admin.example.com#x",
+            "https://:443",
+            "https://user@host",
+            "https://host:bogus",
+            "https://host:",
+            "https://host:0",
+            "https://host:65536",
+            "https://[::1",
+            "https://[::1]junk",
+            "https://[::1]:bogus",
+            "https://bad host",
+            "https://host\n",
+        ] {
+            assert!(!AdminConfig::valid_public_origin(bad), "{bad:?}");
+        }
+    }
 }

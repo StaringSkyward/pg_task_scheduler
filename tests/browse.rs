@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use common::TestDb;
 use diesel_async::SimpleAsyncConnection;
-use pg_task_scheduler::AttemptOutcome;
 use pg_task_scheduler::QueueName;
 use pg_task_scheduler::SchedulerError;
 use pg_task_scheduler::TaskId;
@@ -69,12 +68,14 @@ async fn queued_page_matches_claim_order_across_segments() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, priority, due_at) VALUES \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, priority, due_at) VALUES \
          ('p0', 'job', 0, now() - interval '5 min'), \
          ('p10new', 'job', 10, now() - interval '1 min'), \
          ('p10old', 'job', 10, now() - interval '3 min'), \
          ('late', 'job', 0, now() + interval '2 hour'), \
          ('soon', 'job', 5, now() + interval '1 hour')",
+        ),
     )
     .await;
     let want = [
@@ -129,11 +130,11 @@ async fn running_page_orders_by_lease_expiry() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, attempts, locked_by, locked_until) VALUES \
+        &common::with_payloads("INSERT INTO queue_tasks (task_key, task_name, status, attempts, locked_by, locked_until) VALUES \
          ('late', 'job', 'running', 1, 'w', now() + interval '10 min'), \
          ('soon', 'job', 'running', 1, 'w', now() + interval '1 min'), \
          ('mid', 'job', 'running', 1, 'w', now() + interval '5 min'), \
-         ('queued', 'job', 'queued', 0, NULL, NULL)",
+         ('queued', 'job', 'queued', 0, NULL, NULL)"),
     )
     .await;
     let mut conn = db.pool.get().await.unwrap();
@@ -155,14 +156,24 @@ async fn done_and_failed_pages_newest_first_with_filters() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, last_error, completed_at) VALUES \
-         ('d1', 'a', 'done', NULL, now() - interval '3 min'), \
-         ('d2', 'a', 'done', NULL, now() - interval '1 min'), \
-         ('dead1', 'a', 'dead', 'x', now() - interval '4 min'), \
-         ('dead2', 'b', 'dead', 'x', now() - interval '3 min'), \
-         ('dead3', 'a', 'dead', 'y', now() - interval '2 min'), \
-         ('dead4', 'a', 'dead', 'x', now() - interval '1 min'), \
-         ('canc', 'a', 'cancelled', NULL, now())",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) VALUES \
+         ('d1', 'a', 'done', now() - interval '3 min'), \
+         ('d2', 'a', 'done', now() - interval '1 min'), \
+         ('dead1', 'a', 'dead', now() - interval '4 min'), \
+         ('dead2', 'b', 'dead', now() - interval '3 min'), \
+         ('dead3', 'a', 'dead', now() - interval '2 min'), \
+         ('dead4', 'a', 'dead', now() - interval '1 min'), \
+         ('canc', 'a', 'cancelled', now())",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO queue_task_errors (task_id, last_error) \
+         SELECT id, v.last_error FROM queue_tasks t JOIN (VALUES \
+             ('dead1', 'x'), ('dead2', 'x'), ('dead3', 'y'), ('dead4', 'x')\
+         ) v(task_key, last_error) ON v.task_key = t.task_key",
     )
     .await;
     let mut conn = db.pool.get().await.unwrap();
@@ -218,10 +229,19 @@ async fn failed_page_filters_missing_and_empty_apart() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, last_error, completed_at) VALUES \
-         ('empty', 'a', 'dead', '', now() - interval '3 min'), \
-         ('null', 'a', 'dead', NULL, now() - interval '2 min'), \
-         ('x', 'a', 'dead', 'x', now() - interval '1 min')",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) VALUES \
+         ('empty', 'a', 'dead', now() - interval '3 min'), \
+         ('null', 'a', 'dead', now() - interval '2 min'), \
+         ('x', 'a', 'dead', now() - interval '1 min')",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO queue_task_errors (task_id, last_error) \
+         SELECT id, v.last_error FROM queue_tasks t JOIN (VALUES ('empty', ''), ('x', 'x')) \
+         v(task_key, last_error) ON v.task_key = t.task_key",
     )
     .await;
     let (empty, null, x) = (
@@ -255,7 +275,7 @@ async fn task_detail_has_attempts_and_actions() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name) VALUES ('t', 'job')",
+        &common::with_payloads("INSERT INTO queue_tasks (task_key, task_name) VALUES ('t', 'job')"),
     )
     .await;
     let id = id_of(&db, "t").await;
@@ -285,7 +305,7 @@ async fn task_detail_has_attempts_and_actions() {
         .unwrap();
     assert_eq!(d.task.state.status(), TaskStatus::Cancelled);
     assert_eq!(d.attempts.len(), 1);
-    assert_eq!(common::outcome(&d.attempts[0]), Some(AttemptOutcome::Retry));
+    assert_eq!(common::outcome(&d.attempts[0]), Some("retry"));
     assert_eq!(d.actions[0].kind(), AdminActionKind::Cancel);
     assert!(
         store::task_detail(&mut conn, TaskId(id.0 + 1000), cap)
@@ -302,12 +322,14 @@ async fn queued_page_resumes_inside_equal_priority_group() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, priority, due_at) VALUES \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, priority, due_at) VALUES \
          ('a', 'job', 10, now() - interval '5 min'), \
          ('b', 'job', 10, now() - interval '4 min'), \
          ('c', 'job', 10, now() - interval '3 min'), \
          ('d', 'job', 10, now() - interval '2 min'), \
          ('low', 'job', 0, now() - interval '9 min')",
+        ),
     )
     .await;
     let want = [
@@ -330,10 +352,18 @@ async fn queued_page_breaks_ties_by_id() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, priority, due_at) \
-         SELECT 't' || g, 'job', 10, '2020-01-01' FROM generate_series(1, 5) g; \
-         INSERT INTO queue_tasks (task_key, task_name, due_at) \
-         SELECT 'f' || g, 'job', '2999-01-01' FROM generate_series(1, 3) g",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, priority, due_at) \
+             SELECT 't' || g, 'job', 10, '2020-01-01' FROM generate_series(1, 5) g",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, due_at) \
+             SELECT 'f' || g, 'job', '2999-01-01' FROM generate_series(1, 3) g",
+        ),
     )
     .await;
     let mut conn = db.pool.get().await.unwrap();
@@ -353,10 +383,18 @@ async fn done_and_failed_pages_break_completed_at_ties_by_id() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
-         SELECT 'd' || g, 'a', 'done', '2020-01-01' FROM generate_series(1, 5) g; \
-         INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
-         SELECT 'x' || g, 'a', 'dead', '2020-01-01' FROM generate_series(1, 5) g",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+             SELECT 'd' || g, 'a', 'done', '2020-01-01' FROM generate_series(1, 5) g",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+             SELECT 'x' || g, 'a', 'dead', '2020-01-01' FROM generate_series(1, 5) g",
+        ),
     )
     .await;
     let mut conn = db.pool.get().await.unwrap();
@@ -382,9 +420,11 @@ async fn first_pages_include_timestamps_past_year_9999() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) VALUES \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) VALUES \
          ('done', 'a', 'done', '10000-01-01 00:00:00+00'), \
          ('dead', 'a', 'dead', '10000-01-01 00:00:00+00')",
+        ),
     )
     .await;
     let mut conn = db.pool.get().await.unwrap();
@@ -408,8 +448,10 @@ async fn the_last_instant_chrono_can_hold_appears_on_a_first_page() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) VALUES \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) VALUES \
          ('last', 'a', 'done', '262142-12-31 23:59:59.999999+00')",
+        ),
     )
     .await;
     let mut conn = db.pool.get().await.unwrap();
@@ -434,8 +476,10 @@ async fn queued_cursor_at_max_position_is_invalid() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, due_at) \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, due_at) \
          SELECT 'k' || g, 'job', now() - interval '1 hour' FROM generate_series(1, 2) g",
+        ),
     )
     .await;
     let mut conn = db.pool.get().await.unwrap();

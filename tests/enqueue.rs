@@ -167,6 +167,38 @@ async fn conflicting_duplicate_is_rejected() {
 }
 
 #[tokio::test]
+async fn a_conflicting_reenqueue_writes_no_payload() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    enqueue::<Email>(
+        &mut conn,
+        key("k"),
+        json!({"x": 1}),
+        EnqueueOptions::immediate(),
+    )
+    .await
+    .unwrap();
+    let result = enqueue::<Email>(
+        &mut conn,
+        key("k"),
+        json!({"x": 2}),
+        EnqueueOptions::immediate(),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(SchedulerError::IdempotencyConflict(k)) if k.as_str() == "k"
+    ));
+    drop(conn);
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_task_payloads")
+            .await,
+        1
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn duplicate_with_reordered_payload_keys_is_not_a_conflict() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
@@ -871,8 +903,10 @@ async fn idempotency_conflicts_when_the_stored_payload_does_not_decode() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
     conn.batch_execute(
-        "INSERT INTO queue_tasks (task_key, task_name, payload) \
-         VALUES ('bad', 'mixed', '\"not an object\"')",
+        "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
+         VALUES ('bad', 'mixed') RETURNING id) \
+         INSERT INTO queue_task_payloads (task_id, payload) \
+         SELECT id, '\"not an object\"' FROM t",
     )
     .await
     .unwrap();

@@ -181,8 +181,10 @@ async fn poisoned_backlog_is_dead_lettered_one_batch_at_a_time() {
         .batch_execute(
             "CREATE FUNCTION slow_dead() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.1); RETURN NEW; END $$ LANGUAGE plpgsql;
              CREATE TRIGGER slow_dead BEFORE UPDATE ON queue_tasks FOR EACH ROW WHEN (NEW.status = 'dead') EXECUTE FUNCTION slow_dead();
-             INSERT INTO queue_tasks (task_key, task_name, payload)
-             SELECT 'bad' || i, 'job', '{\"x\":1e500}'::jsonb FROM generate_series(1, 6) AS i;",
+             WITH t AS (INSERT INTO queue_tasks (task_key, task_name)
+             SELECT 'bad' || i, 'job' FROM generate_series(1, 6) AS i RETURNING id)
+             INSERT INTO queue_task_payloads (task_id, payload)
+             SELECT id, '{\"x\":1e500}'::jsonb FROM t;",
         )
         .await
         .unwrap();

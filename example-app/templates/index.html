@@ -168,7 +168,7 @@
         <tr><th>topic</th><th>for</th><th>state</th></tr>
         {% for m in panel.outbox %}
         <tr><td>{{ m.topic }}</td><td>{% if let Some(id) = m.order_id %}order #{{ id }}{% else %}—{% endif %}</td>
-        {% if let Some(t) = m.published_at %}<td class="published">published {{ t.format("%H:%M:%S") }} UTC</td>{% else if m.rejected %}<td class="rejected">rejected</td>{% else %}<td class="pending">pending</td>{% endif %}</tr>
+        {% if m.rejected %}<td class="rejected">rejected</td>{% else if m.published %}<td class="published">published</td>{% else %}<td class="pending">pending</td>{% endif %}</tr>
         {% endfor %}
       </table>
     </div>

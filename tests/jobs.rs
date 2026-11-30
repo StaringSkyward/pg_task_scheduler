@@ -3,6 +3,9 @@ mod common;
 
 use chrono::Utc;
 use common::TestDb;
+use diesel::result::DatabaseErrorKind;
+use diesel::result::Error as DieselError;
+use diesel_async::RunQueryDsl;
 use pg_task_scheduler::CorruptJobRow;
 use pg_task_scheduler::CronExpression;
 use pg_task_scheduler::JobId;
@@ -241,6 +244,57 @@ async fn deleting_a_job_deletes_its_cursor() {
         Applied::Changed
     );
     assert_eq!(db.scalar(cursors).await, 0);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_job_without_a_cursor_is_rejected() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let result = diesel::sql_query(
+        "INSERT INTO scheduler_jobs (name, task_name, cron_expression) \
+         VALUES ('orphan', 'orphan', '*/5 * * * *')",
+    )
+    .execute(&mut conn)
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(DieselError::DatabaseError(
+                DatabaseErrorKind::ForeignKeyViolation,
+                _
+            ))
+        ),
+        "{result:?}"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn deleting_a_cursor_alone_is_rejected() {
+    let db = TestDb::new().await;
+    let id = db
+        .insert_job(
+            "orphan",
+            "*/5 * * * *",
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await;
+    let mut conn = db.pool.get().await.unwrap();
+    let result = diesel::sql_query("DELETE FROM scheduler_job_cursors WHERE job_id = $1")
+        .bind::<diesel::sql_types::Uuid, _>(id)
+        .execute(&mut conn)
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(DieselError::DatabaseError(
+                DatabaseErrorKind::ForeignKeyViolation,
+                _
+            ))
+        ),
+        "{result:?}"
+    );
     db.cleanup().await;
 }
 

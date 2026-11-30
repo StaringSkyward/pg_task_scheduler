@@ -436,12 +436,13 @@ async fn job_args_that_serde_cannot_parse_are_copied_into_the_task() {
     assert_eq!(store::materialize_due_jobs(&mut conn).await.unwrap(), 1);
     let ids = db.task_ids(job).await;
     assert_eq!(ids.len(), 1);
-    let payload = diesel::sql_query("SELECT payload::text AS v FROM queue_tasks WHERE id = $1")
-        .bind::<diesel::sql_types::BigInt, _>(ids[0])
-        .get_result::<Setting>(&mut conn)
-        .await
-        .unwrap()
-        .v;
+    let payload =
+        diesel::sql_query("SELECT payload::text AS v FROM queue_task_payloads WHERE task_id = $1")
+            .bind::<diesel::sql_types::BigInt, _>(ids[0])
+            .get_result::<Setting>(&mut conn)
+            .await
+            .unwrap()
+            .v;
     let args = diesel::sql_query("SELECT job_args::text AS v FROM scheduler_jobs WHERE id = $1")
         .bind::<diesel::sql_types::Uuid, _>(job)
         .get_result::<Setting>(&mut conn)

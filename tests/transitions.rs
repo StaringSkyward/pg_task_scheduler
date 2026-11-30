@@ -4,13 +4,14 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use common::TestDb;
+use diesel_async::AnsiTransactionManager;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::SimpleAsyncConnection;
+use diesel_async::TransactionManager;
 use diesel_async::pooled_connection::deadpool::Object;
 use pg_task_scheduler::AttemptNo;
-use pg_task_scheduler::AttemptOutcome;
 use pg_task_scheduler::CancellationToken;
 use pg_task_scheduler::ClaimedTask;
 use pg_task_scheduler::EnqueueOptions;
@@ -102,7 +103,7 @@ where
     holder
         .batch_execute(&format!(
             "BEGIN; SELECT 1 FROM queue_tasks WHERE id = {} FOR UPDATE",
-            c.lease.task_id.0
+            c.lease.task_id().0
         ))
         .await
         .unwrap();
@@ -122,7 +123,7 @@ where
     );
     holder.batch_execute("ROLLBACK").await.unwrap();
     let mut conn = db.pool.get().await.unwrap();
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
@@ -147,7 +148,7 @@ async fn lock_owned_outside_a_transaction_is_rejected() {
     assert!(matches!(r, Err(SchedulerError::Config(_))), "{r:?}");
     let mut other = db.pool.get().await.unwrap();
     let nowait = diesel::sql_query("SELECT id FROM queue_tasks WHERE id = $1 FOR UPDATE NOWAIT")
-        .bind::<diesel::sql_types::BigInt, _>(c.lease.task_id.0)
+        .bind::<diesel::sql_types::BigInt, _>(c.lease.task_id().0)
         .execute(&mut other)
         .await;
     conn.batch_execute("ROLLBACK").await.unwrap();
@@ -257,7 +258,7 @@ async fn a_dropped_complete_releases_the_row_within_twice_the_lease() {
     let mut a = db.pool.get().await.unwrap();
     a.batch_execute(&format!(
         "BEGIN; SELECT 1 FROM queue_task_attempts WHERE task_id = {} AND lock_token = {} FOR UPDATE",
-        c.lease.task_id.0, c.lease.lock_token.0
+        c.lease.task_id().0, c.lease.lock_token().0
     ))
     .await
     .unwrap();
@@ -272,7 +273,7 @@ async fn a_dropped_complete_releases_the_row_within_twice_the_lease() {
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
     a.batch_execute("COMMIT").await.unwrap();
-    row_lock_free_within(&db, c.lease.task_id, Duration::from_secs(2 * 2 + 3)).await;
+    row_lock_free_within(&db, c.lease.task_id(), Duration::from_secs(2 * 2 + 3)).await;
     drop(pool);
     db.cleanup().await;
 }
@@ -286,7 +287,7 @@ async fn a_lock_owned_dropped_while_waiting_ends_within_the_lease() {
     let mut x = db.pool.get().await.unwrap();
     x.batch_execute(&format!(
         "BEGIN; SELECT 1 FROM queue_tasks WHERE id = {} FOR UPDATE",
-        c.lease.task_id.0
+        c.lease.task_id().0
     ))
     .await
     .unwrap();
@@ -303,7 +304,7 @@ async fn a_lock_owned_dropped_while_waiting_ends_within_the_lease() {
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
     x.batch_execute("COMMIT").await.unwrap();
-    row_lock_free_within(&db, c.lease.task_id, Duration::from_secs(2 + 3)).await;
+    row_lock_free_within(&db, c.lease.task_id(), Duration::from_secs(2 + 3)).await;
     drop(pool);
     db.cleanup().await;
 }
@@ -355,7 +356,7 @@ fn cmd(effect: &str, key: &str) -> OutboxCommand {
 
 fn lost(r: Result<impl std::fmt::Debug, SchedulerError>, lease: &TaskLease) {
     match r {
-        Err(SchedulerError::LostOwnership(id)) => assert_eq!(id, lease.task_id),
+        Err(SchedulerError::LostOwnership(id)) => assert_eq!(id, lease.task_id()),
         other => panic!("expected LostOwnership, got {other:?}"),
     }
 }
@@ -366,7 +367,7 @@ async fn complete_marks_done_and_closes_attempt() {
     let c = claimed(&db).await;
     let mut conn = db.pool.get().await.unwrap();
     store::complete(&mut conn, &c.lease).await.unwrap();
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
@@ -378,8 +379,8 @@ async fn complete_marks_done_and_closes_attempt() {
             ..
         }
     ));
-    let a = store::attempts(&mut conn, c.lease.task_id).await.unwrap();
-    assert_eq!(common::outcome(&a[0]), Some(AttemptOutcome::Done));
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
+    assert_eq!(common::outcome(&a[0]), Some("done"));
     db.cleanup().await;
 }
 
@@ -393,7 +394,7 @@ async fn bounded_heartbeat_gives_up_when_its_lock_wait_exceeds_the_bound() {
     holder
         .batch_execute(&format!(
             "BEGIN; SELECT 1 FROM queue_tasks WHERE id = {} FOR UPDATE",
-            c.lease.task_id.0
+            c.lease.task_id().0
         ))
         .await
         .unwrap();
@@ -428,7 +429,7 @@ async fn bounded_heartbeat_respects_a_stricter_session_timeout() {
     holder
         .batch_execute(&format!(
             "BEGIN; SELECT 1 FROM queue_tasks WHERE id = {} FOR UPDATE",
-            c.lease.task_id.0
+            c.lease.task_id().0
         ))
         .await
         .unwrap();
@@ -460,6 +461,88 @@ async fn bounded_heartbeat_respects_a_stricter_session_timeout() {
     db.cleanup().await;
 }
 
+/// `set_timeouts` (via the heartbeat) applies its budget over a disabled (0) or larger host
+/// value and keeps a smaller non-zero one, for each of the three timeouts; the transaction-local
+/// setting ends with the transaction. The lease (60 s) is longer than the 2 s budget.
+#[tokio::test]
+async fn set_timeouts_keeps_a_stricter_host_value() {
+    #[derive(diesel::QueryableByName)]
+    struct Seen {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        lock: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        statement: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        idle: String,
+    }
+    let db = TestDb::new().await;
+    let c = claimed(&db).await;
+    let mut admin = db.pool.get().await.unwrap();
+    admin
+        .batch_execute(
+            "CREATE TABLE seen (lock text, statement text, idle text); \
+             CREATE FUNCTION record() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               INSERT INTO seen VALUES (current_setting('lock_timeout'), \
+                 current_setting('statement_timeout'), \
+                 current_setting('idle_in_transaction_session_timeout')); \
+               RETURN NEW; END $$; \
+             CREATE TRIGGER record BEFORE UPDATE ON queue_tasks \
+               FOR EACH ROW EXECUTE FUNCTION record()",
+        )
+        .await
+        .unwrap();
+    // (host setting in ms, inside the transaction, the host value shown again afterwards)
+    for (host, inside, after) in [
+        ("0", "2s", "0"),
+        ("30", "30ms", "30ms"),
+        ("600000", "2s", "10min"),
+    ] {
+        let pool = db.pool_with_options(
+            1,
+            &format!(
+                "-c lock_timeout={host} -c statement_timeout={host} \
+                 -c idle_in_transaction_session_timeout={host}"
+            ),
+        );
+        let mut conn = pool.get().await.unwrap();
+        admin.batch_execute("DELETE FROM seen").await.unwrap();
+        store::heartbeat_bounded(
+            &mut conn,
+            &c.lease,
+            common::lease(Duration::from_secs(60)),
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let seen = diesel::sql_query("SELECT lock, statement, idle FROM seen")
+            .get_result::<Seen>(&mut admin)
+            .await
+            .unwrap();
+        for (name, v) in [
+            ("lock", &seen.lock),
+            ("statement", &seen.statement),
+            ("idle", &seen.idle),
+        ] {
+            assert_eq!(v, inside, "{name} with host {host}");
+        }
+        let now = diesel::sql_query(
+            "SELECT current_setting('lock_timeout') AS lock, \
+             current_setting('statement_timeout') AS statement, \
+             current_setting('idle_in_transaction_session_timeout') AS idle",
+        )
+        .get_result::<Seen>(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            [&now.lock, &now.statement, &now.idle],
+            [after, after, after],
+            "after, host {host}"
+        );
+    }
+    db.cleanup().await;
+}
+
 /// A heartbeat whose dispatch has ended renews nothing.
 #[tokio::test]
 async fn cancelled_heartbeat_does_not_renew() {
@@ -477,7 +560,7 @@ async fn cancelled_heartbeat_does_not_renew() {
     )
     .await;
     lost(r, &c.lease);
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
@@ -503,6 +586,58 @@ async fn heartbeat_extends_lease() {
 }
 
 #[tokio::test]
+async fn retry_writes_the_error_row() {
+    let db = TestDb::new().await;
+    let c = claimed(&db).await;
+    let mut conn = db.pool.get().await.unwrap();
+    store::retry(&mut conn, &c.lease, "first", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) AS n FROM queue_task_errors \
+             WHERE task_id = {} AND last_error = 'first'",
+            c.lease.task_id().0
+        ))
+        .await,
+        1
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_second_retry_replaces_the_error_row() {
+    let db = TestDb::new().await;
+    let c = claimed(&db).await;
+    let mut conn = db.pool.get().await.unwrap();
+    store::retry(&mut conn, &c.lease, "first", Duration::ZERO)
+        .await
+        .unwrap();
+    let c2 = claim_one(&mut conn).await.unwrap();
+    store::retry(&mut conn, &c2.lease, "second", Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) AS n FROM queue_task_errors WHERE task_id = {}",
+            c.lease.task_id().0
+        ))
+        .await,
+        1
+    );
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) AS n FROM queue_task_errors \
+             WHERE task_id = {} AND last_error = 'second'",
+            c.lease.task_id().0
+        ))
+        .await,
+        1
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn retry_requeues_with_db_time_delay_then_dies() {
     let db = TestDb::new().await;
     let c = claimed(&db).await;
@@ -514,32 +649,32 @@ async fn retry_requeues_with_db_time_delay_then_dies() {
         panic!("expected Queued, got {out:?}");
     };
     assert!(due_at - c.claimed_at >= chrono::Duration::seconds(2));
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(t.state.status(), TaskStatus::Queued);
     assert_eq!(t.last_error.as_deref(), Some("boom"));
-    let a = store::attempts(&mut conn, c.lease.task_id).await.unwrap();
-    assert_eq!(common::outcome(&a[0]), Some(AttemptOutcome::Retry));
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
+    assert_eq!(common::outcome(&a[0]), Some("retry"));
 
     diesel::sql_query("UPDATE queue_tasks SET due_at = now()")
         .execute(&mut conn)
         .await
         .unwrap();
     let c2 = claim_one(&mut conn).await.unwrap();
-    assert_eq!(c2.lease.attempt_no, AttemptNo::try_from(2u32).unwrap());
+    assert_eq!(c2.lease.attempt_no(), AttemptNo::try_from(2u32).unwrap());
     let out = store::retry(&mut conn, &c2.lease, "boom2", Duration::from_secs(2))
         .await
         .unwrap();
     assert_eq!(out, RetryOutcome::Dead);
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(t.state.status(), TaskStatus::Dead); // Finished carries completed_at
-    let a = store::attempts(&mut conn, c.lease.task_id).await.unwrap();
-    assert_eq!(common::outcome(&a[1]), Some(AttemptOutcome::Dead));
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
+    assert_eq!(common::outcome(&a[1]), Some("dead"));
     db.cleanup().await;
 }
 
@@ -551,13 +686,13 @@ async fn fail_permanently_marks_dead() {
     store::fail_permanently(&mut conn, &c.lease, "bad input")
         .await
         .unwrap();
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(t.state.status(), TaskStatus::Dead);
-    let a = store::attempts(&mut conn, c.lease.task_id).await.unwrap();
-    assert_eq!(common::outcome(&a[0]), Some(AttemptOutcome::Dead));
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
+    assert_eq!(common::outcome(&a[0]), Some("dead"));
     assert_eq!(common::error_of(&a[0]), Some("bad input"));
     db.cleanup().await;
 }
@@ -570,14 +705,14 @@ async fn fail_permanently_with_a_nul_is_recorded() {
     store::fail_permanently(&mut conn, &c.lease, "bad\0news")
         .await
         .unwrap();
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(t.state.status(), TaskStatus::Dead);
     assert_eq!(t.last_error.as_deref(), Some("bad\\0news"));
-    let a = store::attempts(&mut conn, c.lease.task_id).await.unwrap();
-    assert_eq!(common::outcome(&a[0]), Some(AttemptOutcome::Dead));
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
+    assert_eq!(common::outcome(&a[0]), Some("dead"));
     db.cleanup().await;
 }
 
@@ -589,13 +724,13 @@ async fn retry_with_a_nul_is_recorded() {
     store::retry(&mut conn, &c.lease, "bad\0news", Duration::from_secs(2))
         .await
         .unwrap();
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(t.last_error.as_deref(), Some("bad\\0news"));
-    let a = store::attempts(&mut conn, c.lease.task_id).await.unwrap();
-    assert_eq!(common::outcome(&a[0]), Some(AttemptOutcome::Retry));
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
+    assert_eq!(common::outcome(&a[0]), Some("retry"));
     assert_eq!(common::error_of(&a[0]), Some("bad\\0news"));
     db.cleanup().await;
 }
@@ -604,7 +739,7 @@ async fn retry_with_a_nul_is_recorded() {
 async fn every_transition_fails_after_hard_lease_expiry() {
     let db = TestDb::new().await;
     let c = claimed(&db).await;
-    db.expire_lease(c.lease.task_id).await;
+    db.expire_lease(c.lease.task_id()).await;
     let mut conn = db.pool.get().await.unwrap();
     let l = &c.lease;
     lost(
@@ -622,7 +757,7 @@ async fn every_transition_fails_after_hard_lease_expiry() {
             .await,
         l,
     );
-    let t = store::task(&mut conn, l.task_id).await.unwrap().unwrap();
+    let t = store::task(&mut conn, l.task_id()).await.unwrap().unwrap();
     assert_eq!(t.state.status(), TaskStatus::Running);
     db.cleanup().await;
 }
@@ -631,19 +766,12 @@ async fn every_transition_fails_after_hard_lease_expiry() {
 async fn stale_token_cannot_complete_after_reclaim() {
     let db = TestDb::new().await;
     let old = claimed(&db).await;
-    db.expire_lease(old.lease.task_id).await;
     let mut conn = db.pool.get().await.unwrap();
-    // Reaper stand-in until the reaper exists.
-    diesel::sql_query(
-        "UPDATE queue_tasks SET status='queued', locked_by=NULL, locked_until=NULL, due_at=now()",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
+    store::release(&mut conn, &old.lease).await.unwrap();
     // Same worker reclaims, so the old lease differs from the new one only by token.
     let new = store::claim(
         &mut conn,
-        &old.lease.worker_id,
+        old.lease.worker_id(),
         &pg_task_scheduler::QueueName::default(),
         &names(),
         NonZeroU32::new(1).unwrap(),
@@ -654,23 +782,10 @@ async fn stale_token_cannot_complete_after_reclaim() {
     .ready
     .pop()
     .unwrap();
-    assert_eq!(new.lease.worker_id, old.lease.worker_id);
-    assert_eq!(new.lease.lock_token, LockToken(2));
+    assert_eq!(new.lease.worker_id(), old.lease.worker_id());
+    assert_eq!(new.lease.lock_token(), LockToken(2));
     lost(store::complete(&mut conn, &old.lease).await, &old.lease);
     store::complete(&mut conn, &new.lease).await.unwrap();
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn wrong_worker_cannot_complete() {
-    let db = TestDb::new().await;
-    let c = claimed(&db).await;
-    let mut conn = db.pool.get().await.unwrap();
-    let imposter = TaskLease {
-        worker_id: WorkerId::generate(),
-        ..c.lease.clone()
-    };
-    lost(store::complete(&mut conn, &imposter).await, &imposter);
     db.cleanup().await;
 }
 
@@ -693,7 +808,7 @@ async fn db_contained_effect_commits_atomically() {
     .await
     .unwrap();
     assert_eq!(db.scalar("SELECT count(*) AS n FROM effects").await, 1);
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
@@ -721,12 +836,12 @@ async fn db_contained_failure_rolls_back_effect_and_completion() {
         .await;
     assert!(r.is_err());
     assert_eq!(db.scalar("SELECT count(*) AS n FROM effects").await, 0);
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(t.state.status(), TaskStatus::Running);
-    assert_eq!(t.lock_token, c.lease.lock_token);
+    assert_eq!(t.lock_token, c.lease.lock_token());
     db.cleanup().await;
 }
 
@@ -734,7 +849,7 @@ async fn db_contained_failure_rolls_back_effect_and_completion() {
 async fn stale_worker_cannot_emit_outbox_command() {
     let db = TestDb::new().await;
     let c = claimed(&db).await;
-    db.expire_lease(c.lease.task_id).await;
+    db.expire_lease(c.lease.task_id()).await;
     let mut conn = db.pool.get().await.unwrap();
     lost(
         store::complete_with_outbox(&mut conn, &c.lease, &cmd("e", "ck")).await,
@@ -794,11 +909,34 @@ async fn same_effect_and_content_is_already_present() {
     let c = claimed(&db).await;
     let mut conn = db.pool.get().await.unwrap();
     preinsert(&mut conn, "ck", "{}").await;
+    diesel::sql_query(
+        "INSERT INTO queue_outbox_pending SELECT id FROM queue_outbox WHERE command_key = 'ck'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let pending_before = db
+        .scalar("SELECT count(*) AS n FROM queue_outbox_pending")
+        .await;
+    assert_eq!(pending_before, 1);
     let w = store::complete_with_outbox(&mut conn, &c.lease, &cmd("e", "ck"))
         .await
         .unwrap();
     assert_eq!(w, OutboxWrite::AlreadyPresent);
-    let t = store::task(&mut conn, c.lease.task_id)
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_outbox_pending")
+            .await,
+        pending_before
+    );
+    assert_eq!(
+        db.scalar(
+            "SELECT count(*) AS n FROM queue_outbox_pending \
+             WHERE outbox_id = (SELECT id FROM queue_outbox WHERE command_key = 'ck')",
+        )
+        .await,
+        1
+    );
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
@@ -817,7 +955,7 @@ async fn same_effect_with_different_content_conflicts_and_rolls_back() {
         matches!(r, Err(SchedulerError::OutboxConflict { .. })),
         "{r:?}"
     );
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
@@ -872,7 +1010,7 @@ async fn command_key_collision_across_tasks_fails() {
     let c2 = claim_one(&mut conn).await.unwrap();
     let r = store::complete_with_outbox(&mut conn, &c2.lease, &cmd("e", "pre")).await;
     assert!(matches!(r, Err(SchedulerError::Database(_))), "{r:?}");
-    let t = store::task(&mut conn, c2.lease.task_id)
+    let t = store::task(&mut conn, c2.lease.task_id())
         .await
         .unwrap()
         .unwrap();
@@ -881,7 +1019,7 @@ async fn command_key_collision_across_tasks_fails() {
 }
 
 #[tokio::test]
-async fn new_outbox_row_is_inserted() {
+async fn completion_marks_its_outbox_row_pending() {
     let db = TestDb::new().await;
     let c = claimed(&db).await;
     let mut conn = db.pool.get().await.unwrap();
@@ -892,6 +1030,15 @@ async fn new_outbox_row_is_inserted() {
         OutboxWrite::Inserted
     );
     assert_eq!(db.scalar("SELECT count(*) AS n FROM queue_outbox").await, 1);
+    assert_eq!(
+        db.scalar(
+            "SELECT count(*) AS n FROM queue_outbox_pending p \
+             JOIN queue_outbox o ON o.id = p.outbox_id \
+             WHERE o.task_key = 'k' AND o.effect_name = 'e'",
+        )
+        .await,
+        1
+    );
     db.cleanup().await;
 }
 
@@ -900,14 +1047,21 @@ async fn completed_by_detects_own_completion() {
     let db = TestDb::new().await;
     let c = claimed(&db).await;
     let mut conn = db.pool.get().await.unwrap();
-    assert!(!store::completed_by(&mut conn, &c.lease).await.unwrap());
-    store::complete(&mut conn, &c.lease).await.unwrap();
-    assert!(store::completed_by(&mut conn, &c.lease).await.unwrap());
-    let other = TaskLease {
-        lock_token: LockToken(c.lease.lock_token.0 + 1),
-        ..c.lease.clone()
-    };
-    assert!(!store::completed_by(&mut conn, &other).await.unwrap());
+    let stale = c.lease.clone();
+    store::release(&mut conn, &c.lease).await.unwrap();
+    let current = claim_one(&mut conn).await.unwrap();
+    assert!(
+        !store::completed_by(&mut conn, &current.lease)
+            .await
+            .unwrap()
+    );
+    store::complete(&mut conn, &current.lease).await.unwrap();
+    assert!(
+        store::completed_by(&mut conn, &current.lease)
+            .await
+            .unwrap()
+    );
+    assert!(!store::completed_by(&mut conn, &stale).await.unwrap());
     db.cleanup().await;
 }
 
@@ -917,23 +1071,23 @@ async fn release_requeues_and_refunds_the_attempt() {
     let c = claimed(&db).await;
     let mut conn = db.pool.get().await.unwrap();
     store::release(&mut conn, &c.lease).await.unwrap();
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(t.state.status(), TaskStatus::Queued);
     assert_eq!(t.attempts, 0);
     assert_eq!(t.due_at, c.due_at); // keeps its place in line
-    assert_eq!(t.lock_token, c.lease.lock_token);
+    assert_eq!(t.lock_token, c.lease.lock_token());
     assert!(t.last_error.is_none()); // Queued carries no lock fields
-    let a = store::attempts(&mut conn, c.lease.task_id).await.unwrap();
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
     assert_eq!(a.len(), 1);
-    assert_eq!(common::outcome(&a[0]), Some(AttemptOutcome::Released));
+    assert_eq!(common::outcome(&a[0]), Some("released"));
     assert!(common::error_of(&a[0]).is_none());
     // The next claim reuses attempt_no 1 under a new token.
     let again = claim_one(&mut conn).await.unwrap();
     assert_eq!(
-        (again.lease.attempt_no, again.lease.lock_token),
+        (again.lease.attempt_no(), again.lease.lock_token()),
         (AttemptNo::FIRST, LockToken(2))
     );
     db.cleanup().await;
@@ -944,14 +1098,16 @@ async fn release_with_stale_or_expired_lease_is_lost_ownership() {
     let db = TestDb::new().await;
     let c = claimed(&db).await;
     let mut conn = db.pool.get().await.unwrap();
-    let stale = TaskLease {
-        lock_token: LockToken(c.lease.lock_token.0 + 1),
-        ..c.lease.clone()
-    };
+    let stale = c.lease.clone();
+    store::release(&mut conn, &c.lease).await.unwrap();
+    let current = claim_one(&mut conn).await.unwrap();
     lost(store::release(&mut conn, &stale).await, &stale);
-    db.expire_lease(c.lease.task_id).await;
-    lost(store::release(&mut conn, &c.lease).await, &c.lease);
-    let t = store::task(&mut conn, c.lease.task_id)
+    db.expire_lease(current.lease.task_id()).await;
+    lost(
+        store::release(&mut conn, &current.lease).await,
+        &current.lease,
+    );
+    let t = store::task(&mut conn, current.lease.task_id())
         .await
         .unwrap()
         .unwrap();
@@ -1024,7 +1180,7 @@ async fn a_transition_in_an_older_transaction_records_one_time_after_the_claim()
         "SELECT a.started_at, a.finished_at, t.completed_at FROM queue_tasks t \
          JOIN queue_task_attempts a ON a.task_id = t.id WHERE t.id = $1",
     )
-    .bind::<diesel::sql_types::BigInt, _>(lease.task_id.0)
+    .bind::<diesel::sql_types::BigInt, _>(lease.task_id().0)
     .get_result::<Times>(&mut conn)
     .await
     .unwrap();
@@ -1047,20 +1203,20 @@ async fn closing_a_closed_attempt_is_an_invariant() {
         "UPDATE queue_task_attempts SET finished_at = statement_timestamp(), \
          outcome = 'released' WHERE task_id = $1",
     )
-    .bind::<diesel::sql_types::BigInt, _>(c.lease.task_id)
+    .bind::<diesel::sql_types::BigInt, _>(c.lease.task_id())
     .execute(&mut other)
     .await
     .unwrap();
     let mut conn = db.pool.get().await.unwrap();
     let r = store::complete(&mut conn, &c.lease).await;
     assert!(matches!(r, Err(SchedulerError::Invariant(_))), "{r:?}");
-    let t = store::task(&mut conn, c.lease.task_id)
+    let t = store::task(&mut conn, c.lease.task_id())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(t.state.status(), TaskStatus::Running);
-    let a = store::attempts(&mut conn, c.lease.task_id).await.unwrap();
-    assert_eq!(common::outcome(&a[0]), Some(AttemptOutcome::Released));
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
+    assert_eq!(common::outcome(&a[0]), Some("released"));
     db.cleanup().await;
 }
 
@@ -1087,5 +1243,208 @@ async fn a_sub_microsecond_retry_delay_is_not_immediate() {
         .await
         .unwrap();
     assert_eq!(due_at - f.finished_at, chrono::Duration::microseconds(1));
+    db.cleanup().await;
+}
+
+/// Shutdown drops transaction futures. A connection whose transaction future was dropped must
+/// not come back from the pool inside that transaction.
+#[tokio::test]
+async fn a_dropped_transaction_is_not_reused() {
+    let db = TestDb::new().await;
+    let pool = db.sized_pool(1);
+    let mut conn = pool.get().await.unwrap();
+    let pid = common::backend_pid(&mut conn).await;
+    let mut lock = db.lock_table("queue_tasks").await;
+    let transaction = conn.transaction::<(), diesel::result::Error, _>(async |c| {
+        c.batch_execute("SELECT count(*) FROM queue_tasks").await?;
+        Ok(())
+    });
+    // `select!` drops the transaction future once the backend waits on the lock.
+    tokio::select! {
+        _ = transaction => panic!("the transaction ended before it blocked"),
+        () = db.wait_until_lock_blocked(pid) => {}
+    }
+    lock.batch_execute("COMMIT").await.unwrap();
+    drop(conn);
+
+    let mut conn = tokio::time::timeout(Duration::from_secs(5), pool.get())
+        .await
+        .expect("the pool never returned a connection")
+        .unwrap();
+    if common::backend_pid(&mut conn).await == pid {
+        let depth =
+            AnsiTransactionManager::transaction_manager_status_mut(&mut *conn).transaction_depth();
+        assert!(matches!(depth, Ok(None)), "{depth:?}");
+    }
+    conn.batch_execute("SELECT 1").await.unwrap();
+    drop(conn);
+    pool.close();
+    db.cleanup().await;
+}
+
+/// A transition given a budget bounds even its first read: with the task table locked, it fails
+/// within the budget instead of waiting for the lock.
+#[tokio::test]
+async fn complete_within_waits_at_most_its_budget() {
+    let db = TestDb::new().await;
+    let c = claimed(&db).await;
+    let mut conn = db.pool.get().await.unwrap();
+    let mut lock = db.lock_table("queue_tasks").await;
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        store::complete_within(&mut conn, &c.lease, Some(Duration::from_millis(200))),
+    )
+    .await
+    .expect("complete_within ignored its budget");
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    lock.batch_execute("COMMIT").await.unwrap();
+    drop(conn);
+    db.cleanup().await;
+}
+
+/// The lease keeper's heartbeat bounds its first read by `lock_wait` too.
+#[tokio::test]
+async fn heartbeat_bounded_waits_at_most_lock_wait_for_a_locked_table() {
+    let db = TestDb::new().await;
+    let c = claimed(&db).await;
+    let mut conn = db.pool.get().await.unwrap();
+    let mut lock = db.lock_table("queue_tasks").await;
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        store::heartbeat_bounded(
+            &mut conn,
+            &c.lease,
+            common::lease(Duration::from_secs(60)),
+            Duration::from_millis(200),
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("heartbeat_bounded ignored lock_wait");
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    lock.batch_execute("COMMIT").await.unwrap();
+    drop(conn);
+    db.cleanup().await;
+}
+
+/// Dead-lettering a poisoned claim, given a budget, ends within it with the table locked.
+#[tokio::test]
+async fn dead_letter_within_waits_at_most_its_budget() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    // A 300-character key violates the CHECK; dropping it first simulates a hand-edited
+    // database, as the claim tests do.
+    db.drop_constraint("queue_tasks", "queue_tasks_task_key_identifier")
+        .await;
+    db.scalar(
+        "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
+         VALUES (repeat('x', 300), 'email') RETURNING id), p AS (\
+         INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{}'::jsonb FROM t) \
+         SELECT id AS n FROM t",
+    )
+    .await;
+    let mut batch = store::claim(
+        &mut conn,
+        &WorkerId::generate(),
+        &pg_task_scheduler::QueueName::default(),
+        &names(),
+        NonZeroU32::new(1).unwrap(),
+        common::lease(Duration::from_secs(60)),
+    )
+    .await
+    .unwrap();
+    let poisoned = batch.poisoned.pop().expect("a poisoned claim");
+    let mut lock = db.lock_table("queue_tasks").await;
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        store::dead_letter_within(&mut conn, &poisoned, Some(Duration::from_millis(200))),
+    )
+    .await
+    .expect("dead_letter_within ignored its budget");
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    lock.batch_execute("COMMIT").await.unwrap();
+    drop(conn);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn replay_clears_an_error_committed_while_it_waits_for_the_task() {
+    let db = TestDb::new().await;
+    let mut setup = db.pool.get().await.unwrap();
+    enqueue_key(&mut setup, "replay-race").await;
+    let id = pg_task_scheduler::TaskId(db.scalar("SELECT id AS n FROM queue_tasks").await);
+    store::cancel(&mut setup, id, "op", "stop").await.unwrap();
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_task_errors")
+            .await,
+        0
+    );
+    drop(setup);
+
+    let mut a = db.pool.get().await.unwrap();
+    let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+    let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+    let a = tokio::spawn(async move {
+        a.transaction::<(), SchedulerError, _>(async move |t| {
+            assert!(pg_task_scheduler::replay(t, id, "op", "again").await?);
+            let claimed = claim_one(t).await.unwrap();
+            store::fail_permanently(t, &claimed.lease, "boom").await?;
+            failed_tx.send(()).unwrap();
+            commit_rx.await.unwrap();
+            Ok(())
+        })
+        .await
+    });
+    failed_rx.await.unwrap();
+
+    let mut b = db.pool.get().await.unwrap();
+    let b_pid = common::backend_pid(&mut b).await;
+    let waiting = tokio::spawn(async move {
+        assert!(
+            pg_task_scheduler::replay(&mut b, id, "op", "concurrent")
+                .await
+                .unwrap()
+        );
+    });
+    db.wait_until_lock_blocked(b_pid).await;
+    commit_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), a)
+        .await
+        .expect("the first replay transaction did not commit")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the waiting replay did not finish")
+        .unwrap();
+
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_tasks WHERE status = 'queued'")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_task_errors")
+            .await,
+        0
+    );
     db.cleanup().await;
 }

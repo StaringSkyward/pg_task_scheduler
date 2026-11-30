@@ -6,7 +6,6 @@ use std::time::Duration;
 use chrono::Utc;
 use common::TestDb;
 use pg_task_scheduler::AttemptNo;
-use pg_task_scheduler::AttemptOutcome;
 use pg_task_scheduler::AttemptState;
 use pg_task_scheduler::EnqueueOptions;
 use pg_task_scheduler::LockToken;
@@ -81,9 +80,9 @@ async fn claim_marks_running_and_records_attempt() {
     .ready;
     assert_eq!(claimed.len(), 1);
     let c = &claimed[0];
-    assert_eq!(c.lease.task_id, e.id);
-    assert_eq!(c.lease.attempt_no, AttemptNo::FIRST);
-    assert_eq!(c.lease.lock_token, LockToken(1));
+    assert_eq!(c.lease.task_id(), e.id);
+    assert_eq!(c.lease.attempt_no(), AttemptNo::FIRST);
+    assert_eq!(c.lease.lock_token(), LockToken(1));
 
     let t = store::task(&mut conn, e.id).await.unwrap().unwrap();
     assert_eq!(t.attempts, 1);
@@ -216,7 +215,7 @@ async fn higher_priority_due_task_is_claimed_first() {
     .await
     .unwrap()
     .ready;
-    assert_eq!(claimed[0].lease.task_id, high.id);
+    assert_eq!(claimed[0].lease.task_id(), high.id);
     for id in [low.id, delayed.id] {
         let t = store::task(&mut conn, id).await.unwrap().unwrap();
         assert_eq!(t.state.status(), TaskStatus::Queued);
@@ -275,9 +274,9 @@ async fn batch_claim_respects_limit() {
     .ready;
     assert_eq!(claimed.len(), 3);
     for c in &claimed {
-        assert_eq!(c.lease.lock_token, LockToken(1));
+        assert_eq!(c.lease.lock_token(), LockToken(1));
         assert_eq!(
-            store::attempts(&mut conn, c.lease.task_id)
+            store::attempts(&mut conn, c.lease.task_id())
                 .await
                 .unwrap()
                 .len(),
@@ -433,7 +432,9 @@ async fn claim_poisons_a_row_with_an_invalid_task_key_and_returns_the_rest() {
     let bad = TaskId(
         db.scalar(
             "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
-             VALUES (repeat('x', 300), 'email') RETURNING id) SELECT id AS n FROM t",
+             VALUES (repeat('x', 300), 'email') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{}'::jsonb FROM t) \
+             SELECT id AS n FROM t",
         )
         .await,
     );
@@ -449,19 +450,21 @@ async fn claim_poisons_a_row_with_an_invalid_task_key_and_returns_the_rest() {
     .await
     .unwrap();
     assert_eq!(batch.ready.len(), 1);
-    assert_eq!(batch.ready[0].lease.task_id, good.id);
+    assert_eq!(batch.ready[0].lease.task_id(), good.id);
     let t = store::task(&mut conn, good.id).await.unwrap().unwrap();
     assert_eq!(t.state.status(), TaskStatus::Running);
     assert_eq!(batch.poisoned.len(), 1);
-    assert_eq!(batch.poisoned[0].task_id, bad);
+    assert_eq!(batch.poisoned[0].task_id(), bad);
     for poisoned in &batch.poisoned {
         store::dead_letter(&mut conn, poisoned).await.unwrap();
     }
 
     let dead = db
         .scalar(&format!(
-            "SELECT count(*) AS n FROM queue_tasks WHERE id = {} AND status = 'dead' \
-             AND last_error = 'invalid task_key: identifier must be at most 255 characters'",
+            "SELECT count(*) AS n FROM queue_tasks t \
+             JOIN queue_task_errors e ON e.task_id = t.id \
+             WHERE t.id = {} AND t.status = 'dead' \
+             AND e.last_error = 'invalid task_key: identifier must be at most 255 characters'",
             bad.0
         ))
         .await;
@@ -478,7 +481,7 @@ async fn claim_poisons_a_row_with_an_invalid_task_key_and_returns_the_rest() {
     assert_eq!(view.task_key.as_str().len(), 300);
     let attempts = store::attempts(&mut conn, bad).await.unwrap();
     assert_eq!(attempts.len(), 1);
-    assert_eq!(common::outcome(&attempts[0]), Some(AttemptOutcome::Dead));
+    assert_eq!(common::outcome(&attempts[0]), Some("dead"));
     assert_eq!(
         common::error_of(&attempts[0]),
         Some("invalid task_key: identifier must be at most 255 characters")
@@ -493,15 +496,19 @@ async fn claim_poisons_a_row_whose_payload_does_not_parse_and_returns_the_rest()
     // PostgreSQL accepts this JSONB; serde_json rejects the out-of-range number.
     let bad = TaskId(
         db.scalar(
-            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name, payload) \
-             VALUES ('bad', 'email', '{\"x\":1e500}'::jsonb) RETURNING id) SELECT id AS n FROM t",
+            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
+             VALUES ('bad', 'email') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) \
+             SELECT id, '{\"x\":1e500}'::jsonb FROM t) SELECT id AS n FROM t",
         )
         .await,
     );
     let good = TaskId(
         db.scalar(
-            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name, payload) \
-             VALUES ('good', 'email', '{}') RETURNING id) SELECT id AS n FROM t",
+            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
+             VALUES ('good', 'email') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{}'::jsonb FROM t) \
+             SELECT id AS n FROM t",
         )
         .await,
     );
@@ -516,26 +523,27 @@ async fn claim_poisons_a_row_whose_payload_does_not_parse_and_returns_the_rest()
     .await
     .unwrap();
     assert_eq!(batch.ready.len(), 1);
-    assert_eq!(batch.ready[0].lease.task_id, good);
+    assert_eq!(batch.ready[0].lease.task_id(), good);
     let t = store::task(&mut conn, good).await.unwrap().unwrap();
     assert_eq!(t.state.status(), TaskStatus::Running);
     assert_eq!(batch.poisoned.len(), 1);
-    assert_eq!(batch.poisoned[0].task_id, bad);
+    assert_eq!(batch.poisoned[0].task_id(), bad);
     for poisoned in &batch.poisoned {
         store::dead_letter(&mut conn, poisoned).await.unwrap();
     }
     // Check the dead letter in SQL.
     let dead = db
         .scalar(&format!(
-            "SELECT count(*) AS n FROM queue_tasks WHERE id = {} AND status = 'dead' \
-             AND last_error LIKE '%payload%'",
+            "SELECT count(*) AS n FROM queue_tasks t \
+             JOIN queue_task_errors e ON e.task_id = t.id \
+             WHERE t.id = {} AND t.status = 'dead' AND e.last_error LIKE '%payload%'",
             bad.0
         ))
         .await;
     assert_eq!(dead, 1);
     let attempts = store::attempts(&mut conn, bad).await.unwrap();
     assert_eq!(attempts.len(), 1);
-    assert_eq!(common::outcome(&attempts[0]), Some(AttemptOutcome::Dead));
+    assert_eq!(common::outcome(&attempts[0]), Some("dead"));
     db.cleanup().await;
 }
 
@@ -545,8 +553,10 @@ async fn task_with_an_unparseable_payload_is_still_readable() {
     let mut conn = db.pool.get().await.unwrap();
     let bad = TaskId(
         db.scalar(
-            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name, payload) \
-             VALUES ('bad', 'email', '{\"x\":1e500}'::jsonb) RETURNING id) SELECT id AS n FROM t",
+            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
+             VALUES ('bad', 'email') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) \
+             SELECT id, '{\"x\":1e500}'::jsonb FROM t) SELECT id AS n FROM t",
         )
         .await,
     );
@@ -580,8 +590,10 @@ async fn claim_returns_poisoned_rows_without_touching_them() {
     let mut conn = db.pool.get().await.unwrap();
     let bad = TaskId(
         db.scalar(
-            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name, payload) \
-             VALUES ('bad', 'email', '{\"x\":1e500}'::jsonb) RETURNING id) SELECT id AS n FROM t",
+            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
+             VALUES ('bad', 'email') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) \
+             SELECT id, '{\"x\":1e500}'::jsonb FROM t) SELECT id AS n FROM t",
         )
         .await,
     );
@@ -600,9 +612,9 @@ async fn claim_returns_poisoned_rows_without_touching_them() {
     let [poisoned] = batch.poisoned.as_slice() else {
         panic!("expected one poisoned row: {:?}", batch.poisoned);
     };
-    assert_eq!(poisoned.task_id, bad);
-    assert_eq!(poisoned.worker_id, worker);
-    assert_eq!(poisoned.lock_token, LockToken(1));
+    assert_eq!(poisoned.task_id(), bad);
+    assert_eq!(poisoned.worker_id(), &worker);
+    assert_eq!(poisoned.lock_token(), LockToken(1));
     assert!(
         poisoned.reason.starts_with("invalid payload: "),
         "{}",

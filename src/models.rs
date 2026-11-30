@@ -45,7 +45,7 @@ pub enum TaskStatus {
 
 /// Outcome recorded on a closed `queue_task_attempts` row (stored as TEXT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttemptOutcome {
+pub(crate) enum AttemptOutcome {
     /// The handler succeeded.
     Done,
     /// The handler failed and the task was requeued.
@@ -75,6 +75,10 @@ macro_rules! text_enum {
             pub fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $s),+ }
             }
+
+            /// Stored vocabulary for schema checks; not API.
+            #[doc(hidden)]
+            pub const STORED: &'static [&'static str] = &[$($s),+];
         }
 
         impl std::str::FromStr for $ty {
@@ -180,8 +184,43 @@ impl TaskState {
     }
 }
 
+/// Why a failed attempt closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureOutcome {
+    /// The handler failed and the task was requeued.
+    Retry,
+    /// The handler failed permanently or used up its attempts.
+    Dead,
+    /// The lease expired before the worker finished; the reaper closed the attempt.
+    LeaseExpired,
+    /// An operator cancelled the task while it ran.
+    Cancelled,
+}
+
+/// How an attempt closed. Every failure carries its diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttemptClose {
+    /// The handler succeeded.
+    Done,
+    /// Released at shutdown. The attempt is not counted.
+    Released,
+    /// The attempt failed, was cancelled, or its lease expired.
+    Failed {
+        /// Why the attempt failed.
+        outcome: FailureOutcome,
+        /// The recorded diagnostic.
+        error: String,
+    },
+}
+
+impl AttemptClose {
+    /// Stored vocabulary for schema checks; not API.
+    #[doc(hidden)]
+    pub const OUTCOME_STORED: &'static [&'static str] = AttemptOutcome::STORED;
+}
+
 /// Whether an attempt is still running. Mirrors the `queue_task_attempts` CHECKs that
-/// `finished_at` and `outcome` are set together and that only a failed close has an error.
+/// `finished_at` and `outcome` are set together and that every failed close has an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttemptState {
     /// Still running.
@@ -190,15 +229,14 @@ pub enum AttemptState {
     Closed {
         /// When it closed.
         finished_at: DateTime<Utc>,
-        /// How it closed.
-        outcome: AttemptOutcome,
-        /// The failure message, for an outcome that records one.
-        error: Option<String>,
+        /// How it closed, including the diagnostic for a failure.
+        close: AttemptClose,
     },
 }
 
 impl AttemptState {
-    /// Read boundary: an unknown outcome, or only one of the pair set, is an `Invariant`.
+    /// Read boundary: an unknown outcome, a mismatched close shape, or only one of the
+    /// `finished_at`/`outcome` pair set is an `Invariant`.
     pub(crate) fn from_columns(
         finished_at: Option<DateTime<Utc>>,
         outcome: Option<&str>,
@@ -209,13 +247,46 @@ impl AttemptState {
                 Err(SchedulerError::Invariant("an open attempt has an error"))
             }
             (None, None) => Ok(Self::Open),
-            (Some(finished_at), Some(outcome)) => Ok(Self::Closed {
-                error,
-                finished_at,
-                outcome: outcome
+            (Some(finished_at), Some(outcome)) => {
+                let outcome: AttemptOutcome = outcome
                     .parse()
-                    .map_err(|_| SchedulerError::Invariant("unknown attempt outcome"))?,
-            }),
+                    .map_err(|_| SchedulerError::Invariant("unknown attempt outcome"))?;
+                let close = match (outcome, error) {
+                    (AttemptOutcome::Done, None) => AttemptClose::Done,
+                    (AttemptOutcome::Released, None) => AttemptClose::Released,
+                    (AttemptOutcome::Retry, Some(error)) => AttemptClose::Failed {
+                        outcome: FailureOutcome::Retry,
+                        error,
+                    },
+                    (AttemptOutcome::Dead, Some(error)) => AttemptClose::Failed {
+                        outcome: FailureOutcome::Dead,
+                        error,
+                    },
+                    (AttemptOutcome::LeaseExpired, Some(error)) => AttemptClose::Failed {
+                        outcome: FailureOutcome::LeaseExpired,
+                        error,
+                    },
+                    (AttemptOutcome::Cancelled, Some(error)) => AttemptClose::Failed {
+                        outcome: FailureOutcome::Cancelled,
+                        error,
+                    },
+                    (AttemptOutcome::Done | AttemptOutcome::Released, Some(_)) => {
+                        return Err(SchedulerError::Invariant(
+                            "a done or released attempt has an error",
+                        ));
+                    }
+                    (
+                        AttemptOutcome::Retry
+                        | AttemptOutcome::Dead
+                        | AttemptOutcome::LeaseExpired
+                        | AttemptOutcome::Cancelled,
+                        None,
+                    ) => {
+                        return Err(SchedulerError::Invariant("a failed attempt has no error"));
+                    }
+                };
+                Ok(Self::Closed { finished_at, close })
+            }
             _ => Err(SchedulerError::Invariant(
                 "attempt finished_at and outcome are not set together",
             )),
@@ -401,16 +472,61 @@ pub struct Attempt {
 
 /// Proof of ownership of one claimed attempt; every worker-owned mutation is
 /// guarded by it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TaskLease {
+    task_id: TaskId,
+    worker_id: WorkerId,
+    lock_token: LockToken,
+    attempt_no: AttemptNo,
+}
+
+impl std::fmt::Debug for TaskLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskLease")
+            .field("task_id", &self.task_id)
+            .field("worker_id", &self.worker_id)
+            .field("lock_token", &"<redacted>")
+            .field("attempt_no", &self.attempt_no)
+            .finish()
+    }
+}
+
+impl TaskLease {
     /// The claimed task.
-    pub task_id: TaskId,
+    pub fn task_id(&self) -> TaskId {
+        self.task_id
+    }
+
     /// The worker that claimed it.
-    pub worker_id: WorkerId,
+    pub fn worker_id(&self) -> &WorkerId {
+        &self.worker_id
+    }
+
     /// The claim's fencing token.
-    pub lock_token: LockToken,
+    pub fn lock_token(&self) -> LockToken {
+        self.lock_token
+    }
+
     /// Which attempt this is, from 1.
-    pub attempt_no: AttemptNo,
+    pub fn attempt_no(&self) -> AttemptNo {
+        self.attempt_no
+    }
+
+    /// Construct a lease from its parts. Crate-private so downstream code cannot forge a
+    /// lease with an arbitrary worker, token or attempt.
+    pub(crate) fn from_parts(
+        task_id: TaskId,
+        worker_id: WorkerId,
+        lock_token: LockToken,
+        attempt_no: AttemptNo,
+    ) -> TaskLease {
+        TaskLease {
+            task_id,
+            worker_id,
+            lock_token,
+            attempt_no,
+        }
+    }
 }
 
 /// What one `store::reap_expired` pass did.
@@ -465,7 +581,7 @@ pub struct Retention {
     /// How long `dead` and `cancelled` tasks are kept after completion; their `task_key`
     /// stays reserved for this long. Default 30 days.
     pub dead: Duration,
-    /// How long published outbox rows are kept after `published_at`. Default 7 days.
+    /// Published outbox rows are kept this long after creation, once published. Default 7 days.
     pub outbox_published: Duration,
     /// Most rows one delete statement removes. Default 1000.
     pub batch_size: NonZeroU32,
@@ -738,6 +854,23 @@ mod task_enum_tests {
     use super::*;
 
     #[test]
+    fn task_lease_debug_redacts_lock_token() {
+        let lease = TaskLease::from_parts(
+            TaskId(1),
+            WorkerId::try_from("w").unwrap(),
+            LockToken(987654321),
+            AttemptNo::FIRST,
+        );
+        let debug = format!("{lease:?}");
+        assert!(!debug.contains("987654321"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(
+            debug.contains("w") && debug.contains("TaskLease"),
+            "{debug}"
+        );
+    }
+
+    #[test]
     fn status_round_trips() {
         for s in [
             TaskStatus::Queued,
@@ -895,6 +1028,24 @@ mod state_tests {
         assert!(AttemptState::from_columns(Some(t), None, None).is_err());
         assert!(AttemptState::from_columns(None, Some("done"), None).is_err());
         assert!(AttemptState::from_columns(None, None, Some("x".into())).is_err());
+    }
+
+    #[test]
+    fn a_done_close_with_an_error_is_an_invariant() {
+        let result =
+            AttemptState::from_columns(Some(Utc::now()), Some("done"), Some("boom".to_owned()));
+        assert!(matches!(result, Err(SchedulerError::Invariant(_))));
+    }
+
+    #[test]
+    fn a_failure_close_without_an_error_is_an_invariant() {
+        for outcome in ["retry", "dead", "lease_expired", "cancelled"] {
+            let result = AttemptState::from_columns(Some(Utc::now()), Some(outcome), None);
+            assert!(
+                matches!(result, Err(SchedulerError::Invariant(_))),
+                "{outcome}: {result:?}"
+            );
+        }
     }
 }
 

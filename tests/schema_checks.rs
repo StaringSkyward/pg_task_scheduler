@@ -4,6 +4,11 @@ use common::TestDb;
 use diesel::result::DatabaseErrorKind;
 use diesel::result::Error as DieselError;
 use diesel_async::RunQueryDsl;
+use pg_task_scheduler::AttemptClose;
+use pg_task_scheduler::TaskStatus;
+use pg_task_scheduler::store::AdminActionKind;
+use pg_task_scheduler::store::ErrorFilter;
+use pg_task_scheduler::store::WorkerStatus;
 
 fn is_check_violation(err: &DieselError) -> bool {
     matches!(
@@ -34,11 +39,40 @@ async fn exec(db: &TestDb, sql: &str) -> Result<usize, DieselError> {
 }
 
 #[tokio::test]
+async fn a_task_without_a_payload_is_rejected() {
+    let db = TestDb::new().await;
+    let e = exec(
+        &db,
+        "INSERT INTO queue_tasks (task_key, task_name) VALUES ('k', 'n')",
+    )
+    .await
+    .unwrap_err();
+    assert!(is_foreign_key_violation(&e), "{e:?}");
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn deleting_a_payload_alone_is_rejected() {
+    let db = TestDb::new().await;
+    exec(
+        &db,
+        &common::with_payloads("INSERT INTO queue_tasks (task_key, task_name) VALUES ('k', 'n')"),
+    )
+    .await
+    .unwrap();
+    let e = exec(&db, "DELETE FROM queue_task_payloads")
+        .await
+        .unwrap_err();
+    assert!(is_foreign_key_violation(&e), "{e:?}");
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn attempt_cannot_close_without_an_outcome() {
     let db = TestDb::new().await;
     exec(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name) VALUES ('k', 'n')",
+        &common::with_payloads("INSERT INTO queue_tasks (task_key, task_name) VALUES ('k', 'n')"),
     )
     .await
     .unwrap();
@@ -58,7 +92,7 @@ async fn attempt_number_starts_at_one() {
     let db = TestDb::new().await;
     exec(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name) VALUES ('k', 'n')",
+        &common::with_payloads("INSERT INTO queue_tasks (task_key, task_name) VALUES ('k', 'n')"),
     )
     .await
     .unwrap();
@@ -101,11 +135,38 @@ async fn admin_action_shape_is_checked() {
 }
 
 #[tokio::test]
+async fn a_single_action_requires_its_task() {
+    let db = TestDb::new().await;
+    for bad in [
+        "INSERT INTO queue_admin_actions (action, task_name, queue, operator, reason) \
+         VALUES ('replay', 'n', 'q', 'op', 'r')",
+        "INSERT INTO queue_admin_actions (action, task_name, queue, operator, reason) \
+         VALUES ('cancel', 'n', 'q', 'op', 'r')",
+        "INSERT INTO queue_admin_actions \
+             (action, task_id, task_name, queue, error_filter, max_task_id, operator, reason) \
+         VALUES ('replay', 1, 'n', 'q', 'any', 10, 'op', 'r')",
+        "INSERT INTO queue_admin_actions \
+             (action, task_id, task_name, queue, max_task_id, operator, reason) \
+         VALUES ('cancel', 1, 'n', 'q', 10, 'op', 'r')",
+        "INSERT INTO queue_admin_actions (action, task_id, queue, operator, reason) \
+         VALUES ('pause', 1, 'q', 'op', 'r')",
+        "INSERT INTO queue_admin_actions (action, task_id, queue, operator, reason) \
+         VALUES ('resume', 1, 'q', 'op', 'r')",
+    ] {
+        let e = exec(&db, bad).await.unwrap_err();
+        assert!(violates(&e, "queue_admin_actions_shape"), "{bad}: {e:?}");
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn infinite_due_at_is_rejected() {
     let db = TestDb::new().await;
     let e = exec(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, due_at) VALUES ('k', 'n', '-infinity')",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, due_at) VALUES ('k', 'n', '-infinity')",
+        ),
     )
     .await
     .unwrap_err();
@@ -118,8 +179,10 @@ async fn timestamp_past_chronos_range_is_rejected() {
     let db = TestDb::new().await;
     let e = exec(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
          VALUES ('k', 'n', 'done', '262143-01-01 00:00:00+00')",
+        ),
     )
     .await
     .unwrap_err();
@@ -168,8 +231,10 @@ async fn infinite_completed_at_is_rejected() {
     let db = TestDb::new().await;
     let e = exec(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
          VALUES ('k', 'n', 'done', 'infinity')",
+        ),
     )
     .await
     .unwrap_err();
@@ -182,8 +247,8 @@ async fn infinite_locked_until_is_rejected() {
     let db = TestDb::new().await;
     let e = exec(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, attempts, locked_by, locked_until) \
-         VALUES ('k', 'n', 'running', 1, 'w', '-infinity')",
+        &common::with_payloads("INSERT INTO queue_tasks (task_key, task_name, status, attempts, locked_by, locked_until) \
+         VALUES ('k', 'n', 'running', 1, 'w', '-infinity')"),
     )
     .await
     .unwrap_err();
@@ -226,8 +291,10 @@ async fn a_queued_task_with_no_attempts_left_is_rejected() {
     let db = TestDb::new().await;
     let e = exec(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, attempts, max_attempts) \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, attempts, max_attempts) \
          VALUES ('k', 'n', 'queued', 3, 3)",
+        ),
     )
     .await
     .unwrap_err();
@@ -240,8 +307,10 @@ async fn a_running_task_with_no_attempt_is_rejected() {
     let db = TestDb::new().await;
     let e = exec(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, locked_by, locked_until) \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, locked_by, locked_until) \
          VALUES ('k', 'n', 'running', 'w', now())",
+        ),
     )
     .await
     .unwrap_err();
@@ -254,12 +323,41 @@ async fn attempts_above_max_attempts_are_rejected() {
     let db = TestDb::new().await;
     let e = exec(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, attempts, max_attempts, \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, attempts, max_attempts, \
          locked_by, locked_until) VALUES ('k', 'n', 'running', 4, 3, 'w', now())",
+        ),
     )
     .await
     .unwrap_err();
     assert!(is_check_violation(&e), "{e:?}");
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn membership_of_a_single_action_is_rejected() {
+    let db = TestDb::new().await;
+    exec(
+        &db,
+        "INSERT INTO queue_admin_actions (action, task_id, task_name, queue, operator, reason) \
+         VALUES ('replay', 1, 'n', 'q', 'op', 'r'), \
+                ('cancel', 2, 'n', 'q', 'op', 'r')",
+    )
+    .await
+    .unwrap();
+    for action in ["replay", "cancel"] {
+        let e = exec(
+            &db,
+            &format!(
+                "INSERT INTO queue_admin_action_tasks (action_id, action, task_id) \
+                 SELECT id, action, task_id FROM queue_admin_actions \
+                 WHERE action = '{action}' AND max_task_id IS NULL"
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_foreign_key_violation(&e), "{action}: {e:?}");
+    }
     db.cleanup().await;
 }
 
@@ -315,6 +413,20 @@ async fn a_blank_operator_or_reason_is_rejected() {
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn a_nbsp_only_reason_is_rejected() {
+    let db = TestDb::new().await;
+    let e = exec(
+        &db,
+        "INSERT INTO queue_admin_actions (action, queue, operator, reason) \
+         VALUES ('pause', 'q', 'op', U&'\\00A0')",
+    )
+    .await
+    .unwrap_err();
+    assert!(violates(&e, "queue_admin_actions_text_present"), "{e:?}");
+    db.cleanup().await;
+}
+
 /// A pause row's composite foreign key to its action needs a pause action for the same queue.
 async fn pause_row_for(db: &TestDb, action: &str, action_queue: &str) -> Result<(), DieselError> {
     exec(
@@ -363,7 +475,7 @@ const OPEN_WITH_ERROR: &str = "INSERT INTO queue_task_attempts \
 async fn insert_task(db: &TestDb) {
     exec(
         db,
-        "INSERT INTO queue_tasks (task_key, task_name) VALUES ('k', 'n')",
+        &common::with_payloads("INSERT INTO queue_tasks (task_key, task_name) VALUES ('k', 'n')"),
     )
     .await
     .unwrap();
@@ -399,28 +511,95 @@ async fn a_done_attempt_with_an_error_is_rejected() {
 }
 
 #[tokio::test]
-async fn the_outcome_check_accepts_exactly_attempt_outcomes() {
-    use pg_task_scheduler::AttemptOutcome::*;
-    // The match fails to compile when a variant is added without being listed here.
-    fn listed(o: pg_task_scheduler::AttemptOutcome) -> bool {
-        match o {
-            Done | Retry | Dead | LeaseExpired | Released | Cancelled => true,
-        }
+async fn a_failure_close_needs_an_error() {
+    let db = TestDb::new().await;
+    insert_task(&db).await;
+    for outcome in ["retry", "cancelled"] {
+        let e = exec(&db, &closed_attempt(outcome, None)).await.unwrap_err();
+        assert!(
+            violates(&e, "queue_task_attempts_error_on_failure"),
+            "{outcome}: {e:?}"
+        );
     }
-    for outcome in [Done, Retry, Dead, LeaseExpired, Released, Cancelled] {
-        assert!(listed(outcome));
-        // The error CHECK allows a diagnostic only on failures; give one where it does.
-        let error = matches!(outcome, Retry | Dead | LeaseExpired | Cancelled).then_some("x");
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_outcome_check_accepts_exactly_attempt_outcomes() {
+    for outcome in [
+        "done",
+        "retry",
+        "dead",
+        "lease_expired",
+        "released",
+        "cancelled",
+    ] {
+        // The error CHECK requires a diagnostic on failures and forbids one otherwise.
+        let error =
+            matches!(outcome, "retry" | "dead" | "lease_expired" | "cancelled").then_some("x");
         let db = TestDb::new().await;
         insert_task(&db).await;
-        exec(&db, &closed_attempt(outcome.as_str(), error))
+        exec(&db, &closed_attempt(outcome, error))
             .await
-            .unwrap_or_else(|e| panic!("{outcome:?}: {e:?}"));
+            .unwrap_or_else(|e| panic!("{outcome}: {e:?}"));
         db.cleanup().await;
     }
     let db = TestDb::new().await;
     insert_task(&db).await;
     let e = exec(&db, &closed_attempt("bogus", None)).await.unwrap_err();
     assert!(is_check_violation(&e), "{e:?}");
+    db.cleanup().await;
+}
+
+#[derive(diesel::QueryableByName)]
+struct ConstraintDefinition {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    definition: String,
+}
+
+#[tokio::test]
+async fn every_vocabulary_check_matches_its_enum() {
+    use std::collections::BTreeSet;
+
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    for (table, column, stored) in [
+        ("queue_tasks", "status", TaskStatus::STORED),
+        (
+            "queue_task_attempts",
+            "outcome",
+            AttemptClose::OUTCOME_STORED,
+        ),
+        ("queue_admin_actions", "action", AdminActionKind::STORED),
+        ("queue_admin_actions", "error_filter", ErrorFilter::STORED),
+        ("queue_worker_statuses", "status", WorkerStatus::STORED),
+    ] {
+        let rows: Vec<ConstraintDefinition> = diesel::sql_query(
+            "SELECT pg_get_constraintdef(c.oid) AS definition \
+             FROM pg_constraint c \
+             JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1] \
+             WHERE c.contype = 'c' AND c.connamespace = current_schema()::regnamespace \
+               AND c.conrelid = $1::regclass AND a.attname = $2 \
+               AND array_length(c.conkey, 1) = 1",
+        )
+        .bind::<diesel::sql_types::Text, _>(table)
+        .bind::<diesel::sql_types::Text, _>(column)
+        .load(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "{table}.{column}: expected one vocabulary CHECK"
+        );
+        let definition = &rows[0].definition;
+        let sql_values: BTreeSet<&str> = definition.split('\'').skip(1).step_by(2).collect();
+        let rust_values: BTreeSet<&str> = stored.iter().copied().collect();
+        assert_eq!(
+            sql_values, rust_values,
+            "{table}.{column}: SQL and Rust vocabularies differ; CHECK: {definition}"
+        );
+    }
+    drop(conn);
     db.cleanup().await;
 }

@@ -4,9 +4,14 @@
 <section class="panel" data-busy>
 <h2>Bulk result</h2>
 <div class="body">
+{% if let Some(error) = failure %}
+<div class="alert" role="alert"><strong>Bulk action failed</strong>: {{ error }}</div>
+<p>Batches before the failure stay applied. Continue resumes this action.</p>
+{% else if let Some(affected) = affected %}
 <p id="bulk-result">{{ affected }} {{ verb }}</p>
-{% if budget_spent %}
-<p>More tasks may match.</p>
+{% endif %}
+{% if failure.is_some() || budget_spent %}
+{% if budget_spent %}<p>More tasks may match.</p>{% endif %}
 <form class="continue" method="post" action="{{ base }}/bulk">
   <input type="hidden" name="action_id" value="{{ action_id }}">
   <button type="submit">Continue</button>

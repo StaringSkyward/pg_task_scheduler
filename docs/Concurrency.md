@@ -248,9 +248,9 @@ tasks. Running tasks, the reaper and releases are unaffected: a task that fails
 or is reaped goes back to `queued` and waits. Resume deletes the row and sends
 `NOTIFY queue_available`, so idle workers claim again at once.
 
-**Bulk actions: the id bound and skipped rows.** `cancel_matching` and
-`replay_matching` first insert their audit row with `max_task_id`, the highest
-committed task id at that moment. Every batch takes only rows with
+**Bulk actions: the id bound and skipped rows.** `start_bulk` inserts the audit
+row with `max_task_id`, the highest committed task id at that moment, and
+`resume_bulk` then runs the batches. Every batch takes only rows with
 `id ≤ max_task_id`, so a producer that keeps enqueuing the same name cannot keep
 the action running forever; pause the queue or fix the producer to stop new
 arrivals. A row with a lower id that commits later (a producer transaction that
@@ -264,7 +264,8 @@ matching task is left: count again, or run the action again.
 ## Crash Recovery
 
 A worker that dies leaves its task `running` until `locked_until`. Every scheduler
-runs the reaper every `reaper_interval` in bounded `SKIP LOCKED` batches. It moves
+runs the reaper every `reaper_interval` in bounded `SKIP LOCKED` batches, on a loop
+and a connection of its own (retention has another). It moves
 expired rows back to `queued` with `due_at = statement_timestamp() + crash_retry_delay` (default
 10 s, to avoid a tight crash loop), or to `dead` when `attempts` has reached
 `max_attempts`. The open attempt row closes as `lease_expired`. A lease is
@@ -385,25 +386,64 @@ Polling is authoritative. `LISTEN/NOTIFY` only reduces latency:
   `UNLISTEN queue_available` (never `UNLISTEN *`) before the connection returns
   to the pool.
 
+### Timeout contract
+
+Every wait the worker runtime makes has one of the bounds below. **No operation
+has a whole-operation deadline.** A bound applies to each wait: one pool acquire,
+one lock wait, one statement, one idle gap inside a transaction. So an operation
+of several statements can wait several multiples of its bound.
+
+Every expiry is either a pool timeout, which takes nothing, or a PostgreSQL
+error. A PostgreSQL error rolls back its statement or transaction through the
+normal error path, so the connection goes back to the pool usable. Each
+server-side bound is set transaction-locally, and keeps a stricter non-zero value
+the host set.
+
+| Wait | Bound | Enforced by | On expiry |
+| --- | --- | --- | --- |
+| Pool acquire anywhere in the runtime | `stall_timeout`. Lease-owned work (below) also counts it against its lease budget. | `tokio::time::timeout`: a cancelled acquire holds nothing | `SchedulerError::Pool` ("timed out waiting for a connection") |
+| Claim, and `next_due_in` in the claim cycle | `stall_timeout` per lock wait and statement | PostgreSQL: each runs in a short transaction whose first statement sets the timeouts | Rolled back, so nothing is claimed. The cycle fails, and health is `Degraded`. |
+| Reap batch, cleanup batch, materializer job, registry write, prune | `stall_timeout` per lock wait, statement and idle gap | PostgreSQL: the first statement sets the timeouts, including the idle bound where the transaction spans several statements | Rolled back. A reap failure keeps health `Degraded` until a reap succeeds. A cleanup failure is logged and counted. The materializer's failure degrades health. A registry failure is logged. |
+| Lease-owned work: heartbeat, finalizers (`complete`, `complete_with_outbox`, `retry`, `fail`, `release`) and dead-lettering | The local lease deadline (claim send + lease, advanced by each successful heartbeat). The acquire uses that deadline as its bound too; the budget is recomputed after the acquire. | PostgreSQL: the first statement sets the timeouts to that budget, then the ownership read tightens lock, statement and idle bounds to the lease PostgreSQL sees | Rolled back. The reaper recovers the task after its lease. No budget left after the acquire means no SQL is issued. |
+| Status check after a lost transition | `stall_timeout` | PostgreSQL, as above | Treated as lost |
+| The claim loop's wait for a new listener | `max_poll_interval`, inside the claim step | Client: a oneshot receive that holds nothing | The claim proceeds, and polling covers anything the listener misses |
+| The listener's acquire | `stall_timeout` | Client, as for every acquire | The listener ends; the claim loop re-listens next cycle. `LISTEN` itself takes no relation lock. |
+| Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is treated as broken and discarded by the pool. |
+| Direct calls to public `store` functions | The session's own `lock_timeout` and `statement_timeout`, which transition calls then tighten from their first lease-reading statement on | PostgreSQL | **With zero (the default) session timeouts, a call's first statement, including a transition's initial lease read, can wait indefinitely.** Each rustdoc says so. |
+
+A top-level `replay` (single, and each bulk replay batch) sets
+`lock_timeout`, `statement_timeout` and `idle_in_transaction_session_timeout` to
+30 s in its transaction, keeping a stricter non-zero host value, so a dropped
+replay's session ends and releases its row locks; a nested `replay` call leaves
+the caller's outer timeouts alone.
+
+Retention's task deletes and outbox cleanup run in separate bounded
+transactions: each task batch commits before the outbox window runs, so a
+failing or timed-out outbox cleanup is logged and counted
+(`pg_task_scheduler_cleanup_failures_total`) and never rolls back the task
+deletes. The outbox statement scans at most one `batch_size` window, advanced
+by a cursor, so an old pending backlog cannot make it scan unbounded.
+
 ## Capacity and Operations
 
 - **Connection pool:** each scheduler permanently holds one connection for
-  `LISTEN`. Claims, heartbeats, finalization, maintenance, the worker registry,
-  dead-lettering and DB-contained handlers take short-lived connections.
-  Maintenance, the registry, dead-lettering and, with `cron`, the materializer
-  each run on a task of their own, so a stalled database can hold all of them at
-  once. Each scheduler needs a connection for each of `LISTEN`, the claim loop,
-  maintenance, the worker registry, dead-lettering poisoned rows and, with
-  `cron`, the materializer, plus up to the sum of queue limits for heartbeats
-  and finalization. So size `max_size ≥ sum of queue limits + 5` per scheduler
-  sharing the pool, or + 6 with `cron`. On top of that, a handler that finishes
+  `LISTEN`. Claims, heartbeats, finalization, reaping, retention, the worker
+  registry, dead-lettering and DB-contained handlers take short-lived connections.
+  The reaper, retention, the registry, dead-lettering and, with `cron`, the
+  materializer each run on a task of their own, so a stalled database can hold
+  all of them at once. Each scheduler needs a connection for each of `LISTEN`,
+  the claim loop, the reaper, retention, the worker registry, dead-lettering
+  poisoned rows and, with `cron`, the materializer, plus up to the sum of queue
+  limits for heartbeats and finalization. So size
+  `max_size ≥ sum of queue limits + 6` per scheduler sharing the pool, or + 7
+  with `cron`. On top of that, a handler that finishes
   while its heartbeat transaction is still in flight briefly holds a second
   connection, and its finishing update waits on that transaction's row lock
   anyway. Add whatever handlers and the host take. If DB-contained handlers
   share an undersized pool, heartbeats wait for connections until local
   deadlines drop the handlers. Deadpool's default `max_size` is 2 × the logical
-  CPU count (4 on a 2-vCPU host), well below the 16 + 5 = 21 that the default
-  queue's limit of 16 needs (22 with `cron`).
+  CPU count (4 on a 2-vCPU host), well below the 16 + 6 = 22 that the default
+  queue's limit of 16 needs (23 with `cron`).
   At most one dead-letter task runs at a time; rows poisoned while it runs stay
   `running`, and the reaper recovers them after their lease.
 - **Sizing:** the handlers needed across all instances are about arrival rate ×
@@ -424,9 +464,9 @@ Polling is authoritative. `LISTEN/NOTIFY` only reduces latency:
 - **Table health:** every claim, heartbeat, retry, and finalization updates the
   task row. Monitor autovacuum, dead tuples, index bloat, and cleanup throughput.
   Partitioning is a later, measured step.
-- **Backlogs:** the reaper and cleanup loop in bounded batches on a separate task,
-  so they never block claiming. Each round reaps one batch before it cleans one,
-  so a cleanup backlog never delays lease recovery. Sustained input above
+- **Backlogs:** the reaper and retention each loop in bounded batches on a task
+  and connection of their own, so neither blocks claiming and retention, or a
+  lock on a table it deletes from, never delays lease recovery. Sustained input above
   capacity still grows `queued`. Watch `store::queue_stats`.
 
 ## Failure Semantics
@@ -440,7 +480,7 @@ Polling is authoritative. `LISTEN/NOTIFY` only reduces latency:
 | Claim committed but the response was lost | The task stays `running` with no live handler; the reaper recovers it after expiry. |
 | Dead-lettering a poisoned row fails, is busy with another batch, or shutdown aborts it | The row stays `running`; the reaper requeues it after expiry, and a later claim poisons it again until its attempts run out. |
 | Completion committed but the response was lost | The task is `done`; nothing re-runs it. |
-| PostgreSQL unavailable | No transition happens; claim errors (and, with `cron`, materialize errors) set `Degraded`; heartbeat and maintenance failures do not affect health, and a worker with no free handler slot in any queue runs no claim cycle so it keeps its last claim result. A materializer run reports as soon as it ends. Workers retry without inventing local state. |
+| PostgreSQL unavailable | No transition happens; claim errors (and, with `cron`, materialize errors) set `Degraded`; reap errors also set `Degraded`, and persist until a reap succeeds; heartbeat and cleanup failures do not affect health. A worker with no free handler slot in any queue runs no claim cycle so it keeps its last claim result. A materializer run or a reap pass reports as soon as it ends. Workers retry without inventing local state. |
 | Graceful shutdown with handlers still running | Shutdown cancels every `ctx.cancellation` and drains for up to `shutdown_timeout`. A handler that returns `TaskError::interrupted()`, or is still running at the timeout and is dropped, has its task released: back to `queued`, due at once, the attempt not counted. Shutdown stops waiting for a release not finished within 5 s more (the database is unreachable, or a dropped DB-contained transaction still holds the row lock). The release keeps running on its own task, bounded by the lease left; if it fails, the reaper recovers that task after the lease, and the attempt counts. The server ends a dropped transaction's idle session within the lease left at its last transition call after its last statement, which releases the lock. |
 
 ## Validation Status
@@ -465,7 +505,7 @@ Not yet automated:
 - process-kill fault injection at random points around claim, effect,
   completion, and heartbeat;
 - database outages longer than a lease;
-- pool exhaustion (stalled maintenance, registry and dead-letter writes are
+- pool exhaustion (stalled reaper, retention, registry and dead-letter writes are
   covered by `worker::stalled_background_work_leaves_room_for_healthy_work`);
 - throughput and latency at production scale.
 

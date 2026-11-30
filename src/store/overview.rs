@@ -197,10 +197,11 @@ pub const OVERVIEW_DEAD: &str = window_scan!("dead");
 // Binds: $1 window, $2 count_cap. Grouped by the raw `last_error`: NULL and '' are two groups.
 #[doc(hidden)]
 pub const DEAD_GROUPS: &str = "\
-    SELECT task_name, last_error AS error, count(*) AS n FROM (\
-        SELECT task_name, last_error FROM queue_tasks \
+    SELECT task_name, e.last_error AS error, count(*) AS n FROM (\
+        SELECT id, task_name FROM queue_tasks \
         WHERE status = 'dead' AND completed_at > now() - $1 \
-        ORDER BY completed_at DESC, id DESC LIMIT $2) s GROUP BY 1, 2";
+        ORDER BY completed_at DESC, id DESC LIMIT $2) t \
+    LEFT JOIN queue_task_errors e ON e.task_id = t.id GROUP BY 1, 2";
 
 // Binds: $1 window, $2 count_cap. The newest `count_cap` attempts started in the window,
 // failed or not, through queue_task_attempts_started_idx (no index on outcome or finished_at:

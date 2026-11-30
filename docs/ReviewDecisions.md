@@ -1,6 +1,6 @@
 # Review Decisions and Expected Behaviour
 
-This records what was decided about each finding of the nine
+This records what was decided about each finding of the ten
 whole-repository reviews made before the first release, and what each decision
 looks like from outside. The reviews themselves are kept out of the repository,
 so each entry restates its finding.
@@ -24,6 +24,8 @@ so each entry restates its finding.
   its findings 1–14 in order.
 - **Review 09** was run at `4b05d6d`, the head of PR #9. Entries 70–82 follow its
   findings 1–13 in order.
+- **Review 10** was run at `3adb3f6`. Entries 83–96 follow its findings 1–14 in
+  order.
 
 It describes the code as shipped. Each entry has a source: **(user)** means the
 user decided it; **(call)** means it was a judgement call, open to change.
@@ -32,7 +34,7 @@ affects. Where a later review changed an entry, that entry ends with a
 **Changed by review 02**, **Changed by review 03** or **Changed by review 04**
 line that says what is different now and links to the later entry. An entry
 that entry 47 changed has a **Changed by entry 47** line in the same way. A
-**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80 or 81) says what that entry
+**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94 or 96) says what that entry
 changed; when it changes one bullet only, it may sit inside that bullet instead
 of ending the entry.
 
@@ -41,8 +43,9 @@ of ending the entry.
 CHECKs on `completed_at` and `locked_until`) and in review 07 (entry 55's
 `queue_timestamptz` domain) and in review 08 (entry 61's attempt-budget CHECKs
 and entry 62's admin-action foreign key) and in review 09 (entries 71, 73, 76, 77 and 82); reviews 03, 04 and 05's findings
-changed none. A database built by an earlier version of this repository must be dropped
-and recreated.
+changed none. Review 10 edited migration 0002 for entry 87's job cursor foreign key,
+migration 0001 for entry 89's payload relation and entry 91's attempt-close CHECK. A database built by an earlier
+version of this repository must be dropped and recreated.
 
 ## Review 01: findings
 
@@ -832,6 +835,10 @@ and recreated.
 - **Changed by entry 62:** `queue_pauses` is an approved exception too, and each
   exception's reason is labelled
   ([entry 62](#62-tasks-reference-their-admin-action-a-pause-repeats-its-audit-row-by-decision)).
+- **Changed by entry 89:** the policy is now 6NF: only a writer-established
+  CHECK, a guard or a candidate key justifies a grouping without a recorded
+  exception
+  ([entry 89](#89-the-schema-is-in-6nf-the-remaining-groups-are-explicit-exceptions)).
 
 ### 25. The materializer runs at READ COMMITTED
 
@@ -1103,6 +1110,8 @@ and recreated.
   - An existing example database must be recreated with
     `docker compose down -v`: a PostgreSQL 13 data directory does not run on
     18, and the migrations changed (entry 33).
+- **Changed by entry 96:** the documented minimum is PostgreSQL 14, and CI runs
+  14 and 18 ([entry 96](#96-postgresql-14-is-the-minimum-local-development-runs-18)).
 
 ## Review 02: cross-cutting decisions
 
@@ -2529,6 +2538,9 @@ and recreated.
   passes on the fresh database). The consumer check is run by hand at release.
 - **Changed by entry 74:** the consumer check compiles the README's Install,
   Enqueue and Worker samples verbatim as the consumer binary, then runs its task.
+- **Changed by entry 96:** the check moved into CI's `consumer` job, which
+  runs it against PostgreSQL 14
+  ([entry 96](#96-postgresql-14-is-the-minimum-local-development-runs-18)).
 
 ## Review 09: findings
 
@@ -2817,7 +2829,7 @@ and recreated.
     (`schema_checks::a_membership_row_for_a_pause_action_is_rejected`).
   - A task cancelled in bulk and then replayed singly lists both actions,
     newest first; a cap of 1 reads the bulk count as capped
-    (`admin_audit::task_actions_lists_bulk_and_single_actions`).
+    (`admin_audit::the_task_page_lists_single_and_bulk_actions`).
   - The admin's Continue posts `action_id`, cancels the rest under the same
     action, and the audit keeps one row
     (`actions::continue_resumes_the_same_action`,
@@ -2852,6 +2864,14 @@ and recreated.
     `performance::count_replayable_uses_failed_name_index`,
     `performance::failed_page_generic_plan_uses_failed_index` and
     `performance::failed_page_by_name_generic_plan_uses_failed_name_index`.
+- **Changed by entry 86:** `cancel_matching` and `replay_matching` are replaced
+  by `start_bulk` plus `resume_bulk`, and bulk calls require autocommit, so the
+  caller-transaction expectation above no longer applies
+  ([entry 86](#86-bulk-actions-start-then-run)).
+- **Changed by entry 90:** a single replay or cancel again stores `task_id` on
+  its audit row and writes no membership row. Membership is bulk-only and its
+  composite foreign key proves that shape
+  ([entry 90](#90-a-single-action-names-its-task-membership-proves-bulk)).
 
 ### 74. The README samples build in a fresh consumer
 
@@ -2875,6 +2895,9 @@ and recreated.
   each sample alone; they are not the fresh-lockfile Rust 1.88 consumer. The
   samples' hidden wrappers are `pub async fn example`, so
   `docs/Publishing.md`'s harness can include them as modules unchanged.
+- **Changed by entry 96:** the consumer check moved from `docs/Publishing.md`
+  into CI's `consumer` job, against PostgreSQL 14 instead of 13
+  ([entry 96](#96-postgresql-14-is-the-minimum-local-development-runs-18)).
 
 ### 75. A receiver task owns the listening connection
 
@@ -2965,6 +2988,10 @@ and recreated.
     `schema_checks::a_done_attempt_with_an_error_is_rejected`).
   - The `outcome` CHECK accepts every `AttemptOutcome` value and rejects any
     other (`schema_checks::the_outcome_check_accepts_exactly_attempt_outcomes`).
+- **Changed by entry 91:** `AttemptState::Closed` and `close_attempt` now share
+  `AttemptClose`, every failure carries its diagnostic in Rust, and the CHECK
+  requires rather than merely permits that diagnostic
+  ([entry 91](#91-one-attempt-close-type-at-both-boundaries)).
 
 ### 77. Three relations split: the schedule cursor, bulk progress and the pause
 
@@ -3019,6 +3046,10 @@ and recreated.
   - A concurrent second pause returns `false` and leaves exactly one pause
     action (`pause::a_concurrent_second_pause_writes_no_audit_row`), as does
     pausing a paused queue (`pause::pausing_a_paused_queue_writes_no_audit_row`).
+- **Changed by entry 89:** the policy is now 6NF, and the claim's access path is
+  an explicit user exception rather than a reason to leave independent facts in
+  `queue_tasks`
+  ([entry 89](#89-the-schema-is-in-6nf-the-remaining-groups-are-explicit-exceptions)).
 
 ### 78. Each terminal status has its own cleanup budget
 
@@ -3186,3 +3217,852 @@ and recreated.
     `queue_admin_actions_text_present`
     (`schema_checks::a_blank_operator_or_reason_is_rejected`,
     `pause::a_blank_reason_is_a_check_violation`).
+
+## Review 10: findings
+
+### 83. Lease-owned work is bounded from its first statement
+
+- **Finding:** the review's finding 1 says `BOUND` installs the timeouts in the
+  same statement that first reads `queue_tasks`, so with an `ACCESS EXCLUSIVE`
+  lock on the table and zero session timeouts, a finalizer can wait there
+  forever, and a spawned finalizer outlives the worker and its lease.
+- **Source:** the whole-repository review 10, finding 1
+  (docs/reviews/whole-repo-review-10.md).
+- **Decision:**
+  - Every worker-owned transition takes an optional budget. With one, it runs
+    `set_timeouts(budget)` (entry 88) before `BOUND`, so the read `BOUND`
+    makes is bounded too, and `BOUND` then tightens the bounds to the
+    database's lease left. Each public transition is the `…_within(…, None)`
+    call of a `#[doc(hidden)]` variant: `complete_within`,
+    `complete_with_outbox_within`, `release_within`, `retry_within`,
+    `fail_permanently_within` and `dead_letter_within`. `fail_permanently_within`
+    is not in the plan's list; the worker's permanent-failure path needs it.
+    `heartbeat_bounded` keeps its signature and runs its own
+    `set_timeouts(lock_wait)` before `BOUND`.
+  - The runtime passes the lease left. `dispatch` keeps a local deadline that
+    `keep_lease` advances, and hands it to `finish` and to the forced-shutdown
+    `release`. Each acquires its connection under `timeout_at(deadline)` and
+    then takes `budget_left(deadline)`; with nothing left it sends no SQL,
+    logs "lease ended before finalization; the reaper recovers the task" and
+    returns.
+  - Dead-lettering spawns each row's transition, as `finish` does, and
+    recomputes the budget before each row; its deadline is the claim's send
+    time plus the lease.
+  - Both `ended_elsewhere` call sites run `lease_status` inside
+    `bounded(conn, stall_timeout, …)`, so the lease check cannot wait past
+    `stall_timeout`; the lease keeper's lost arm no longer wraps it in a
+    `heartbeat_interval` timeout.
+  - A direct caller of a public transition has no budget. `bounded_doc!` says
+    its first statement waits under the session's own `lock_timeout` and
+    `statement_timeout`, and that with zero (the default) session timeouts the
+    initial lease read can wait indefinitely; callers set both, or rely on the
+    worker runtime.
+- **Why:** a bound that starts after the first read does not cover the wait the
+  review observed. The runtime knows the lease left; the database's own
+  timestamp tightens it afterwards.
+- **Expected behaviour:**
+  - `complete_within`, `heartbeat_bounded` and `dead_letter_within` with the
+    task table locked fail within their budget
+    (`transitions::complete_within_waits_at_most_its_budget`,
+    `transitions::heartbeat_bounded_waits_at_most_lock_wait_for_a_locked_table`,
+    `transitions::dead_letter_within_waits_at_most_its_budget`).
+  - A finalizer blocked by a table lock taken while the handler runs ends with
+    its lease, not with the lock; the reaper then recovers the task
+    (`worker::a_finalizer_blocked_by_a_table_lock_ends_within_its_lease`).
+  - A finalizer that gets no connection before its lease ends sends no SQL,
+    even when the database's lease would still accept it
+    (`worker::a_finish_after_its_deadline_issues_no_sql`).
+
+### 84. Reaping has its own loop; retention cannot hold it
+
+- **Finding:** the review's finding 2 says `maintenance_pass` awaits the
+  retention deletes on the same task and connection as the reap, so an
+  `ACCESS EXCLUSIVE` lock on `queue_outbox` suspends lease recovery.
+- **Source:** the whole-repository review 10, finding 2
+  (docs/reviews/whole-repo-review-10.md).
+- **Decision:**
+  - `maintain` and `maintenance_pass` become two spawned loops, each on its
+    own connection and each racing `cancel`. `reap_loop` reaps every
+    `reaper_interval` until a batch runs short. `retention_loop` runs `cleanup`
+    batches every `reaper_interval` until no status or outbox batch is full.
+    Each reap batch and each `cleanup` call runs in
+    `bounded(conn, stall_timeout, …)` (entry 88).
+  - `reap_loop` publishes each pass's result on a `watch::channel<Option<String>>`.
+    A failed pass sets the error, and only a successful pass sends `None`. The
+    run loop merges it with the others: the error given to `report` is claim,
+    else materializer, else reap, and each failed reap pass counts once. While
+    it is set, health is `Degraded` and `last_error` carries it, whatever the
+    claims do. A reap pass reports as soon as it ends, as a materializer run
+    does.
+  - A cleanup failure (the pass's acquire included) is logged and counted in
+    `pg_task_scheduler_cleanup_failures_total`. It does not change health:
+    retention lag does not threaten recovery.
+  - `keep_registered`'s periodic refresh runs `upsert_worker` and
+    `prune_workers` each inside `bounded(conn, stall_timeout, …)`. The
+    shutdown `stopping` write and `remove_worker` keep their
+    `REGISTRY_SHUTDOWN_TIMEOUT` cut-off.
+  - One more background connection: sizing becomes "+6, or +7 with `cron`", and
+    the example 16 + 6 = 22 (23 with `cron`). `.config/nextest.toml` drops
+    from 16 to 14 test threads, so 14 × 7 stays under the dev database's 100
+    connections.
+- **Why:** a reap that shares a task with a delete waits for whatever the
+  delete waits for, so the loop that recovers leases must not run behind a
+  loop that touches other tables. The old design ran the reap first in each
+  round, which only helped between rounds. A reap failure now degrades health
+  because a worker that cannot recover leases is not healthy, whatever its
+  claims do.
+- **Expected behaviour:**
+  - While another connection holds `ACCESS EXCLUSIVE` on `queue_outbox`, an
+    expired lease is still reaped within the reaper interval plus a margin
+    (`worker::an_expired_lease_is_reaped_while_the_outbox_is_locked`).
+  - A failing reap keeps health `Degraded`, naming the failure, while claims
+    succeed; the next successful reap returns health to `Healthy`
+    (`worker::a_failing_reap_keeps_health_degraded_until_a_reap_succeeds`).
+  - A retention backlog does not starve the reaper
+    (`worker::cleanup_backlog_does_not_starve_reaper`, now with its own loop).
+
+### 85. A bulk action is a rolling sweep below the highest visible id
+
+- **Finding:** the review's finding 3 says `max_task_id` is an allocation bound,
+  not a snapshot: a producer can allocate a lower id without committing, another
+  can commit a higher id, and the first task can then enter a later batch even
+  though it was invisible when the action started. The old rustdoc promised that
+  only tasks that existed at the start were touched.
+- **Source:** the whole-repository review 10, finding 3
+  (docs/reviews/whole-repo-review-10.md); rolling sweep chosen by the user.
+- **Decision:** `start_bulk` records `max_task_id`: the highest task id visible
+  to its statement. Each batch, on the first run or a Continue, re-evaluates
+  visibility and eligibility. It changes tasks with `id <= max_task_id` that it
+  can see and that match the filter when it runs, each at most once per action.
+  So a task with an earlier id whose producer commits after the start can enter
+  a later batch. So can a task that starts matching after the start, such as one
+  that dies during a bulk replay. A bulk action authorizes "matching tasks up to
+  this id, as the sweep reaches them", not "the tasks eligible when I confirmed".
+  That would need the target ids stored at confirmation, which this crate does
+  not do. The start and resume rustdoc, README and Admin UI guide carry this
+  contract; the old snapshot wording goes.
+- **Why:** the highest visible id bounds allocation, while each batch has a new
+  statement snapshot. Storing every eligible id at confirmation would make the
+  start an unbudgeted insert of the whole candidate set, which the batches exist
+  to avoid.
+- **Expected behaviour:**
+  - Producer A allocates task id 1 in an open transaction, B commits id 2, and
+    the action records `max_task_id = 2`; after A commits, the same action
+    cancels both tasks (`bulk::a_bulk_sweep_changes_a_task_committed_after_it_started`).
+  - Tasks allocated after the start have ids above its bound and are not changed
+    (`bulk::cancel_matching_ignores_tasks_enqueued_after_it_started`).
+  - Each action still changes a task at most once
+    (`bulk::a_replayed_task_that_fails_again_is_not_replayed_by_the_same_action`).
+
+### 86. Bulk actions start, then run
+
+- **Finding:** the review's finding 4 says a batch error discarded the action id,
+  so the admin showed a generic error and retrying the original form started a
+  new action. Earlier committed batches could then be repeated under a new audit
+  identity, and an outer caller transaction made the effect boundary
+  caller-dependent.
+- **Source:** the whole-repository review 10, finding 4
+  (docs/reviews/whole-repo-review-10.md).
+- **Decision:**
+  - `store::start_bulk(conn, action, filter, operator, reason)` writes the audit
+    row with `max_task_id` and returns its id without running a batch.
+    `store::resume_bulk(conn, action_id, budget)` runs the batches and returns
+    `None` when no bulk action has that id. `cancel_matching` and
+    `replay_matching` go. `BulkOutcome` keeps only this call's exact `affected`
+    count and `stopped`; the caller already has the id.
+  - Both calls require autocommit and return `SchedulerError::Config` when
+    `AnsiTransactionManager::transaction_depth()` reports an open transaction.
+    The check sees only diesel-async-opened transactions (`conn.transaction`,
+    `begin_test_transaction`); a raw `BEGIN` is undetected and forbidden by the
+    rustdoc. Every successful batch commits independently, leaving the id valid
+    after a later error.
+  - The admin starts, then resumes with `BULK_BUDGET`. A start error keeps the
+    existing `db_fail` response. A run error renders `bulk_result.html` with the
+    same status mapping, the failure text, the new action id and "Batches before
+    the failure stay applied. Continue resumes this action." above Continue.
+    The plan specified a CSRF token field on this Continue form. The implementation
+    instead relies on the existing header-based CSRF guard in `admin/src/csrf.rs`
+    and `admin/src/lib.rs`: it checks `Sec-Fetch-Site`, falling back to `Origin`.
+    This is the same mechanism and hidden `action_id`-plus-button form shape as
+    the successful-result Continue form. Keeping that one guard avoids a second
+    CSRF mechanism, and adding an unvalidated token field would add no protection.
+- **Why:** the durable handle exists before any batch can fail. Separate start
+  and run calls preserve it without a failed-outcome type, and independent batch
+  commits make Continue resume one audited action instead of manufacturing a new
+  one.
+- **Expected behaviour:**
+  - With a strict session `lock_timeout` and `queue_admin_action_tasks` locked,
+    resume fails; after the lock goes, the same id finishes and the audit still
+    has one row (`bulk::a_failed_resume_keeps_the_action_resumable`).
+  - When 501 tasks make a 500-row first batch commit before the second batch is
+    rejected, the first batch stays applied and the second batch is unchanged.
+    Removing the failure and resuming the same id changes only the remaining
+    task, leaving one action and 501 distinct membership rows
+    (`bulk::batches_before_a_failure_stay_applied_and_resume_does_not_repeat_them`).
+  - Both calls inside `conn.transaction` return `Config`
+    (`bulk::bulk_calls_refuse_a_caller_transaction`).
+  - A failed admin run shows the failure and a Continue form with the same
+    hidden `action_id`-plus-button shape as the successful-result Continue form;
+    that form passes the existing Origin CSRF guard and finishes the same single
+    action (`actions::a_failed_bulk_run_offers_continue`).
+  - Continue still uses one audit row
+    (`bulk::resume_bulk_continues_the_same_action`,
+    `actions::continue_resumes_the_same_action`).
+  - The replay batch still uses the failed-name index through the ported
+    start/resume flow (`performance::replay_matching_uses_failed_name_index`).
+
+### 87. Every job has exactly one cursor
+
+- **Finding:** the review's finding 5 says the cursor foreign key permits a job
+  with no cursor, making projections omit it and `reschedule` silently update
+  zero rows.
+- **Source:** the whole-repository review 10, finding 5
+  (docs/reviews/whole-repo-review-10.md).
+- **Decision:**
+  - Migration 0002 adds the `NOT DEFERRABLE` reverse foreign key
+    `scheduler_jobs_cursor_fk` from `scheduler_jobs.id` to
+    `scheduler_job_cursors.job_id`. Writers insert the job and cursor in one
+    statement, so the checks run after both rows exist. Deleting a job still
+    cascades to its cursor.
+  - `reschedule` returns `SchedulerError::Invariant` with "reschedule did not
+    update exactly one cursor" unless its cursor update changes exactly one row.
+- **Why:** total participation makes the inner joins and cursor writes agree
+  with the schedule model: every job has one cursor, and every cursor has one
+  job. Immediate keys reject an invalid state at the statement that would create
+  it.
+- **Expected behaviour:**
+  - Inserting a job without its cursor is a foreign-key violation
+    (`jobs::a_job_without_a_cursor_is_rejected`).
+  - Deleting a cursor while leaving its job is a foreign-key violation
+    (`jobs::deleting_a_cursor_alone_is_rejected`).
+  - Deleting a job still deletes its cursor
+    (`jobs::deleting_a_job_deletes_its_cursor`).
+
+### 88. Every runtime wait is bounded; a stall is a failure
+
+- **Finding:** the review's finding 6 says a stalled claim keeps advertising its
+  last success, because health changes only when a claim cycle returns and
+  `SchedulerPool::acquire`, the claim and the listener's readiness wait are all
+  unbounded. This entry is started by the pool and helper part; later tasks add
+  the claim, lease-owned work, reap and retention.
+- **Source:** the whole-repository review 10, finding 6
+  (docs/reviews/whole-repo-review-10.md).
+- **Decision:**
+  - A new builder setting, `stall_timeout` (default 30 s, at least 1 µs, at
+    most 5 years), is the longest one background database wait may take before
+    it counts as failed: a pool acquire, or a lock wait, statement or idle gap
+    in one of the runtime's transactions.
+  - Every runtime pool acquire goes through one `acquire(pool, stall_timeout)`
+    that returns `SchedulerError::Pool` ("timed out waiting for a connection")
+    on expiry. A cancelled acquire holds nothing.
+  - One crate-internal module, `store::bounds`, holds `SET_TIMEOUTS` (now also
+    `idle_in_transaction_session_timeout`, each kept at a stricter non-zero
+    current value), `timeout_budget`, `set_timeouts` and `bounded`, which opens
+    a transaction and runs `set_timeouts` first. The materializer's hard-coded
+    30 s bounds become `stall_timeout` through it, and the public
+    `materialize_due_jobs` is `materialize_due_jobs_within` with 30 s.
+  - The claim cycle runs `store::claim` and `store::next_due_in` each inside
+    `bounded(conn, stall_timeout, …)`; dispatching stays outside it. The run
+    loop's wait for the listener is `await_listening(subscribed,
+    max_poll_interval)`, so a receiver stuck on a stalled connection delays
+    the first claim by at most one poll interval. The loop's races against
+    `cancel` are unchanged. `bounded` takes an async closure; its `Send`
+    bound is a local copy of diesel-async's unexported `AsyncFunc` helper,
+    `SendAsyncFn`.
+- **Round-trip cost:** code-derived, not measured: three additional round
+  trips per successfully bounded statement (`BEGIN`, the timeout-setting
+  statement, `COMMIT`); the claim cycle pays this again when it runs
+  `next_due_in`. The claim plan and its SQL are unchanged
+  (`claim_loop` and `performance` run as before).
+- **Why:** a bound on every wait turns a stall into a failure that health can
+  report. No operation has a whole-operation deadline: a bound applies to each
+  wait.
+- **A dropped transaction is not reused.** Shutdown drops transaction futures,
+  so the contract assumes a connection whose transaction future was dropped
+  never returns to its pool inside that transaction. For deadpool the test
+  below found the pool handed out a different backend, so it discarded the
+  connection. For bb8 and mobc the same follows from diesel-async's recycle
+  check (`has_broken` and `is_broken`, which look at the transaction manager's
+  status); this is cited, not tested. If a pool did reuse the connection, the
+  test instead requires its transaction depth to be `None` and `SELECT 1` to
+  succeed.
+- **Expected behaviour:**
+  - `stall_timeout` of zero is rejected by `build()`, and one over 5 years is
+    too (`runtime::builder::tests::build_rejects_zero_stall_timeout` and
+    `runtime::builder::tests::build_rejects_durations_over_5_years`, unit tests
+    in `src/runtime/builder.rs`).
+  - With every pool connection held elsewhere, health reaches `Degraded` within
+    `stall_timeout` plus a margin, with "timed out waiting for a connection"
+    (`worker::an_exhausted_pool_reports_degraded_within_stall_timeout`).
+  - A claim blocked by a table lock fails at `stall_timeout`, so health reaches
+    `Degraded` naming the lock or statement timeout and recovers once the lock
+    goes (`worker::a_locked_task_table_degrades_health_and_claims_nothing`).
+  - A host's stricter session `lock_timeout` still applies to the claim
+    (`worker::a_claim_keeps_a_stricter_host_lock_timeout`).
+  - The listener wait ends at its cap
+    (`runtime::worker::tests::readiness_wait_ends_at_its_cap`, a unit test in
+    `src/runtime/worker.rs`; it needs tokio's `test-util` as a dev feature).
+  - A connection whose transaction future was dropped is not reused inside that
+    transaction (`transitions::a_dropped_transaction_is_not_reused`).
+  - The materializer still sets its bounds inside its transaction
+    (`materialize::materializer_transaction_ends_itself_when_left_idle`).
+
+### 89. The schema is in 6NF; the remaining groups are explicit exceptions
+
+- **Finding:** the review's finding 7 says physical groupings retain independent
+  facts for access cost beyond the requested 6NF exceptions. In particular, a
+  task's immutable payload and independently changing last error do not belong
+  with its mutable state, and outbox publication is independent of the command.
+- **Source:** the whole-repository review 10, finding 7
+  (docs/reviews/whole-repo-review-10.md); the stricter 6NF rule and the claim
+  access-path exception are user decisions.
+- **Decision:**
+  - A relation holds a key and one fact. Only a CHECK whose writers establish
+    all its columns in one statement, a guard read under one row lock, or a
+    candidate key justifies grouping facts without a recorded exception. Every
+    other grouping is listed with its reason in
+    [Normal Form](SchedulerDesign.md#normal-form).
+  - **Task payload (this entry's first part):** `queue_task_payloads
+    (task_id, payload)` holds exactly one immutable payload per task.
+    `queue_tasks_payload_fk` is a `NOT DEFERRABLE` reverse foreign key, so a
+    bare task insert or a payload-only delete is invalid. Enqueue and the
+    materializer insert both rows in one statement; an idempotent conflict
+    inserts neither. Retention cascades from the task to its payload.
+  - Enqueue's read-back, the claim and task inspection join the payload by its
+    primary key. The materializer still copies `job_args` in SQL, including
+    JSONB that serde cannot decode. Each task insert writes a second row and
+    primary-key entry, and each claimed task costs one primary-key probe;
+    claims, heartbeats and transitions write narrower task tuples.
+  - **Task error:** the optional `queue_task_errors (task_id, last_error)` row
+    exists exactly when the task has a last error. Retry, permanent fail and reap
+    upsert it in their transition statement, and single and bulk replay delete
+    it. Inspection and browse rows left-join it. Replay and browse filters use
+    `NOT EXISTS` for `Missing` and an `EXISTS` primary-key probe with the text
+    comparison for `Exact`; `Any` has no probe. Dead groups left-join and group
+    by the raw error, so no row and `''` remain distinct. Each retry, fail and
+    reap writes or replaces the row and its primary-key entry; retention
+    cascades to it as to the payload.
+  - **Outbox:** `queue_outbox` is now only the immutable command and its
+    `created_at`; `published_at` and both partial indexes go. The optional
+    `queue_outbox_pending (outbox_id)` row exists exactly while a relay owes the
+    command delivery. Completion inserts it from the same `outbox_insert` CTE.
+    The relay polls the pending primary key joined to the command and publishes
+    by deleting pending ids. A rejected example command has its rejection and
+    pending deletion committed together; the panel's published state is neither
+    pending nor rejected. Retention uses `queue_outbox_created_idx (created_at,
+    id)` and deletes only old rows without a pending row, so published rows are
+    kept this long after creation and pending rows survive indefinitely. Stats
+    count and age only the pending join.
+  - The claim's index and predicate columns stay in `queue_tasks` as the user's
+    explicit access-path exception.
+  - **Worker registry:** `queue_workers` keeps only `worker_id`, `started_at`,
+    `last_seen_at` and `lost_after`, with the writer-established
+    `last_seen_at < lost_after` CHECK. `queue_worker_statuses` holds exactly one
+    status per worker; its `NOT DEFERRABLE` reverse key rejects a worker without
+    one. Optional labels, errors and per-queue finishes live in
+    `queue_worker_labels`, `queue_worker_errors` and
+    `queue_worker_queue_finishes`. `upsert_worker` remains one transaction whose
+    first statement writes worker and status through a CTE, then synchronizes
+    every optional row, deleting any whose value is no longer reported.
+    `workers()` remains one statement and joins those relations. Pruning and
+    removal cascade to every registry relation.
+- **Why:** independent facts change and are read independently. Making the
+  payload relation mandatory preserves the task model while narrowing every
+  mutable task-row update; the added writes and primary-key probes are explicit
+  costs. Separating the error also keeps it out of task updates that leave it
+  unchanged. A pending relation records the remaining relay work directly,
+  without claiming to know when an external broker accepted a command.
+- **Expected behaviour:**
+  - Inserting a task without its payload is a foreign-key violation
+    (`schema_checks::a_task_without_a_payload_is_rejected`), as is deleting only
+    the payload (`schema_checks::deleting_a_payload_alone_is_rejected`).
+  - Re-enqueueing a key with different arguments is `IdempotencyConflict` and
+    leaves one payload row (`enqueue::a_conflicting_reenqueue_writes_no_payload`).
+  - Retention deletes an expired task's payload and error too
+    (`maintenance::retention_deletes_a_tasks_payload`).
+  - The claim still uses `queue_tasks_claim_idx` and reads the payload through
+    `queue_task_payloads_pkey` (`performance::claim_uses_claim_index`).
+  - Retry writes and then replaces one error row
+    (`transitions::retry_writes_the_error_row`,
+    `transitions::a_second_retry_replaces_the_error_row`), and reap records
+    `worker lease expired` (`maintenance::reap_writes_the_lease_expired_error_row`).
+  - Bulk replay deletes the error (`bulk::replay_deletes_the_error_row`); its
+    exact-error probe still uses `queue_task_errors_pkey` beside
+    `queue_tasks_failed_name_idx`
+    (`performance::replay_matching_uses_failed_name_index`). Missing, empty and
+    exact errors stay distinct (`bulk::error_filters_select_only_their_own_group`,
+    `browse::failed_page_filters_missing_and_empty_apart`,
+    `overview::null_and_empty_errors_are_separate_groups`).
+  - Completion marks its new outbox command pending
+    (`transitions::completion_marks_its_outbox_row_pending`).
+  - With a 1 µs outbox retention, an older pending row survives cleanup while a
+    non-pending row is deleted (`maintenance::cleanup_keeps_an_old_pending_outbox_row`).
+  - The relay poll reads `queue_outbox_pending_pkey` on a realistic, ANALYZEd
+    dataset (`performance::relay_poll_reads_the_pending_key`), and the example
+    uses the exact pending poll/delete contract
+    (`outbox::tests::relay_uses_the_pending_relation_contract`).
+  - JSONB that serde cannot parse is still copied from a schedule to its task
+    (`materialize::job_args_that_serde_cannot_parse_are_copied_into_the_task`).
+  - Inserting a worker without its status is a foreign-key violation
+    (`registry::a_worker_without_a_status_is_rejected`), as is deleting only the
+    status (`registry::deleting_a_status_alone_is_rejected`).
+  - Pruning a worker removes its status, label, error, queue and finish rows
+    (`registry::pruning_a_worker_removes_its_rows`). An upsert that stops
+    reporting a label, error or finish deletes that row
+    (`registry::upsert_clears_label_and_error_rows`).
+  - Every new registry identifier column has its CHECK
+    (`identifier_checks::identifier_constraints_cover_every_identifier_column`),
+    and the admin pages still render the joined observations
+    (`pages::overview_shows_registered_worker_and_healthy_queue`,
+    `pages::task_data_is_escaped`).
+
+### 90. A single action names its task; membership proves bulk
+
+- **Finding:** the review's finding 8 says a schema-valid single-task action
+  could have zero or multiple membership rows, making recent-action target
+  projection fail after a partial direct-SQL import.
+- **Source:** the whole-repository review 10, finding 8
+  (docs/reviews/whole-repo-review-10.md); the representation is a call.
+- **Decision:**
+  - `queue_admin_actions` gains nullable `task_id` and stored generated `bulk`,
+    defined as `max_task_id IS NOT NULL`. `UNIQUE (id, action, bulk)` replaces
+    `UNIQUE (id, action)`. The shape CHECK requires `task_id` on a single replay
+    or cancel and forbids it on a bulk replay or cancel and on pause or resume.
+    The partial `queue_admin_actions_task_idx` indexes non-NULL task ids.
+  - `queue_admin_action_tasks` gains `bulk BOOLEAN NOT NULL DEFAULT true CHECK
+    (bulk)`. Its foreign key is `(action_id, action, bulk)` referencing
+    `queue_admin_actions (id, action, bulk)`, so membership can name only a bulk
+    action. There is still no task foreign key: the audit outlives retention.
+  - Single `CANCEL` and `queue::REPLAY` write `task_id` in their audit inserts
+    and no longer write membership. Bulk batches keep inserting membership with
+    `bulk` defaulted to true. A single target reads `a.task_id` and has
+    `affected = 1`; `task_actions` is the `UNION ALL` of direct single actions
+    and bulk memberships, newest first.
+- **Why:** the database now proves a single action has exactly one target and
+  reserves unrestricted membership cardinality for bulk actions. Every valid
+  imported action shape can be projected without a scalar membership subquery.
+- **Expected behaviour:**
+  - A single replay or cancel without `task_id`, or a bulk, pause or resume
+    action with one, violates `queue_admin_actions_shape`
+    (`schema_checks::a_single_action_requires_its_task`).
+  - Membership naming a single replay or cancel is a foreign-key violation
+    (`schema_checks::membership_of_a_single_action_is_rejected`).
+  - The task page lists one single and one bulk action for the same task, newest
+    first, with the single action's `affected = 1`
+    (`admin_audit::the_task_page_lists_single_and_bulk_actions`).
+  - Recent actions read direct-SQL imports of single replay and cancel, bulk
+    replay and cancel, and pause and resume
+    (`admin_audit::recent_actions_read_every_valid_imported_shape`).
+
+### 91. One attempt-close type at both boundaries
+
+- **Finding:** the review's finding 9 says `AttemptState::Closed` exposed every
+  combination of an `AttemptOutcome` and an optional diagnostic. Rust therefore
+  accepted shapes such as `done` with an error that PostgreSQL rejected, and the
+  transition writer accepted an outcome and diagnostic independently.
+- **Source:** the whole-repository review 10, finding 9
+  (docs/reviews/whole-repo-review-10.md); the representation is a call.
+- **Decision:**
+  - `AttemptState::Closed` carries an `AttemptClose`: fieldless `Done` or
+    `Released`, or `Failed` with a `FailureOutcome` (`Retry`, `Dead`,
+    `LeaseExpired` or `Cancelled`) and its mandatory error string.
+    `AttemptOutcome` remains the crate-private storage vocabulary.
+  - `AttemptState::from_columns` decodes the stored columns into that one close
+    type and returns `Invariant` for a done or released close with an error and
+    for a failure close without one. `close_attempt` accepts `&AttemptClose`,
+    and transitions build failures from their NUL-escaped `Diagnostic` text.
+  - `queue_task_attempts_error_on_failure` requires an error exactly for the
+    four failure outcomes, including `cancelled`:
+    `(error IS NOT NULL) = coalesce(outcome IN ('retry', 'dead',
+    'lease_expired', 'cancelled'), false)`.
+- **Why:** the public read model and private write boundary now make an illegal
+  outcome/diagnostic pair unrepresentable, while the database rejects the same
+  shapes after a direct-SQL import.
+- **Expected behaviour:**
+  - Decoding a done close with an error is an `Invariant`
+    (`models.rs::a_done_close_with_an_error_is_an_invariant`).
+  - Decoding any failure close without an error is an `Invariant`
+    (`models.rs::a_failure_close_without_an_error_is_an_invariant`).
+  - A retry or cancelled attempt with a NULL error violates
+    `queue_task_attempts_error_on_failure`
+    (`schema_checks::a_failure_close_needs_an_error`).
+
+### 92. Leases come only from claims; interruption carries no cause
+
+- **Finding:** the review's finding 10 says public `TaskLease` fields let a caller
+  pair a real ownership token with an unrelated attempt number, while
+  `TaskError::interrupted` invented a cause and could persist that fabricated
+  message when a handler returned it outside shutdown.
+- **Source:** the whole-repository review 10, finding 10
+  (docs/reviews/whole-repo-review-10.md); the representations are a call.
+- **Decision:**
+  - `TaskLease`'s fields are private, with `task_id()`, `worker_id()`,
+    `lock_token()` and `attempt_no()` accessors. Only `claim` builds one in
+    production. The hidden `from_parts` constructor is test-only and not API;
+    the wrong-worker test uses it, while stale-lease fixtures release and
+    reclaim real claims.
+  - `TaskError` privately sums `Retry(cause)`, `Permanent(cause)` and
+    cause-free `Interrupted`. `cause()` returns an optional cause, and the
+    interrupted display is `interrupted`.
+  - `finish` distinguishes success, interrupted during shutdown (release),
+    interrupted outside shutdown (retry), retry and permanent failure. The
+    outside-shutdown retry warns and stores the crate's diagnostic
+    "handler returned TaskError::interrupted outside shutdown", not a fabricated
+    handler cause.
+  - The proposed `Enqueued` sum stays skipped: insertion is documented as
+    creating a queued task, and no caller needs the stronger type yet.
+- **Why:** a claim is the runtime's evidence of ownership and carries the
+  authoritative attempt number. Interruption has no underlying error to expose,
+  so its representation and diagnostics must not invent one.
+- **Expected behaviour:**
+  - Interruption has no cause and displays `interrupted`
+    (`error.rs::interrupted_has_no_cause`, `error.rs::task_error_interrupted`).
+  - An interrupted handler outside shutdown is requeued as a counted retry with
+    the crate's exact diagnostic
+    (`worker::an_interrupted_handler_outside_shutdown_is_retried_with_the_crates_message`).
+  - A stale lease cannot complete or release after a reclaim, and a wrong worker
+    cannot complete (`transitions::stale_token_cannot_complete_after_reclaim`,
+    `transitions::release_with_stale_or_expired_lease_is_lost_ownership`,
+    `transitions::wrong_worker_cannot_complete`).
+  - Completion recovery accepts the current lease and rejects a stale one
+    (`transitions::completed_by_detects_own_completion`).
+
+### 93. Transition results are typed; vocabularies match the CHECKs
+
+- **Finding:** the review's finding 11 says retry and reap decode strings into the
+  full task-status enum despite returning only two states, while SQL and Rust
+  independently repeat their storage vocabularies. It also questions the hidden
+  query constants exposed for plan tests.
+- **Source:** the whole-repository review 10, finding 11
+  (docs/reviews/whole-repo-review-10.md); the design is a call.
+- **Decision:**
+  - `RETRY` and `REAP` project `status = 'dead'` as a boolean. Their decoders
+    build `RetryOutcome` and `ReapSummary` directly, without invariant branches
+    for states the queries cannot return.
+  - `text_enum!` emits each type's stored strings as a hidden `STORED` constant;
+    `ErrorFilter` has the same constant for its three modes. The integration check
+    reaches the attempt-outcome vocabulary through a hidden `OUTCOME_STORED`
+    constant on `AttemptClose`; `AttemptOutcome` stays crate-private as entry 91
+    requires. Hidden items are explicitly outside the public API and carry no
+    semver promise.
+  - **Diesel schema generation:** skipped. The integration suite runs every
+    Diesel query against the migrated schema.
+  - **Moving the plan tests:** skipped. `#[doc(hidden)]` is Rust's marker for
+    items outside the public API, and the crate docs now state that policy.
+- **Why:** SQL types the two-way transition result at its boundary, and an exact
+  set comparison against each migrated CHECK detects a missing or extra value
+  in either SQL or Rust without adding a generation step.
+- **Expected behaviour:**
+  - Retry still returns a database-time due instant while attempts remain and
+    `Dead` once exhausted
+    (`transitions::retry_requeues_with_db_time_delay_then_dies`).
+  - Reaping still distinguishes requeued and exhausted tasks
+    (`maintenance::reaper_requeues_with_crash_retry_delay`,
+    `maintenance::reaper_kills_exhausted_task`).
+  - Every vocabulary CHECK and its Rust `STORED` set agree in both directions
+    (`schema_checks::every_vocabulary_check_matches_its_enum`).
+
+### 94. Admin identities and hashes are validated before use
+
+- **Finding:** the review's finding 12 says a parseable argon2id PHC string can
+  still have an unsupported version, parameters, salt or digest, so every login
+  fails only after router construction. It also says a whitespace-only trusted
+  header can authenticate an operator whose audit write then fails its CHECK.
+- **Source:** the whole-repository review 10, finding 12
+  (docs/reviews/whole-repo-review-10.md); the design is a call.
+- **Decision:**
+  - `Operator`'s field is private. `Operator::new` returns `None` for an empty
+    or Unicode-whitespace-only name, and `as_str` reads a validated name. Basic
+    auth, the trusted-header layer and embedding hosts all use the constructor.
+  - Migration 0001's `queue_is_nonblank` uses exactly the Unicode `White_Space`
+    class spelled out by `queue_is_identifier`. The audit CHECK requires it for
+    both operator and reason, replacing the locale-dependent `[:space:]` test.
+  - `with_basic_auth` verifies an empty password against every configured hash
+    at startup. Success or a password mismatch accepts the hash; any other
+    error is `AuthConfigError::InvalidHash`. The original parsed PHC string is
+    retained. This costs one Argon2 computation per user at startup.
+- **Why:** Invalid identities fail before authentication or an audit write, and
+  unsupported hashes fail at configuration load. Rust and PostgreSQL use the
+  same nonblank rule, independent of the database locale.
+- **Expected behaviour:**
+  - A non-breaking-space-only operator is rejected
+    (`lib::tests::operator_rejects_unicode_whitespace`), and a whitespace-only
+    trusted header answers 401
+    (`auth::a_whitespace_trusted_header_is_unauthorized`).
+  - An argon2id PHC string tagged `v=99` fails router construction with
+    `AuthConfigError::InvalidHash`
+    (`auth::an_unsupported_argon2_version_fails_at_load`).
+  - An argon2id PHC string whose salt or output is absent fails router
+    construction with `AuthConfigError::InvalidHash`
+    (`auth::an_incomplete_argon2_hash_fails_at_load`,
+    `auth::a_hash_missing_only_its_output_fails_at_load`); a correctly formed
+    hash still loads (`auth::a_valid_hash_still_loads`).
+  - A non-breaking-space-only audit reason violates
+    `queue_admin_actions_text_present`
+    (`schema_checks::a_nbsp_only_reason_is_rejected`).
+
+### 95. The example's order amount is positive at every boundary
+
+- **Finding:** the review's finding 13 says `OrderArgs` and `demo_orders` accept
+  non-positive amounts even though the web producer generates only positive
+  values. It also notes that the quickstart does not surface the password's URL
+  alphabet restriction.
+- **Source:** the whole-repository review 10, finding 13
+  (docs/reviews/whole-repo-review-10.md); the design is a call.
+- **Decision:**
+  - `AmountCents` rejects zero and negative values through `TryFrom<i32>` and
+    serde. `OrderArgs` and `OrderPlaced` use it, and the web producer constructs
+    it before enqueueing.
+  - `demo_orders.amount_cents` has `CHECK (amount_cents > 0)`.
+  - The quickstart and sample environment restrict the password to letters,
+    digits, `-`, `.`, `_` and `~`, because it is interpolated into a URL.
+- **Why:** the amount invariant holds at the producer, task and event payloads,
+  and database boundary. The password restriction is visible before setup.
+- **Expected behaviour:**
+  - Zero and negative amounts fail task-argument deserialization
+    (`example-app/src/tasks.rs::amount_cents_rejects_zero_and_negative`).
+  - One cent is accepted and serializes back to the same payload
+    (`example-app/src/tasks.rs::amount_cents_accepts_one`).
+  - The SQL constraint rejects a non-positive amount even if a client bypasses
+    the Rust types.
+  - **Compose smoke test:** skipped. Only `docker compose -f
+    example-app/compose.yml config -q` was run; no containers were started.
+
+### 96. PostgreSQL 14 is the minimum; local development runs 18
+
+- **Finding:** the review's finding 14 says PostgreSQL 13 is the tested floor
+  but unsupported upstream (upstream supports 15 to 19), local development ran
+  13 while CI ran 18, and CI did not build a fresh consumer of the packaged
+  crate or check the README's installation instructions.
+- **Source:** the whole-repository review 10, finding 14
+  (docs/reviews/whole-repo-review-10.md).
+- **Decision:**
+  - The minimum is PostgreSQL 14, in the README, `Publishing.md` and
+    `SchedulerDesign.md`, with an end-of-life note that 14 reached end of life
+    upstream on 2026-11-12.
+  - CI's `test` matrix is `['14', '18']`.
+  - Local `compose.yml` uses `postgres:18` on a fresh volume,
+    `postgres18-data`, mounted at `/var/lib/postgresql`. The old
+    `postgres-data` volume is kept and unused.
+  - The user chose minimum 14 and local 18.
+  - CI's `consumer` job packages the core crate on Rust 1.88, unpacks it, and
+    builds a consumer with no initial lockfile using exactly the README's
+    Install dependencies and verbatim Enqueue and Worker samples. It applies
+    packaged migrations `0001` and `0003` to a scratch schema on PostgreSQL 14
+    and requires the consumer's task to reach `done`.
+  - The README's Database Schema section has one copyable Diesel-host recipe.
+    It uses `cargo metadata` to locate the packaged source, copies `0001` and
+    `0003` (plus `0002` with `cron`) into ordered host migrations, and runs
+    `diesel migration run` with the schema selected by `search_path`.
+    `Publishing.md` makes this CI job the release smoke check.
+- **Why:** 13 is no longer supported upstream. The example app and CI already
+  target 18, so local development should match them. A fresh consumer catches
+  missing packaged files, README dependency gaps and dependency resolutions
+  that exceed the MSRV, which a locked workspace build cannot catch.
+- **Expected behaviour:**
+  - The local suite passes on PostgreSQL 18 (`docker compose up -d db`, then
+    `just build::check`).
+  - `docker compose exec db psql -U postgres -d pg_scheduler -Atc 'select
+    version()'` prints PostgreSQL 18.
+  - `.github/consumer/run.sh` builds the extracted README samples with a fresh
+    lockfile and prints `task status: done`; CI runs the same harness on Rust
+    1.88 with its PostgreSQL 14 service.
+  - The README recipe applies through Diesel CLI under the URL's `search_path`,
+    and the same consumer completes against that migrated scratch schema.
+
+## Review 11: findings
+
+### 97. Bulk replay rechecks eligibility after it locks
+
+- **Finding:** the review's must-fix #1 says the bulk replay batch locked its
+  candidates in one statement that also read the error filter and the
+  membership anti-join from the same snapshot; a lock wait re-evaluates only
+  the locked row's columns, not those subqueries, so a failure or a concurrent
+  membership row committed while the batch waited did not stop the replay.
+- **Source:** the whole-repository review 11
+  (docs/reviews/whole-repo-review-11.md), must-fix #1.
+- **Decision:** the batch is two statements in one `READ COMMITTED`
+  transaction. The lock statement locks up to 500 candidates (`id <=
+  max_task_id`, matching the filter, not yet changed by the action, `FOR
+  UPDATE SKIP LOCKED`). The apply statement rechecks the status, the error
+  filter and the membership under a fresh snapshot, then updates the task,
+  inserts its membership row, deletes its error row and sends the notification
+  in one statement. The rolling sweep below `max_task_id` is unchanged.
+- **Why:** the replay decision must reflect the committed state at lock time,
+  and the recheck costs one primary-key probe per batch.
+- **Expected behaviour:** a `Missing` sweep does not replay a task whose error
+  was committed before its lock, an `Exact` sweep does not replay a task whose
+  error changed before its lock, and a task recorded in
+  `queue_admin_action_tasks` concurrently is not replayed twice
+  (`bulk::bulk_replay_missing_skips_task_that_acquired_error_before_lock`,
+  `bulk::bulk_replay_exact_skips_task_whose_error_changed_before_lock`,
+  `bulk::bulk_replay_rechecks_membership_after_lock`).
+
+### 98. Replay transactions are bounded against abandoned locks
+
+- **Finding:** the review's must-fix #2 says a single replay and every bulk
+  replay batch ran in an unbounded transaction, so a dropped future left its
+  row locks held until the connection was recycled.
+- **Source:** the whole-repository review 11, must-fix #2; the 30 s default is
+  decision D4 of the plan of 2026-11-26.
+- **Decision:** `queue::replay`, when called top-level, and each bulk replay
+  batch set `lock_timeout`, `statement_timeout` and
+  `idle_in_transaction_session_timeout` to `REPLAY_TIMEOUT` (30 s) as the
+  transaction's first statement, keeping a stricter non-zero host value. A
+  nested `replay` leaves the caller's outer timeouts alone, and each batch
+  still commits independently.
+- **Why:** a transaction that is dropped must stop holding row locks; the
+  server ends its idle session within the bound.
+- **Expected behaviour:** dropping `queue::replay` mid-flight releases the
+  task's lock within the bound
+  (`admin_audit::dropped_replay_releases_task_lock_within_timeout`), dropping a
+  `resume_bulk` mid-batch releases that batch's locks while the prior batches
+  stay committed
+  (`bulk::dropped_bulk_replay_releases_locks_and_keeps_prior_batches`), and
+  stricter host timeouts are kept and do not leak after commit
+  (`admin_audit::replay_keeps_stricter_host_timeouts_and_restores_session`).
+
+### 99. The example relay polls only its own topic
+
+- **Finding:** the review's must-fix #3 says the example outbox relay's `POLL`
+  had lost its `orders` topic filter, so one relay would publish every
+  topic's commands.
+- **Source:** the whole-repository review 11, must-fix #3.
+- **Decision:** `POLL` filters `o.topic = 'orders'`, and the contract test
+  pins the filter in the SQL string.
+- **Why:** the example publishes `OrderPlaced` commands only; commands of
+  other topics must stay pending for a relay that handles them.
+- **Expected behaviour:** an `orders` command publishes while a `billing`
+  command stays in `queue_outbox_pending` and never reaches
+  `outbox_rejected` (`example-app/src/outbox.rs::other_topic_commands_remain_pending`).
+
+### 100. The documented admin role grants are complete, and a smoke test proves it
+
+- **Finding:** the review's must-fix #4 says the `admin/README.md` recipe for
+  the `pg_task_admin` role missed `SELECT` on the split registry and task
+  relations and `DELETE` on `queue_task_errors`, so a role created exactly as
+  documented could not read every page or replay.
+- **Source:** the whole-repository review 11, must-fix #4.
+- **Decision:** the recipe grants `SELECT` on every page relation the UI
+  reads, including the six split relations the old recipe missed, `EXECUTE` on
+  `queue_is_identifier(text)` and `queue_is_nonblank(text)`, `DELETE` on
+  `queue_task_errors`, and the `cron` schedule grants. A smoke test creates a
+  fresh non-superuser role with exactly the documented grants and drives every
+  page and every action through the admin router; a read-only variant confirms
+  that reads pass and mutations fail cleanly.
+- **Why:** the documented recipe is the deployment contract; executing it
+  under the real role is the only check that keeps it in sync with the
+  queries.
+- **Expected behaviour:** every documented page and action succeeds under the
+  documented role
+  (`role_grants::documented_admin_role_runs_all_pages_and_actions`), and the
+  SELECT-only role reads pages but fails mutations cleanly
+  (`role_grants::select_only_role_views_pages_and_cannot_mutate`).
+
+### 101. A failed Continue keeps the failure page and the action
+
+- **Finding:** the review's should-fix #5 says a Continue `POST /bulk` that
+  failed again rendered the generic error page, dropping the durable
+  `action_id` and the Continue button.
+- **Source:** the whole-repository review 11, should-fix #5.
+- **Decision:** the initial `POST /bulk` and the Continue share one failure
+  renderer that answers with the bulk result page: the database status, the
+  original `action_id` and the Continue form, never the generic error page.
+- **Why:** the audit action is durable; a transient failure must be retriable
+  on the same action, not an invitation to start another one.
+- **Expected behaviour:** a second failure on Continue keeps the same
+  `action_id` and the Continue button, and a retry after the failure clears
+  completes the same single audit action
+  (`actions::a_failed_continue_still_offers_continue`,
+  `actions::a_failed_continue_lookup_still_offers_continue`).
+
+### 102. Outbox cleanup has its own commit boundary and a bounded window
+
+- **Finding:** the review's should-fix #6 says the runtime wrapped task
+  retention and outbox cleanup in one transaction, so an outbox timeout rolled
+  back the task deletes; and the cleanup statement scanned
+  `queue_outbox_created_idx` before filtering out the pending rows, so an old
+  pending backlog made it unbounded.
+- **Source:** the whole-repository review 11, should-fix #6; the bounded-window
+  cursor is decision D3 (Option A) of the plan of 2026-11-26.
+- **Decision:** the retention pass runs the task deletes in their own bounded
+  transactions until a batch comes back short, then runs the outbox cleanup in
+  a separate bounded transaction. A failure there is logged and counted in
+  `pg_task_scheduler_cleanup_failures_total` without rolling back the task
+  deletes or stopping the pass. The outbox statement first limits a window of
+  at most `batch_size` rows in `created_at, id` order, advanced by a cursor
+  between passes, and deletes only the expired rows of the window without a
+  pending row.
+- **Why:** task retention is the path that must never be held back, and no
+  cleanup statement may scan more rows than its batch, however long the
+  pending backlog is.
+- **Expected behaviour:** holding `queue_outbox` locked leaves expired
+  `done`, `dead` and `cancelled` tasks deleted and committed
+  (`worker::outbox_cleanup_failure_does_not_roll_back_task_deletes`); published
+  rows behind an old pending backlog are deleted while the pending rows
+  survive (`maintenance::cleanup_deletes_published_outbox_behind_old_pending_backlog`);
+  and the plan is a `Limit` over `queue_outbox_created_idx`, never a scan of
+  the backlog (`performance::outbox_cleanup_uses_bounded_index_scan`).
+
+### 103. The CSRF guard takes the strict option
+
+- **Finding:** the review's decision D1 says the `Origin` fallback accepted a
+  scheme-mismatched `http(s)://{Host}` origin when `public_origin` was unset,
+  and a request with neither `Sec-Fetch-Site` nor `Origin` passed.
+- **Source:** the whole-repository review 11, decision D1, resolved in the
+  plan of 2026-11-26 as Option A.
+- **Decision:** the guard requires `Sec-Fetch-Site: same-origin` or `none` when
+  the header is present (it takes precedence over `Origin`), else an `Origin`
+  that equals `public_origin` exactly, else `403`. `public_origin` is the
+  exact browser-facing origin required for `Origin`-only requests, regardless
+  of proxy use, and is validated at configuration load. Browsers control both
+  headers, so this is browser CSRF protection, not authentication; an
+  authenticated non-browser client may send `Sec-Fetch-Site: none` or the
+  exact `Origin` by design.
+- **Why:** cross-scheme origins and stripped headers were the bypasses, and a
+  headerless browser write must fail closed.
+- **Expected behaviour:** a scheme-mismatched `Origin`, an unknown origin, and
+  a headerless `POST` or `DELETE` are 403; `Sec-Fetch-Site: same-origin` or
+  `none` passes even without `public_origin`; GET, HEAD and OPTIONS are never
+  checked (`auth::csrf_requires_fetch_metadata_or_exact_public_origin`,
+  `actions::cross_site_form_post_is_rejected`).
+
+### 104. The breaking API changes ship at 0.1.0
+
+- **Finding:** the review's decision D2 asked the release to finalize the
+  pre-release API: ownership types that cannot be forged, operator names that
+  cannot carry a NUL, and an error cause that is honest about interruption.
+- **Source:** the whole-repository review 11, decision D2, resolved in the
+  plan of 2026-11-26: both crates remain at 0.1.0 (unpublished), so the
+  changes ship as the initial release.
+- **Decision:** `TaskLease`'s fields are private with accessors, and
+  `TaskLease::from_parts` is `pub(crate)`; `Operator::new` returns `None` for
+  an empty, Unicode-whitespace-only or NUL-containing name;
+  `TaskError::cause()` returns `Option`; `PoisonedClaim`'s fields are private
+  with accessors; `TaskLease` and `PoisonedClaim` redact `lock_token` in
+  `Debug`.
+- **Why:** downstream code must not be able to forge a lease or mint an
+  operator, and a `None` cause is the truth for an interrupted handler.
+- **Expected behaviour:** `Operator::new` rejects a NUL name
+  (`lib::operator_rejects_nul`), basic auth rejects a NUL username
+  (`auth::with_basic_auth_rejects_a_nul_name`), and the wrong-worker fencing
+  test now lives in the crate that owns `from_parts`
+  (`transitions::wrong_worker_cannot_complete`).
+
+### 105. The plan tests share the production SQL
+
+- **Finding:** the review's open item says `tests/performance.rs` copied the
+  production `CLAIM` SQL verbatim, and the replay plan test ran with
+  `enable_seqscan = off`, so it proved nothing about default planner settings.
+- **Source:** the whole-repository review 11, open item 2.
+- **Decision:** `src/store/claim.rs` exports the production `CLAIM` as a
+  `#[doc(hidden)]` constant, re-exported from `store`, and the plan tests use
+  it. `replay_matching_uses_failed_name_index` exercises the production
+  replay candidate SQL under normal planner settings, after `ANALYZE` of the
+  tables it reads, on a production-shaped row distribution.
+- **Why:** copied SQL drifts from production, and a plan pinned by
+  `enable_seqscan = off` is not the plan a default database runs.
+- **Expected behaviour:** the claim and replay plan tests pass with default
+  planner settings on the CI matrix (PostgreSQL 14 and 18)
+  (`performance::claim_uses_claim_index`,
+  `performance::replay_matching_uses_failed_name_index`).

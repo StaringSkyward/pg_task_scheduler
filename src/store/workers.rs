@@ -68,26 +68,65 @@ pub struct WorkerRegistration {
 }
 
 const UPSERT_WORKER: &str = r#"
-    INSERT INTO queue_workers (worker_id, label, lost_after, status, last_error)
-    VALUES ($1, $2, statement_timestamp() + $3, $4, $5)
-    ON CONFLICT (worker_id) DO UPDATE
-    SET label = excluded.label, last_seen_at = statement_timestamp(), lost_after = excluded.lost_after,
-        status = excluded.status, last_error = excluded.last_error
+    WITH worker AS (
+        INSERT INTO queue_workers (worker_id, lost_after)
+        VALUES ($1, statement_timestamp() + $2)
+        ON CONFLICT (worker_id) DO UPDATE
+        SET last_seen_at = statement_timestamp(), lost_after = excluded.lost_after
+        RETURNING worker_id
+    )
+    INSERT INTO queue_worker_statuses (worker_id, status)
+    SELECT worker_id, $3 FROM worker
+    ON CONFLICT (worker_id) DO UPDATE SET status = excluded.status
+"#;
+
+const SYNC_LABEL: &str = r#"
+    WITH removed AS (
+        DELETE FROM queue_worker_labels WHERE worker_id = $1 AND $2 IS NULL
+    )
+    INSERT INTO queue_worker_labels (worker_id, label)
+    SELECT $1, $2 WHERE $2 IS NOT NULL
+    ON CONFLICT (worker_id) DO UPDATE SET label = excluded.label
+"#;
+
+const SYNC_ERROR: &str = r#"
+    WITH removed AS (
+        DELETE FROM queue_worker_errors WHERE worker_id = $1 AND $2 IS NULL
+    )
+    INSERT INTO queue_worker_errors (worker_id, last_error)
+    SELECT $1, $2 WHERE $2 IS NOT NULL
+    ON CONFLICT (worker_id) DO UPDATE SET last_error = excluded.last_error
 "#;
 
 const DROP_QUEUES: &str =
     "DELETE FROM queue_worker_queues WHERE worker_id = $1 AND queue <> ALL($2)";
 
-// Binds: $1 worker_id, $2..$5 the queues' names, limits, in_use and finished_ago. Times are
-// PostgreSQL's, so host clock skew doesn't matter.
+// Binds: $1 worker_id, $2..$4 the queues' names, limits and in_use.
 const UPSERT_QUEUES: &str = r#"
-    INSERT INTO queue_worker_queues (worker_id, queue, slot_limit, in_use, last_finished_at)
-    SELECT $1, name, lim, in_use, statement_timestamp() - ago
-    FROM unnest($2::text[], $3::bigint[], $4::bigint[], $5::interval[])
-        AS q (name, lim, in_use, ago)
+    INSERT INTO queue_worker_queues (worker_id, queue, slot_limit, in_use)
+    SELECT $1, name, lim, in_use
+    FROM unnest($2::text[], $3::bigint[], $4::bigint[]) AS q (name, lim, in_use)
     ON CONFLICT (worker_id, queue) DO UPDATE
-    SET slot_limit = excluded.slot_limit, in_use = excluded.in_use,
-        last_finished_at = excluded.last_finished_at
+    SET slot_limit = excluded.slot_limit, in_use = excluded.in_use
+"#;
+
+// Times are PostgreSQL's, so host clock skew doesn't matter. A reported finish replaces its row;
+// any finish not reported this time is removed.
+const SYNC_FINISHES: &str = r#"
+    WITH input AS (
+        SELECT name, statement_timestamp() - ago AS last_finished_at
+        FROM unnest($2::text[], $3::interval[]) AS q (name, ago)
+    ), removed AS (
+        DELETE FROM queue_worker_queue_finishes f
+        WHERE f.worker_id = $1 AND NOT EXISTS (
+            SELECT 1 FROM input i
+            WHERE i.name = f.queue AND i.last_finished_at IS NOT NULL
+        )
+    )
+    INSERT INTO queue_worker_queue_finishes (worker_id, queue, last_finished_at)
+    SELECT $1, name, last_finished_at FROM input WHERE last_finished_at IS NOT NULL
+    ON CONFLICT (worker_id, queue) DO UPDATE
+    SET last_finished_at = excluded.last_finished_at
 "#;
 
 const DROP_TASK_NAMES: &str =
@@ -125,9 +164,17 @@ pub async fn upsert_worker(
     conn.transaction::<(), SchedulerError, _>(async |conn| {
         diesel::sql_query(UPSERT_WORKER)
             .bind::<sql_types::Text, _>(&reg.worker_id)
-            .bind::<sql_types::Nullable<sql_types::Text>, _>(&reg.label)
             .bind::<sql_types::Interval, _>(lost_after)
             .bind::<sql_types::Text, _>(reg.status.as_str())
+            .execute(conn)
+            .await?;
+        diesel::sql_query(SYNC_LABEL)
+            .bind::<sql_types::Text, _>(&reg.worker_id)
+            .bind::<sql_types::Nullable<sql_types::Text>, _>(&reg.label)
+            .execute(conn)
+            .await?;
+        diesel::sql_query(SYNC_ERROR)
+            .bind::<sql_types::Text, _>(&reg.worker_id)
             .bind::<sql_types::Nullable<sql_types::Text>, _>(&reg.last_error)
             .execute(conn)
             .await?;
@@ -141,6 +188,11 @@ pub async fn upsert_worker(
             .bind::<sql_types::Array<sql_types::Text>, _>(&queue_names)
             .bind::<sql_types::Array<sql_types::BigInt>, _>(&limits)
             .bind::<sql_types::Array<sql_types::BigInt>, _>(&in_use)
+            .execute(conn)
+            .await?;
+        diesel::sql_query(SYNC_FINISHES)
+            .bind::<sql_types::Text, _>(&reg.worker_id)
+            .bind::<sql_types::Array<sql_types::Text>, _>(&queue_names)
             .bind::<sql_types::Array<sql_types::Nullable<sql_types::Interval>>, _>(&finished_ago)
             .execute(conn)
             .await?;
@@ -246,17 +298,24 @@ struct WorkerRow {
 /// One statement, so one snapshot whatever the caller's transaction and isolation.
 pub async fn workers(conn: &mut AsyncPgConnection) -> Result<Vec<WorkerView>, SchedulerError> {
     let rows = diesel::sql_query(
-        "SELECT w.worker_id, w.label, w.started_at, w.last_seen_at, w.status, w.last_error, \
+        "SELECT w.worker_id, l.label, w.started_at, w.last_seen_at, s.status, e.last_error, \
                 w.lost_after < now() AS lost, \
                 coalesce((SELECT json_agg(json_build_object('name', q.queue, \
                         'limit', q.slot_limit, 'in_use', q.in_use, \
                         'paused', EXISTS (SELECT 1 FROM queue_pauses p WHERE p.queue = q.queue), \
-                        'last_finished_at', q.last_finished_at) ORDER BY q.queue) \
-                    FROM queue_worker_queues q WHERE q.worker_id = w.worker_id), '[]') AS queues, \
+                        'last_finished_at', f.last_finished_at) ORDER BY q.queue) \
+                    FROM queue_worker_queues q \
+                    LEFT JOIN queue_worker_queue_finishes f \
+                        ON f.worker_id = q.worker_id AND f.queue = q.queue \
+                    WHERE q.worker_id = w.worker_id), '[]') AS queues, \
                 coalesce((SELECT array_agg(t.task_name ORDER BY t.task_name) \
                     FROM queue_worker_task_names t WHERE t.worker_id = w.worker_id), '{}') \
                     AS task_names \
-         FROM queue_workers w ORDER BY lost, coalesce(w.label, w.worker_id), w.worker_id",
+         FROM queue_workers w \
+         JOIN queue_worker_statuses s ON s.worker_id = w.worker_id \
+         LEFT JOIN queue_worker_labels l ON l.worker_id = w.worker_id \
+         LEFT JOIN queue_worker_errors e ON e.worker_id = w.worker_id \
+         ORDER BY lost, coalesce(l.label, w.worker_id), w.worker_id",
     )
     .get_results::<WorkerRow>(conn)
     .await?;

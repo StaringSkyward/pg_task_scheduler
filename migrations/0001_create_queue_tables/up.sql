@@ -24,6 +24,15 @@ AS $$
        AND s !~ E'[\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]$'
 $$;
 
+-- Whether text has a character outside the Unicode White_Space class above, mirroring
+-- `!s.trim().is_empty()` in Rust. Like queue_is_identifier, this is not STRICT so PostgreSQL
+-- can inline it into CHECKs; NULL yields NULL and a nullable column's CHECK still accepts it.
+CREATE FUNCTION queue_is_nonblank(s TEXT) RETURNS BOOLEAN
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE
+AS $$
+    SELECT s ~ E'[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]'
+$$;
+
 -- A TIMESTAMPTZ that chrono's DateTime<Utc> can hold: finite, and below 262143-01-01
 -- (chrono 0.4's NaiveDate::MAX is 262142-12-31). PostgreSQL's own lower bound (4713 BC)
 -- is already inside chrono's range. Every timestamp column uses it, so every stored
@@ -38,14 +47,13 @@ CREATE TABLE queue_tasks (
     task_key TEXT NOT NULL UNIQUE
         CONSTRAINT queue_tasks_task_key_identifier CHECK (queue_is_identifier(task_key)),
 
-    -- Handler/type name and immutable input payload.
+    -- Handler/type name.
     task_name TEXT NOT NULL
         CONSTRAINT queue_tasks_task_name_identifier CHECK (queue_is_identifier(task_name)),
 
     -- Logical queue; workers run each queue with its own concurrency.
     queue TEXT NOT NULL DEFAULT 'default'
         CONSTRAINT queue_tasks_queue_identifier CHECK (queue_is_identifier(queue)),
-    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
 
     status TEXT NOT NULL DEFAULT 'queued'
         CHECK (status IN ('queued', 'running', 'done', 'dead', 'cancelled')),
@@ -72,8 +80,6 @@ CREATE TABLE queue_tasks (
     lock_token BIGINT NOT NULL DEFAULT 0
         CHECK (lock_token >= 0),
     locked_until queue_timestamptz,
-
-    last_error TEXT,
 
     created_at queue_timestamptz NOT NULL DEFAULT statement_timestamp(),
     updated_at queue_timestamptz NOT NULL DEFAULT statement_timestamp(),
@@ -105,6 +111,22 @@ CREATE TABLE queue_tasks (
         OR
         (status IN ('queued', 'running') AND completed_at IS NULL)
     )
+);
+
+-- Every task has exactly one immutable input payload. Enqueue and the materializer write both
+-- rows in one statement; the reverse key rejects a task without one.
+CREATE TABLE queue_task_payloads (
+    task_id BIGINT PRIMARY KEY REFERENCES queue_tasks (id) ON DELETE CASCADE,
+    payload JSONB NOT NULL
+);
+
+ALTER TABLE queue_tasks ADD CONSTRAINT queue_tasks_payload_fk
+    FOREIGN KEY (id) REFERENCES queue_task_payloads (task_id);
+
+-- Optional: a row exists iff the task has a last error.
+CREATE TABLE queue_task_errors (
+    task_id BIGINT PRIMARY KEY REFERENCES queue_tasks (id) ON DELETE CASCADE,
+    last_error TEXT NOT NULL
 );
 
 CREATE INDEX queue_tasks_claim_idx
@@ -143,10 +165,10 @@ CREATE TABLE queue_task_attempts (
     -- An attempt is closed exactly when it has an outcome.
     CHECK ((finished_at IS NULL) = (outcome IS NULL)),
 
-    -- Only a failed close carries a diagnostic; an open, done or released attempt has none.
+    -- Every failed close carries a diagnostic; an open, done or released attempt has none.
     CONSTRAINT queue_task_attempts_error_on_failure
-        -- A NULL outcome makes the IN unknown, which a CHECK passes, so test it explicitly.
-        CHECK (error IS NULL OR coalesce(outcome IN ('retry', 'dead', 'lease_expired', 'cancelled'), false))
+        -- A NULL outcome makes the IN unknown, which a CHECK passes, so coalesce it to false.
+        CHECK ((error IS NOT NULL) = coalesce(outcome IN ('retry', 'dead', 'lease_expired', 'cancelled'), false))
 );
 
 CREATE INDEX queue_task_attempts_task_idx
@@ -169,17 +191,14 @@ CREATE TABLE queue_outbox (
         CONSTRAINT queue_outbox_topic_identifier CHECK (queue_is_identifier(topic)),
     payload JSONB NOT NULL,
     created_at queue_timestamptz NOT NULL DEFAULT statement_timestamp(),
-    published_at queue_timestamptz,
 
     UNIQUE (task_key, effect_name)
 );
 
-CREATE INDEX queue_outbox_unpublished_idx
-    ON queue_outbox (id)
-    WHERE published_at IS NULL;
+-- Retention cleanup of published rows, oldest first.
+CREATE INDEX queue_outbox_created_idx ON queue_outbox (created_at, id);
 
--- Retention cleanup of published rows: `published_at < cutoff` is an index condition, so a
--- backlog of unpublished rows is never walked.
-CREATE INDEX queue_outbox_published_idx
-    ON queue_outbox (published_at, id)
-    WHERE published_at IS NOT NULL;
+-- Optional: a row exists iff the command awaits a relay. Publication deletes this row.
+CREATE TABLE queue_outbox_pending (
+    outbox_id BIGINT PRIMARY KEY REFERENCES queue_outbox (id) ON DELETE CASCADE
+);

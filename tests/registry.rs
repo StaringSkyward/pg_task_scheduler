@@ -283,12 +283,20 @@ async fn lost_and_pruned_workers() {
     };
     store::upsert_worker(&mut conn, &live).await.unwrap();
     diesel::sql_query(
-        "INSERT INTO queue_workers \
-             (worker_id, label, last_seen_at, lost_after, status) \
-         VALUES ('quiet', 'a', now() - interval '1 minute', now() - interval '1 second', \
-                 'healthy'), \
-                ('gone', 'b', now() - interval '25 hours', now() - interval '24 hours', \
-                 'stopping')",
+        "WITH w AS (\
+             INSERT INTO queue_workers (worker_id, last_seen_at, lost_after) \
+             VALUES ('quiet', now() - interval '1 minute', now() - interval '1 second'), \
+                    ('gone', now() - interval '25 hours', now() - interval '24 hours') \
+             RETURNING worker_id\
+         ) \
+         INSERT INTO queue_worker_statuses (worker_id, status) \
+         SELECT worker_id, CASE worker_id WHEN 'quiet' THEN 'healthy' ELSE 'stopping' END FROM w",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    diesel::sql_query(
+        "INSERT INTO queue_worker_labels (worker_id, label) VALUES ('quiet', 'a'), ('gone', 'b')",
     )
     .execute(&mut conn)
     .await
@@ -378,6 +386,126 @@ fn registration(queues: &[&str], task_names: &[&str]) -> WorkerRegistration {
             .collect(),
         lost_after: Duration::from_secs(30),
     }
+}
+
+#[tokio::test]
+async fn a_worker_without_a_status_is_rejected() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let err = diesel::sql_query(
+        "INSERT INTO queue_workers (worker_id, lost_after) \
+         VALUES ('w', statement_timestamp() + interval '1 minute')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::ForeignKeyViolation,
+                _
+            )
+        ),
+        "got: {err:?}"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn deleting_a_status_alone_is_rejected() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let reg = registration(&[], &[]);
+    store::upsert_worker(&mut conn, &reg).await.unwrap();
+    let err = diesel::sql_query("DELETE FROM queue_worker_statuses WHERE worker_id = $1")
+        .bind::<diesel::sql_types::Text, _>(&reg.worker_id)
+        .execute(&mut conn)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::ForeignKeyViolation,
+                _
+            )
+        ),
+        "got: {err:?}"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn pruning_a_worker_removes_its_rows() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let mut reg = registration(&["a"], &["job"]);
+    reg.label = Some("label".into());
+    reg.last_error = Some("error".into());
+    reg.queues[0].finished_ago = Some(Duration::from_secs(1));
+    store::upsert_worker(&mut conn, &reg).await.unwrap();
+    diesel::sql_query(
+        "UPDATE queue_workers SET last_seen_at = now() - interval '25 hours' \
+         WHERE worker_id = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(&reg.worker_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    assert_eq!(store::prune_workers(&mut conn).await.unwrap(), 1);
+    assert_eq!(
+        db.scalar(
+            "SELECT (SELECT count(*) FROM queue_worker_statuses) \
+                  + (SELECT count(*) FROM queue_worker_labels) \
+                  + (SELECT count(*) FROM queue_worker_errors) \
+                  + (SELECT count(*) FROM queue_worker_queues) \
+                  + (SELECT count(*) FROM queue_worker_queue_finishes) AS n"
+        )
+        .await,
+        0
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn upsert_clears_label_and_error_rows() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let mut reg = registration(&["a"], &["job"]);
+    reg.label = Some("label".into());
+    reg.last_error = Some("error".into());
+    reg.queues[0].finished_ago = Some(Duration::from_secs(1));
+    store::upsert_worker(&mut conn, &reg).await.unwrap();
+    assert_eq!(
+        db.scalar(
+            "SELECT (SELECT count(*) FROM queue_worker_labels) \
+                  + (SELECT count(*) FROM queue_worker_errors) \
+                  + (SELECT count(*) FROM queue_worker_queue_finishes) AS n"
+        )
+        .await,
+        3
+    );
+
+    reg.label = None;
+    reg.last_error = None;
+    reg.queues[0].finished_ago = None;
+    store::upsert_worker(&mut conn, &reg).await.unwrap();
+    assert_eq!(
+        db.scalar(
+            "SELECT (SELECT count(*) FROM queue_worker_labels) \
+                  + (SELECT count(*) FROM queue_worker_errors) \
+                  + (SELECT count(*) FROM queue_worker_queue_finishes) AS n"
+        )
+        .await,
+        0
+    );
+    let worker = store::workers(&mut conn).await.unwrap().remove(0);
+    assert_eq!(worker.label, None);
+    assert_eq!(worker.last_error, None);
+    assert_eq!(worker.queues[0].last_finished_at, None);
+    db.cleanup().await;
 }
 
 #[tokio::test]

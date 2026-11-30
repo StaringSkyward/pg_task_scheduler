@@ -11,8 +11,10 @@ use axum::response::Response;
 use axum::routing::get;
 use chrono::DateTime;
 use chrono::Utc;
+use pg_task_scheduler::AttemptClose;
 use pg_task_scheduler::AttemptRun;
 use pg_task_scheduler::AttemptState;
+use pg_task_scheduler::FailureOutcome;
 use pg_task_scheduler::QueueName;
 use pg_task_scheduler::SchedulerPool;
 use pg_task_scheduler::StoredTaskKey;
@@ -644,16 +646,27 @@ async fn task<P: SchedulerPool>(State(state): State<AppState<P>>, Path(id): Path
             .map(|a| {
                 let (finished, run_time, outcome, error) = match &a.state {
                     AttemptState::Open => (none(), none(), none(), String::new()),
-                    AttemptState::Closed {
-                        finished_at,
-                        outcome,
-                        error,
-                    } => (
-                        ts(*finished_at),
-                        span(a.started_at, *finished_at),
-                        outcome.as_str().to_owned(),
-                        error.clone().unwrap_or_default(),
-                    ),
+                    AttemptState::Closed { finished_at, close } => {
+                        let (outcome, error) = match close {
+                            AttemptClose::Done => ("done", String::new()),
+                            AttemptClose::Released => ("released", String::new()),
+                            AttemptClose::Failed { outcome, error } => {
+                                let outcome = match outcome {
+                                    FailureOutcome::Retry => "retry",
+                                    FailureOutcome::Dead => "dead",
+                                    FailureOutcome::LeaseExpired => "lease_expired",
+                                    FailureOutcome::Cancelled => "cancelled",
+                                };
+                                (outcome, error.clone())
+                            }
+                        };
+                        (
+                            ts(*finished_at),
+                            span(a.started_at, *finished_at),
+                            outcome.to_owned(),
+                            error,
+                        )
+                    }
                 };
                 AttemptRow {
                     no: a.attempt_no.get(),

@@ -385,26 +385,23 @@ entry in [Review decisions](ReviewDecisions.md) that says what changed and why.
 
 - **Source:** spec "Web role" (call); delivery order by Ledger ruling (final
   review).
-- **Decision:** A loop every 2 s runs one transaction: it selects unpublished
-  `queue_outbox` rows created at least 3 s ago (oldest first, up to 100) with
-  `FOR UPDATE SKIP LOCKED`, "delivers" each by logging
-  `delivered order-placed for order <id> (command_key …)`, then sets
-  `published_at` on those ids. A row that does not decode as `OrderPlaced` is
-  logged at `warn` and inserted into `outbox_rejected` (with the error text) in
-  the same transaction; later ticks skip it and the page shows *rejected*. The outbox command's `command_key` is the JSON of
+- **Decision:** A loop every 2 s runs one transaction: it joins
+  `queue_outbox_pending` to `queue_outbox`, locks pending rows oldest first (up
+  to 100) with `FOR UPDATE OF p SKIP LOCKED`, and "delivers" each by logging
+  `delivered order-placed for order <id> (command_key …)`. It publishes by
+  deleting the pending rows. A row that does not decode as `OrderPlaced` is
+  logged at `warn`, inserted into `outbox_rejected` (with the error text), and
+  has its pending row deleted in the same transaction. The page shows *rejected*
+  for that row, *pending* while its pending row exists, and *published*
+  otherwise. The command's `command_key` is the JSON of
   `(task_key, "order-placed")`.
-- **Why:** `web` runs as one instance, and the 3 s delay lets the page show
-  *pending*. Delivering before marking, in the same transaction, is the
-  at-least-once order a real relay needs: a crash before the commit leaves the
-  rows unpublished, so they are delivered again, and consumers deduplicate by
-  `command_key`. A comment in `outbox.rs` says so.
-- **Divergence:** The plan prescribed a single
-  `UPDATE … SET published_at … RETURNING`, logging after it committed. That
-  marks first and delivers second, which loses messages on a crash once the log
-  line becomes a broker call. The final review caught it, and the shipped relay
-  uses the order above.
-- **Expected behaviour:** A message shows *pending* for about 3 to 5 s, then
-  *published HH:MM:SS UTC*. The crashed first attempts leave no messages.
+- **Why:** `web` runs as one instance. Delivering before deleting, in the same
+  transaction, is the at-least-once order a real relay needs: a crash before the
+  commit leaves the rows pending, so they are delivered again, and consumers
+  deduplicate by `command_key`. A comment in `outbox.rs` says so.
+- **Expected behaviour:** A message changes from *pending* to *published*, or to
+  *rejected* when it cannot be decoded. The crashed first attempts leave no
+  messages.
 
 ## 6. Tests and verification
 

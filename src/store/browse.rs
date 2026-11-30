@@ -174,11 +174,12 @@ macro_rules! select {
     ($from:expr, $order:literal) => {
         concat!(
             "SELECT t.id, t.task_name, t.queue, t.status, t.priority, t.due_at, t.attempts, \
-             t.max_attempts, t.last_error, t.created_at, t.completed_at, t.locked_by, \
+             t.max_attempts, e.last_error, t.created_at, t.completed_at, t.locked_by, \
              t.locked_until, a.started_at AS attempt_started_at, \
              a.finished_at AS attempt_finished_at, a.outcome AS attempt_outcome, a.error AS attempt_error FROM ",
             $from,
-            " AS t LEFT JOIN queue_task_attempts a \
+            " AS t LEFT JOIN queue_task_errors e ON e.task_id = t.id \
+             LEFT JOIN queue_task_attempts a \
              ON a.task_id = t.id AND a.lock_token = t.lock_token ORDER BY ",
             $order
         )
@@ -234,9 +235,11 @@ pub const DONE: &str = select!(
 // to a seq scan.
 #[doc(hidden)]
 pub const FAILED: &str = select!(
-    "(SELECT * FROM queue_tasks WHERE status = $1 AND status IN ('dead', 'cancelled') \
-      AND ($2::text = 'any' OR ($2 = 'missing' AND last_error IS NULL) \
-           OR ($2 = 'exact' AND last_error = $3)) \
+    "(SELECT * FROM queue_tasks t WHERE status = $1 AND status IN ('dead', 'cancelled') \
+      AND ($2::text = 'any' OR ($2 = 'missing' AND NOT EXISTS (\
+           SELECT 1 FROM queue_task_errors e WHERE e.task_id = t.id)) \
+           OR ($2 = 'exact' AND EXISTS (\
+           SELECT 1 FROM queue_task_errors e WHERE e.task_id = t.id AND e.last_error = $3))) \
       AND (completed_at, id) < (COALESCE($4, 'infinity'::timestamptz), $5) \
       ORDER BY completed_at DESC, id DESC LIMIT $6)",
     "t.completed_at DESC, t.id DESC"
@@ -245,10 +248,12 @@ pub const FAILED: &str = select!(
 // As FAILED plus $7 task_name; the name leads `queue_tasks_failed_name_idx`.
 #[doc(hidden)]
 pub const FAILED_BY_NAME: &str = select!(
-    "(SELECT * FROM queue_tasks WHERE task_name = $7 AND status = $1 \
+    "(SELECT * FROM queue_tasks t WHERE task_name = $7 AND status = $1 \
       AND status IN ('dead', 'cancelled') \
-      AND ($2::text = 'any' OR ($2 = 'missing' AND last_error IS NULL) \
-           OR ($2 = 'exact' AND last_error = $3)) \
+      AND ($2::text = 'any' OR ($2 = 'missing' AND NOT EXISTS (\
+           SELECT 1 FROM queue_task_errors e WHERE e.task_id = t.id)) \
+           OR ($2 = 'exact' AND EXISTS (\
+           SELECT 1 FROM queue_task_errors e WHERE e.task_id = t.id AND e.last_error = $3))) \
       AND (completed_at, id) < (COALESCE($4, 'infinity'::timestamptz), $5) \
       ORDER BY completed_at DESC, id DESC LIMIT $6)",
     "t.completed_at DESC, t.id DESC"

@@ -36,6 +36,7 @@ docker compose up
 Edit `.env` first if you like. It holds the database password, the admin login
 (`ADMIN_USER` and `ADMIN_PASSWORD`, `admin` and `change-me` by default) and the
 log filter.
+The password may use letters, digits, `-`, `.`, `_` and `~` only: it goes into a URL.
 If you change `POSTGRES_PASSWORD` after the first run, reset with
 `docker compose down -v`, because the database volume keeps the old password.
 

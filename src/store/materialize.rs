@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use chrono::DateTime;
 use chrono::SecondsFormat;
 use chrono::Utc;
@@ -17,6 +19,7 @@ use crate::ids::SCHEDULE_KEY_PREFIX;
 use crate::ids::TaskKey;
 use crate::ids::TaskName;
 use crate::models::MaxAttempts;
+use crate::store::bounds::set_timeouts;
 
 #[derive(diesel::QueryableByName)]
 struct DueJob {
@@ -77,23 +80,17 @@ const RECHECK: &str = "\
            EXISTS (SELECT 1 FROM scheduler_job_pauses p WHERE p.job_id = c.job_id) AS paused \
     FROM scheduler_job_cursors c WHERE c.job_id = $1";
 const INSERT_TASK: &str = "\
-    INSERT INTO queue_tasks (task_key, task_name, payload, due_at, max_attempts, queue) \
-    SELECT $1, $2, j.job_args, $3, $4, $5 FROM scheduler_jobs j WHERE j.id = $6 \
-    ON CONFLICT (task_key) DO NOTHING";
+    WITH ins AS (\
+        INSERT INTO queue_tasks (task_key, task_name, due_at, max_attempts, queue) \
+        SELECT $1, $2, $3, $4, $5 FROM scheduler_jobs j WHERE j.id = $6 \
+        ON CONFLICT (task_key) DO NOTHING RETURNING id\
+    ), p AS (\
+        INSERT INTO queue_task_payloads (task_id, payload) \
+        SELECT id, (SELECT job_args FROM scheduler_jobs WHERE id = $6) FROM ins\
+    ) SELECT id FROM ins";
 const NOTIFY: &str = "SELECT pg_notify('queue_available', '')";
 const ADVANCE: &str = "UPDATE scheduler_job_cursors SET next_run_at = $1 WHERE job_id = $2";
 const PAUSE: &str = "INSERT INTO scheduler_job_pauses (job_id) VALUES ($1) ON CONFLICT DO NOTHING";
-/// A transaction cut off mid-way (shutdown drops the future) stays open on its pooled
-/// connection, holding the job's row lock; the server ends that session after 30 s idle.
-const IDLE_GUARD: &str = "SELECT set_config('idle_in_transaction_session_timeout', '30s', true)";
-/// Bounds each lock wait and statement at 30 s, so a stalled relation lock (a migration holding
-/// `scheduler_jobs`, say) fails the pass instead of holding its connection. A stricter non-zero
-/// host value is kept (`transitions`' `SET_TIMEOUTS` pattern).
-const TIMEOUTS: &str = "SELECT set_config(name, \
-         CASE WHEN current_setting(name)::interval > interval '0' \
-                   AND current_setting(name)::interval < interval '30s' \
-              THEN current_setting(name) ELSE '30s' END, true) \
-     FROM unnest(ARRAY['lock_timeout', 'statement_timeout']) AS name";
 const ISOLATION: &str = "SELECT current_setting('transaction_isolation') AS isolation";
 
 /// The idempotency key of one occurrence of a schedule: re-materializing the same
@@ -135,10 +132,19 @@ pub(crate) fn schedule_task_key(
 /// settings are left alone: at any other level this returns [`SchedulerError::Config`] and materializes
 /// nothing. (diesel-async cannot see a transaction opened with raw SQL; don't call this in one.)
 ///
-/// Otherwise each job's transaction sets `lock_timeout` and `statement_timeout` to 30 s, keeping
-/// a stricter non-zero session value, and `idle_in_transaction_session_timeout` to 30 s, so a
-/// held lock on a schedule table fails the pass within 30 s.
+/// Otherwise each job's transaction sets `lock_timeout`, `statement_timeout` and
+/// `idle_in_transaction_session_timeout` to 30 s, keeping a stricter non-zero session value, so a
+/// held lock on a schedule table fails the pass within 30 s. (The scheduler's runtime uses its
+/// `stall_timeout` instead of 30 s.)
 pub async fn materialize_due_jobs(conn: &mut AsyncPgConnection) -> Result<usize, SchedulerError> {
+    materialize_due_jobs_within(conn, Duration::from_secs(30)).await
+}
+
+/// [`materialize_due_jobs`] with each job's lock, statement and idle bounds set to `stall`.
+pub(crate) async fn materialize_due_jobs_within(
+    conn: &mut AsyncPgConnection,
+    stall: Duration,
+) -> Result<usize, SchedulerError> {
     // diesel-async cannot begin a READ COMMITTED transaction inside another one.
     let nested = AnsiTransactionManager::transaction_manager_status_mut(conn)
         .transaction_depth()?
@@ -157,12 +163,12 @@ pub async fn materialize_due_jobs(conn: &mut AsyncPgConnection) -> Result<usize,
     let mut inserted = 0;
     for _ in 0..100 {
         let one = if nested {
-            conn.transaction(async |c| materialize_one(c, true).await)
+            conn.transaction(async |c| materialize_one(c, true, stall).await)
                 .await?
         } else {
             conn.build_transaction()
                 .read_committed()
-                .run(async |c| materialize_one(c, false).await)
+                .run(async |c| materialize_one(c, false, stall).await)
                 .await?
         };
         match one {
@@ -199,15 +205,15 @@ fn parse_due(job: &DueJob) -> Result<Occurrence, String> {
 /// Process the earliest due job, inside its transaction: `None` when none is due, else the tasks
 /// inserted (0 or 1).
 ///
-/// `nested` skips `IDLE_GUARD` and `TIMEOUTS`: their transaction-local settings survive
+/// `nested` skips `set_timeouts`: its transaction-local settings survive
 /// `RELEASE SAVEPOINT` and would apply to the caller's transaction.
 async fn materialize_one(
     c: &mut AsyncPgConnection,
     nested: bool,
+    stall: Duration,
 ) -> Result<Option<usize>, SchedulerError> {
     if !nested {
-        diesel::sql_query(IDLE_GUARD).execute(c).await?;
-        diesel::sql_query(TIMEOUTS).execute(c).await?;
+        set_timeouts(c, stall).await?;
     }
     let Some(job) = diesel::sql_query(SELECT_DUE)
         .get_results::<DueJob>(c)

@@ -75,9 +75,37 @@ impl Task for Digest {
 
 pub struct PlaceOrder;
 
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "i32", into = "i32")]
+pub struct AmountCents(i32);
+
+impl TryFrom<i32> for AmountCents {
+    type Error = &'static str;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        if value <= 0 {
+            Err("amount_cents must be positive")
+        } else {
+            Ok(Self(value))
+        }
+    }
+}
+
+impl From<AmountCents> for i32 {
+    fn from(value: AmountCents) -> Self {
+        value.0
+    }
+}
+
+impl AmountCents {
+    pub fn get(self) -> i32 {
+        self.0
+    }
+}
+
 #[derive(PartialEq, Serialize, Deserialize)]
 pub struct OrderArgs {
-    pub amount_cents: i32,
+    pub amount_cents: AmountCents,
 }
 
 impl Task for PlaceOrder {
@@ -89,7 +117,7 @@ impl Task for PlaceOrder {
 #[derive(Serialize, Deserialize)]
 pub struct OrderPlaced {
     pub order_id: i64,
-    pub amount_cents: i32,
+    pub amount_cents: AmountCents,
 }
 
 /// A number in `min..=max`, from a v4 UUID's random bits.
@@ -202,10 +230,10 @@ async fn place_order(pool: Pool, ctx: TaskContext, args: OrderArgs) -> Result<()
             "INSERT INTO demo_orders (task_key, amount_cents) VALUES ($1, $2) RETURNING id",
         )
         .bind::<Text, _>(ctx.task_key.as_str())
-        .bind::<Integer, _>(args.amount_cents)
+        .bind::<Integer, _>(args.amount_cents.get())
         .get_result::<NewOrder>(c)
         .await?;
-        if ctx.lease.attempt_no == AttemptNo::FIRST {
+        if ctx.lease.attempt_no() == AttemptNo::FIRST {
             return Err(PlaceOrderError::Crash);
         }
         let command = OutboxCommand {
@@ -244,12 +272,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn amount_cents_rejects_zero_and_negative() {
+        for amount_cents in [0, -1] {
+            assert!(
+                serde_json::from_value::<OrderArgs>(
+                    serde_json::json!({"amount_cents": amount_cents})
+                )
+                .is_err(),
+                "accepted {amount_cents}"
+            );
+        }
+    }
+
+    #[test]
+    fn amount_cents_accepts_one() {
+        let args: OrderArgs =
+            serde_json::from_value(serde_json::json!({"amount_cents": 1})).unwrap();
+        assert_eq!(
+            serde_json::to_value(args).unwrap(),
+            serde_json::json!({"amount_cents": 1})
+        );
+    }
+
+    #[test]
     fn order_placed_needs_an_order_id() {
         assert!(
             serde_json::from_value::<OrderPlaced>(serde_json::json!({"amount_cents": 5})).is_err()
         );
         let ok: OrderPlaced =
             serde_json::from_value(serde_json::json!({"order_id": 7, "amount_cents": 5})).unwrap();
-        assert_eq!((ok.order_id, ok.amount_cents), (7, 5));
+        assert_eq!((ok.order_id, ok.amount_cents.get()), (7, 5));
     }
 }

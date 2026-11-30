@@ -33,6 +33,14 @@ pub fn lease(d: std::time::Duration) -> pg_task_scheduler::LeaseDuration {
     pg_task_scheduler::LeaseDuration::try_from(d).unwrap()
 }
 
+/// Add the required empty payload row to one task insert without a `RETURNING` clause.
+pub fn with_payloads(insert: &str) -> String {
+    format!(
+        "WITH t AS ({insert} RETURNING id) \
+         INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{{}}'::jsonb FROM t"
+    )
+}
+
 pub fn database_url() -> String {
     // Load `.env` exactly once. `std::sync::Once` gives a happens-before edge so
     // concurrent tests don't race on env mutation (relevant under edition 2024),
@@ -180,6 +188,48 @@ impl TestDb {
         .await
         .expect("failing notify");
         conn
+    }
+
+    /// Install a trigger that records each `queue_tasks` update's transaction-local timeout
+    /// settings in `replay_settings`, so a test can prove the transaction bounds were installed.
+    pub async fn capture_replay_settings(&self) {
+        let mut conn = self.pool.get().await.unwrap();
+        conn.batch_execute(
+            "CREATE TABLE IF NOT EXISTS replay_settings (
+                 lock_timeout interval NOT NULL,
+                 statement_timeout interval NOT NULL,
+                 idle interval NOT NULL
+             );
+             CREATE OR REPLACE FUNCTION capture_replay_settings() RETURNS trigger
+             LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO replay_settings VALUES (
+                     current_setting('lock_timeout')::interval,
+                     current_setting('statement_timeout')::interval,
+                     current_setting('idle_in_transaction_session_timeout')::interval);
+                 RETURN NEW;
+             END $$;
+             DROP TRIGGER IF EXISTS capture_replay_settings ON queue_tasks;
+             CREATE TRIGGER capture_replay_settings BEFORE UPDATE ON queue_tasks
+             FOR EACH ROW EXECUTE FUNCTION capture_replay_settings()",
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Assert [`TestDb::capture_replay_settings`] recorded exactly one row with these intervals.
+    pub async fn assert_replay_settings(&self, lock: &str, statement: &str, idle: &str) {
+        assert_eq!(
+            self.scalar(&format!(
+                "SELECT count(*) AS n FROM replay_settings \
+                 WHERE lock_timeout = interval '{lock}' \
+                   AND statement_timeout = interval '{statement}' \
+                   AND idle = interval '{idle}'"
+            ))
+            .await,
+            1,
+            "captured transaction timeouts were not {lock} / {statement} / {idle}"
+        );
     }
 
     /// Run one migration's SQL in the test schema.
@@ -349,6 +399,84 @@ impl TestDb {
             waited += step;
         }
     }
+
+    /// A `FOR UPDATE NOWAIT` probe: `true` when it took the row lock.
+    async fn task_lock_is_free(&self, id: i64) -> bool {
+        let mut probe = self.pool.get().await.expect("probe conn");
+        diesel::sql_query(format!(
+            "SELECT 1 AS n FROM queue_tasks WHERE id = {id} FOR UPDATE NOWAIT"
+        ))
+        .execute(&mut probe)
+        .await
+        .is_ok()
+    }
+
+    /// Poll until `id`'s row lock is free, bounded to 5 s including pool acquisition and SQL.
+    pub async fn wait_until_task_lock_free(&self, id: i64) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if self.task_lock_is_free(id).await {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("task row lock was not released within 5 s");
+    }
+
+    /// Poll until another transaction holds `id`'s row lock, bounded to 5 s.
+    pub async fn wait_until_task_lock_held(&self, id: i64) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !self.task_lock_is_free(id).await {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("task row lock was never held within 5 s");
+    }
+
+    /// Poll until the server no longer lists `pid` in `pg_stat_activity`, bounded to 5 s.
+    pub async fn wait_until_backend_gone(&self, pid: i32) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let alive = self
+                    .scalar(&format!(
+                        "SELECT count(*) AS n FROM pg_stat_activity WHERE pid = {pid}"
+                    ))
+                    .await;
+                if alive == 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("replay backend was still alive after 5 s");
+    }
+
+    /// Poll until `name`/`status` has `want` tasks, bounded to 5 s.
+    pub async fn wait_until_task_count(&self, name: &str, status: &str, want: i64) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let n = self
+                    .scalar(&format!(
+                        "SELECT count(*) AS n FROM queue_tasks \
+                         WHERE task_name = '{name}' AND status = '{status}'"
+                    ))
+                    .await;
+                if n == want {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expected task count not reached within 5 s");
+    }
 }
 
 #[derive(diesel::QueryableByName)]
@@ -403,18 +531,37 @@ impl TestDb {
     }
 }
 
-/// How the attempt closed; `None` while it is open.
-pub fn outcome(a: &pg_task_scheduler::Attempt) -> Option<pg_task_scheduler::AttemptOutcome> {
+/// How the attempt closed, as its stored outcome; `None` while it is open.
+pub fn outcome(a: &pg_task_scheduler::Attempt) -> Option<&'static str> {
+    use pg_task_scheduler::AttemptClose;
+    use pg_task_scheduler::AttemptState;
+    use pg_task_scheduler::FailureOutcome;
+
     match &a.state {
-        pg_task_scheduler::AttemptState::Open => None,
-        pg_task_scheduler::AttemptState::Closed { outcome, .. } => Some(*outcome),
+        AttemptState::Open => None,
+        AttemptState::Closed { close, .. } => Some(match close {
+            AttemptClose::Done => "done",
+            AttemptClose::Released => "released",
+            AttemptClose::Failed { outcome, .. } => match outcome {
+                FailureOutcome::Retry => "retry",
+                FailureOutcome::Dead => "dead",
+                FailureOutcome::LeaseExpired => "lease_expired",
+                FailureOutcome::Cancelled => "cancelled",
+            },
+        }),
     }
 }
 
-/// The recorded failure message; `None` while open or when the close carried none.
+/// The recorded failure message; `None` while open or for a close without a failure.
 pub fn error_of(a: &pg_task_scheduler::Attempt) -> Option<&str> {
+    use pg_task_scheduler::AttemptClose;
+    use pg_task_scheduler::AttemptState;
+
     match &a.state {
-        pg_task_scheduler::AttemptState::Open => None,
-        pg_task_scheduler::AttemptState::Closed { error, .. } => error.as_deref(),
+        AttemptState::Closed {
+            close: AttemptClose::Failed { error, .. },
+            ..
+        } => Some(error),
+        AttemptState::Open | AttemptState::Closed { .. } => None,
     }
 }

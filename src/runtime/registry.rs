@@ -93,12 +93,12 @@ mod tests {
 
     fn ctx() -> TaskContext {
         TaskContext {
-            lease: TaskLease {
-                task_id: TaskId(1),
-                worker_id: WorkerId::generate(),
-                lock_token: LockToken(1),
-                attempt_no: crate::AttemptNo::FIRST,
-            },
+            lease: TaskLease::from_parts(
+                TaskId(1),
+                WorkerId::generate(),
+                LockToken(1),
+                crate::AttemptNo::FIRST,
+            ),
             task_key: TaskKey::try_from("k").unwrap(),
             task_name: TaskName::try_from("t").unwrap(),
             max_attempts: MaxAttempts::try_from(3u32).unwrap(),

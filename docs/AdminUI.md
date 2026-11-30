@@ -89,8 +89,8 @@ changed and why.
   workers that never opted in would report every queue as having no live
   worker. Cancel and pause are useful from code too.
 - **Expected behaviour:** Every user must apply migration `0003`, UI or not.
-  The core API exposes `store::cancel`, `store::cancel_matching`,
-  `store::replay_matching`, `store::pause_queue`, `store::resume_queue`,
+  The core API exposes `store::cancel`, `store::start_bulk`,
+  `store::resume_bulk`, `store::pause_queue`, `store::resume_queue`,
   `store::workers` and the bounded read APIs.
 - **Changed by review 01:** a registry write is now one transaction of five
   statements, not one upsert
@@ -126,6 +126,10 @@ changed and why.
   stored key that breaks the identifier rule. It was a string, and such a task
   could not be read at all
   ([Review decisions, entry 44](ReviewDecisions.md#44-a-dead-letter-with-an-invalid-task-key-can-be-opened)).
+- **Debug redaction:** `TaskView` and `Attempt` expose `lock_token` as public
+  inspection data and derive `Debug`, so their `Debug` output does not redact
+  it. The ownership types do: `TaskLease` and `PoisonedClaim` print it as
+  `<redacted>`, and `ClaimedTask` carries its token in its `TaskLease`.
 
 ### 1.5 `queue_admin_actions` replaces `queue_task_replays`
 
@@ -157,13 +161,18 @@ changed and why.
   `queue_admin_actions` row: the action, a bulk action's filter (`task_name`,
   `queue`, `error_filter`, `last_error_filter`), `max_task_id`, `operator`,
   `reason` and `at`.
-  The row never changes after its insert. Each task a replay or cancel changes
-  is a `queue_admin_action_tasks` row, written by the statement that changes the
-  task, single or bulk. An action's `affected` is its count of those rows, read
-  up to `count_cap` and shown as `N+` at the cap (§3.3). There is no foreign key
-  to the task. So the table grows by one row per task changed: a bulk cancel of
-  100,000 tasks writes 100,000 membership rows. Nothing prunes them, nor the
-  action rows; task retention and cleanup leave both.
+  The row never changes after its insert. A single replay or cancel names its
+  task in `task_id` and has `affected = 1`; it writes no membership row. A bulk
+  replay or cancel has no `task_id`, and each task it changes is a
+  `queue_admin_action_tasks` row, written by the statement that changes the
+  task; membership rows are bulk-only, and their `bulk` flag and composite
+  foreign key to the action's `(id, action, bulk)` prove it. A bulk action's
+  `affected` is its count of membership rows, read up to `count_cap` and shown
+  as `N+` at the cap (§3.3); a single action's is 1. There is no foreign key to
+  the task. So the membership table grows by one row per task a bulk action
+  changed: a bulk cancel of 100,000 tasks writes 100,000 membership rows.
+  Nothing prunes them, nor the action rows; task retention and cleanup leave
+  both.
 - **Why:** The task page must list every action that changed a task, and a bulk
   action must change a task at most once; both need the tasks it changed. That
   outweighs the old reason for one row per action (a 100,000-task bulk cancel
@@ -176,13 +185,24 @@ changed and why.
 - **Changed by review 09:** the row used to carry `task_id` (single actions) and
   a running `affected` count that each bulk batch updated
   ([Review decisions, entry 73](ReviewDecisions.md#73-admin-actions-record-the-tasks-they-changed-continue-resumes-an-action)).
+- **Changed by review 10:** a single replay or cancel names its task in
+  `queue_admin_actions.task_id`, has `affected = 1`, and writes no membership
+  row. Only a bulk action has membership rows. Their `bulk = true` discriminator
+  and composite foreign key prove that they belong to a bulk action; the shape
+  CHECK requires `task_id` on a single action and forbids it on bulk, pause and
+  resume actions. The task page unions the direct task id with bulk memberships
+  (`admin_audit::the_task_page_lists_single_and_bulk_actions`), and direct-SQL
+  imports of every valid shape remain readable
+  (`admin_audit::recent_actions_read_every_valid_imported_shape`)
+  ([Review decisions, entry 90](ReviewDecisions.md#90-a-single-action-names-its-task-membership-proves-bulk)).
 
 ### 1.7 `queue_tasks.admin_action_id` points at the last action
 
 - **Superseded by review 09:** `admin_action_id` is gone. The task page lists
-  every action with a `queue_admin_action_tasks` row for the task (§1.6),
-  through `queue_admin_action_tasks_task_idx`, newest first
-  (`admin_audit::task_actions_lists_bulk_and_single_actions`)
+  the action whose `task_id` names this task and every bulk action with a
+  `queue_admin_action_tasks` row for it (§1.6), through
+  `queue_admin_actions_task_idx` and `queue_admin_action_tasks_task_idx`, newest first
+  (`admin_audit::the_task_page_lists_single_and_bulk_actions`)
   ([Review decisions, entry 73](ReviewDecisions.md#73-admin-actions-record-the-tasks-they-changed-continue-resumes-an-action)).
   The rest of this entry is history.
 - **Source:** spec §5.1.3 (call); Ledger note (Task 2).
@@ -257,10 +277,11 @@ changed and why.
 
 - **Source:** spec §2 goal 8, §6.2 (user: configurable, basic or LDAP or other;
   call: the shape).
-- **Decision:** Authentication is any tower layer that inserts `Operator`. The
-  crate ships two: `auth::with_basic_auth` and `auth::with_trusted_header`.
-  Embedding applications can use their own (`admin/README.md` shows a
-  ten-line `axum::middleware::from_fn` layer).
+- **Decision:** Authentication is any tower layer that inserts an `Operator`
+  built by `Operator::new`, which rejects an empty or Unicode-whitespace-only
+  name. The crate ships two: `auth::with_basic_auth` and
+  `auth::with_trusted_header`. Embedding applications can use their own
+  (`admin/README.md` shows an `axum::middleware::from_fn` layer).
 - **Why:** Deployments differ: some use basic auth, others LDAP or single
   sign-on. One extension point covers all of them.
 - **Expected behaviour:** The operator recorded on every action is the name the
@@ -274,8 +295,14 @@ changed and why.
   `auth::hash_password` or `pg-task-admin hash-password` (default argon2
   parameters). An unknown user name is verified against a fixed dummy hash. The
   challenge is `Basic realm="pg_task_scheduler admin", charset="UTF-8"`.
-  `with_basic_auth` rejects any hash that is not argon2id; the standalone config
-  also rejects duplicate user names.
+  `with_basic_auth` verifies an empty password against every configured hash at
+  startup. A match or mismatch accepts the hash; any other error rejects it as
+  `AuthConfigError::InvalidHash`. This checks the argon2id tag, version,
+  parameters, salt and output, and costs one Argon2 computation per user. A
+  configured argon2id PHC string must include both the salt and the hash
+  output; a string missing either is rejected at load as
+  `AuthConfigError::InvalidHash`. The
+  standalone config also rejects duplicate user names.
 - **Why:** A leaked config does not reveal passwords, and argon2id makes
   guessing them expensive. Verifying unknown names keeps response time from
   revealing which names exist. argon2's verify compares its output in constant
@@ -284,8 +311,14 @@ changed and why.
   malformed header, other scheme or no header gets 401 with the challenge
   (`auth::basic_auth_accepts_valid_rejects_invalid`). A hash that isn't
   argon2id fails `with_basic_auth` validation, and the error names the user
-  but does not echo the hash (same test). Duplicate names fail the standalone
-  config's validation, also without echoing a hash
+  but does not echo the hash (same test). An argon2id PHC string with
+  unsupported version `v=99` also fails at load
+  (`auth::an_unsupported_argon2_version_fails_at_load`). An argon2id PHC string
+  missing its salt or its output also fails at load as
+  `AuthConfigError::InvalidHash`
+  (`auth::an_incomplete_argon2_hash_fails_at_load`,
+  `auth::a_hash_missing_only_its_output_fails_at_load`). Duplicate names fail
+  the standalone config's validation, also without echoing a hash
   (`pg-task-admin config::rejects_duplicate_users`).
 
 ### 2.5 At most one argon2 verify per CPU
@@ -311,9 +344,11 @@ changed and why.
   standalone deployments use such a proxy, and embedded ones their own layer.
 - **Why:** Those protocols are better served by existing proxies and the host's
   own sign-in than by a second implementation here.
-- **Expected behaviour:** A missing, empty or repeated header is 401; a repeated
-  header means the proxy appended to a client-supplied value instead of
-  overwriting it (`auth::trusted_header_sets_operator`). The setup is safe only
+- **Expected behaviour:** A missing, empty, Unicode-whitespace-only or repeated
+  header is 401 (`auth::trusted_header_sets_operator`,
+  `auth::a_whitespace_trusted_header_is_unauthorized`); a repeated header means
+  the proxy appended to a client-supplied value instead of overwriting it. The
+  setup is safe only
   when nothing but the proxy can reach the server and the proxy overwrites the
   header; `admin/README.md` states both.
 
@@ -335,17 +370,27 @@ changed and why.
   cross-site requests, so every unsafe request, `/api/*` included, passes:
   1. If `Sec-Fetch-Site` is present, allow `same-origin` and `none`; reject
      anything else.
-  2. Else if `Origin` is present, allow it only if it equals `http://` or
-     `https://` plus the request's `Host`, or equals `public_origin`.
-  3. Else allow (scripts and curl send neither header, and still authenticate).
+  2. Else if `Origin` is present, allow it only if it equals `public_origin`
+     exactly; without `public_origin`, reject.
+  3. Else reject. Scripts and curl must send `Sec-Fetch-Site: none` or
+     `Origin: <public_origin>`.
+  A selected header with repeated values or a comma-joined value is 403.
 - **Why:** Without it, a hostile page could post a cancel with the operator's
   credentials. Every state-changing method needs the check, and covering DELETE
-  (the cron API) costs nothing. Header-less scripts still pass rule 3.
+  (the cron API) costs nothing. Unknown origins and missing headers fail closed.
+  Browsers control `Sec-Fetch-Site` and `Origin`; this is browser CSRF
+  protection, not authentication. Authenticated non-browser clients may send
+  `Sec-Fetch-Site: none` or the exact `Origin` by design. An Origin-only client
+  therefore needs `public_origin` configured, even without a Host-rewriting
+  proxy. `public_origin` is a scheme plus valid host and optional port, with no
+  userinfo, trailing slash, path, query or fragment.
 - **Expected behaviour:** `Sec-Fetch-Site: cross-site` or `same-site` → 403;
-  `Origin: https://evil.example` → 403; `Origin: null` → 403; a matching
-  `Origin` → passes; no headers → passes; `Sec-Fetch-Site` wins over a matching
-  `Origin`; GET is never checked; behind a proxy that rewrites `Host`, an
-  `Origin` equal to `public_origin` passes (`auth::csrf_rejects_cross_site_post`,
+  `Origin: https://evil.example` → 403; `Origin: null` → 403; an `Origin` not
+  equal to `public_origin` → 403; no headers on POST or DELETE → 403; a matching
+  `Origin` → passes; `Sec-Fetch-Site: same-origin` or `none` → passes even
+  without `public_origin`; repeated or comma-joined selected headers → 403;
+  `Sec-Fetch-Site` wins over a matching `Origin`; GET,
+  HEAD and OPTIONS are never checked (`auth::csrf_requires_fetch_metadata_or_exact_public_origin`,
   `actions::cross_site_form_post_is_rejected`). The rejection body is
   `cross-site request rejected`. **Divergence:** the spec says "every POST";
   the shipped guard covers every unsafe method.
@@ -457,7 +502,7 @@ changed and why.
   The bulk confirm page shows its capped count as `N+` without separators. An
   admin action's `affected`, on the overview and the task page, is a capped
   count too (§1.6): with a cap of 1, a bulk action that changed 2 tasks reads
-  `1+` (`admin_audit::task_actions_lists_bulk_and_single_actions`).
+  `1+` (`admin_audit::the_task_page_lists_single_and_bulk_actions`).
 
 ### 3.4 Windowed done and dead counts, and the span they cover
 
@@ -551,8 +596,9 @@ changed and why.
 
 - **Source:** spec §3, §5.1.7 (call: exact set left to the builder).
 - **Decision:** `0003` adds `queue_tasks_failed_idx` and
-  `queue_tasks_failed_name_idx` (partial on `dead`/`cancelled`) and
-  `queue_admin_action_tasks_task_idx`. `queue_tasks_terminal_cleanup_idx`, created by
+  `queue_tasks_failed_name_idx` (partial on `dead`/`cancelled`),
+  `queue_admin_actions_task_idx` and `queue_admin_action_tasks_task_idx`.
+  `queue_tasks_terminal_cleanup_idx`, created by
   `0001`, includes `cancelled`. Nothing on queued or running rows, and nothing
   on `queue_task_attempts` (§3.12).
 - **Why:** Enqueue, claim and running→done must not maintain a new index.
@@ -932,8 +978,7 @@ changed and why.
 - **Source:** spec §5.4 (call).
 - **Decision:** `queue::replay` moves a `dead` or `cancelled` task to `queued`:
   `attempts = 0`, `due_at = statement_timestamp()`, `lock_token + 1`, `last_error` cleared,
-  one `replay` audit row and its membership row, then
-  `NOTIFY queue_available`. It locks the row `FOR UPDATE` (dead and cancelled
+  one `replay` audit row naming the task, then `NOTIFY queue_available`. It locks the row `FOR UPDATE` (dead and cancelled
   rows are not normally locked by anyone).
 - **Why:** Replay is the way back from a mistaken cancel as well as from a
   failure.
@@ -947,50 +992,77 @@ changed and why.
 
 - **Source:** spec §5.4 (user: by name; call: mechanics); Plan ruling
   (Task 2: `max_task_id` stored).
-- **Decision:** `cancel_matching` (queued and running) and `replay_matching`
-  (dead and cancelled) take a task name, an optional queue, and for replay an
-  `ErrorFilter` (`Any`, `Missing` or `Exact(text)`). Each call:
-  1. inserts one audit row with `max_task_id = max(id)` from `queue_tasks`, in
-     the same statement;
-  2. runs batches of 500 rows, each one statement and transaction:
+- **Decision:** `store::start_bulk` takes a `BulkAction`, a task name and
+  optional queue in a `BulkFilter`, and for replay an `ErrorFilter` (`Any`,
+  `Missing` or `Exact(text)`). It inserts one audit row and returns its id
+  without running a batch. `store::resume_bulk` then:
+  1. runs batches of 500 rows, each one statement and transaction:
      `id ≤ max_task_id`, not yet changed by this action,
      `FOR UPDATE SKIP LOCKED`, the same transition as the single action, and a
      membership row per changed task;
-  3. sends one `NOTIFY` after each non-empty replay batch;
-  4. stops when a batch is short (`BulkStop::ShortBatch`), or after a full
+  2. sends one `NOTIFY` after each non-empty replay batch;
+  3. stops when a batch is short (`BulkStop::ShortBatch`), or after a full
      batch once the budget (10 s) has passed (`BulkStop::BudgetSpent`), and
      returns which in `BulkOutcome::stopped`.
   The bulk cancel includes running tasks.
+
+  `start_bulk` records `max_task_id`: the highest task id visible to its
+  statement. Each batch, on the first run or a Continue, re-evaluates visibility
+  and eligibility. It changes tasks with `id <= max_task_id` that it can see and
+  that match the filter when it runs, each at most once per action. So a task
+  with an earlier id whose producer commits after the start can enter a later
+  batch. So can a task that starts matching after the start, such as one that
+  dies during a bulk replay. A bulk action authorizes "matching tasks up to this
+  id, as the sweep reaches them", not "the tasks eligible when I confirmed".
+  That would need the target ids stored at confirmation, which this crate does
+  not do.
+
+  Both store calls require an autocommit connection and return
+  `SchedulerError::Config` when diesel-async reports an open transaction. The
+  check sees only transactions opened through diesel-async's API
+  (`conn.transaction`, `begin_test_transaction`); a raw `BEGIN` goes undetected
+  and must not be used. Each batch therefore commits independently. If the
+  admin's first run fails, its error page says "Batches before the failure stay
+  applied. Continue resumes this action." and offers the same CSRF-protected
+  Continue form with the new action id; it does not start another action.
 - **Why:** The id bound makes a call finish even while producers keep enqueuing
   the name; storing it shows in the audit which tasks the action could cover.
-  Short batches never hold many locks or stall claims. Running tasks are
-  included because a running task that then fails would retry and slip back
-  into the queue (user accepted).
+  The start/run split exposes the durable id before any batch can fail. Short
+  batches never hold many locks or stall claims. Running tasks are included
+  because a running task that then fails would retry and slip back into the
+  queue (user accepted).
 - **Expected behaviour:** Cancel `a` with 3 queued (one claimed) and 2 `b`:
   `affected = 3`, every `a` cancelled and recorded, `b` untouched
   (`bulk::cancel_matching_cancels_queued_and_running_of_that_name_only`). Tasks
-  enqueued during the call are not touched; every row with this action has
-  `id ≤ max_task_id`
-  (`bulk::cancel_matching_ignores_tasks_enqueued_after_it_started`). With 1,200
+  allocated after the start have ids above its bound and are not touched
+  (`bulk::cancel_matching_ignores_tasks_enqueued_after_it_started`). A task with
+  an earlier id whose producer commits after the start is changed by the sweep
+  (`bulk::a_bulk_sweep_changes_a_task_committed_after_it_started`). With 1,200
   tasks and a zero budget: 500 per call with `BudgetSpent`, then a final short
   batch (`bulk::bulk_stops_at_budget_and_continues`). Replay with error `x`
   leaves the `y` rows dead (`bulk::replay_matching_filters_by_last_error`).
   `Exact("")`, `Missing` and `Exact("x")` each count and replay only their own
   task, and the audit row reads back the filter
-  (`bulk::error_filters_select_only_their_own_group`).
-  To stop new arrivals, pause the queue or fix the producer. An action changes
-  each task at most once: a replayed task that fails again, or that another
-  action cancels, is not replayed again by it
+  (`bulk::error_filters_select_only_their_own_group`). An action changes each
+  task at most once
   (`bulk::a_replayed_task_that_fails_again_is_not_replayed_by_the_same_action`,
   `bulk::a_task_cancelled_by_another_action_is_not_replayed_again`).
-  `store::resume_bulk` runs more batches of an action, with one audit row in
-  all (`bulk::resume_bulk_continues_the_same_action`).
+  `store::resume_bulk` runs more batches with one audit row in all
+  (`bulk::resume_bulk_continues_the_same_action`). A failed resume leaves the
+  same id resumable (`bulk::a_failed_resume_keeps_the_action_resumable`), both
+  calls refuse a caller transaction (`bulk::bulk_calls_refuse_a_caller_transaction`),
+  and the admin failure page offers a working Continue
+  (`actions::a_failed_bulk_run_offers_continue`).
 - **Changed by review 01:** the outcome was a `more_remain` boolean
   ([Review decisions, entry 12](ReviewDecisions.md#12-a-bulk-result-says-why-it-stopped)).
 - **Changed by review 09:** each batch used to add to the audit row's
   `affected`, a replay batch took only tasks with `completed_at` before the
   action began, and calling again after a spent budget started a new action
   ([Review decisions, entry 73](ReviewDecisions.md#73-admin-actions-record-the-tasks-they-changed-continue-resumes-an-action)).
+- **Changed by review 10:** the rolling-sweep contract is explicit, and start
+  and run are separate calls
+  ([Review decisions, entries 85](ReviewDecisions.md#85-a-bulk-action-is-a-rolling-sweep-below-the-highest-visible-id)
+  and [86](ReviewDecisions.md#86-bulk-actions-start-then-run)).
 
 ### 5.12 Concurrent and double-submitted bulk actions split the work
 
@@ -1170,17 +1242,28 @@ changed and why.
 
 ### 6.7 Lifecycle: write, refresh, `stopping`, delete, prune
 
-- **Source:** spec §5.2 (call).
+- **Source:** spec §5.2 (call); review 10 finding 7.
 - **Decision:** The worker upserts its row at start and every
-  `registry_interval`. When shutdown begins it writes `stopping` once and stops
-  refreshing; after the drain it deletes the row. Each periodic write is
-  followed by deleting rows, of any worker, not written for 24 h.
+  `registry_interval`. The transaction's first statement writes the worker and
+  its mandatory `queue_worker_statuses` row through a CTE. Label, error and
+  queue-finish rows are upserted while present and deleted when no longer
+  reported. When shutdown begins the worker writes `stopping` once and stops
+  refreshing; after the drain it deletes the worker. Each periodic write is
+  followed by deleting workers, of any id, not written for 24 h. Every registry
+  relation cascades from `queue_workers`, so either removal deletes all its
+  status, label, error, queue, finish and task-name rows.
 - **Why:** A clean shutdown leaves no row; a killed worker's row turns lost and
-  is eventually removed by anyone.
+  is eventually removed by anyone. The reverse status key rejects partial SQL
+  imports, and independent optional relations do not retain stale observations.
 - **Expected behaviour:** During a drain the row reads `stopping` within 1 s of
   the shutdown signal; after `run_until_shutdown` returns it is gone
   (`registry::worker_row_stopping_during_drain_then_removed`). A row last seen
-  25 h ago is pruned (`registry::lost_and_pruned_workers`).
+  25 h ago is pruned (`registry::lost_and_pruned_workers`). A worker without a
+  status, or a status-only delete, is rejected
+  (`registry::a_worker_without_a_status_is_rejected`,
+  `registry::deleting_a_status_alone_is_rejected`). Pruning leaves no child rows
+  (`registry::pruning_a_worker_removes_its_rows`), and clearing a label, error
+  or finish removes its row (`registry::upsert_clears_label_and_error_rows`).
 - **Changed by review 09:** the registry task prunes after each periodic write;
   maintenance used to prune before reaping, so a lock on `queue_workers`
   delayed lease recovery
@@ -1578,11 +1661,9 @@ The entries below are history.
 
 Found in review and deliberately left; none affects correctness of the queue.
 
-- A trusted header made only of whitespace is accepted as the operator name.
 - `public_origin` must match the browser's `Origin` exactly (no trailing slash,
-  same case). The CSRF check reads only the `Host` header, not HTTP/2's
-  `:authority`, so over HTTP/2 a POST with `Origin` and no `Sec-Fetch-Site`
-  passes only through `public_origin` (it fails closed).
+  same case). A selected `Sec-Fetch-Site` or `Origin` header with repeated
+  values or a comma-joined value is rejected.
 - A `statement_timeout` under 1 ms becomes `0`, which means no limit.
 - Unknown basic-auth users are verified against a dummy hash with default
   argon2 parameters; a real user hashed with other parameters takes a different

@@ -10,7 +10,6 @@ use common::TestDb;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::pooled_connection::deadpool::Pool;
-use pg_task_scheduler::AttemptOutcome;
 use pg_task_scheduler::AttemptState;
 use pg_task_scheduler::EnqueueOptions;
 use pg_task_scheduler::Scheduler;
@@ -62,7 +61,7 @@ async fn task_of(db: &TestDb, id: TaskId) -> TaskView {
     store::task(&mut conn, id).await.unwrap().unwrap()
 }
 
-async fn outcomes(db: &TestDb, id: TaskId) -> Vec<Option<AttemptOutcome>> {
+async fn outcomes(db: &TestDb, id: TaskId) -> Vec<Option<&'static str>> {
     let mut conn = db.pool.get().await.unwrap();
     store::attempts(&mut conn, id)
         .await
@@ -217,10 +216,7 @@ async fn panicking_handler_is_not_finalized_and_is_recoverable() {
     assert_eq!(task.last_error.as_deref(), Some("worker lease expired"));
     let mut conn = db.pool.get().await.unwrap();
     let attempts = store::attempts(&mut conn, id).await.unwrap();
-    assert_eq!(
-        common::outcome(&attempts[0]),
-        Some(AttemptOutcome::LeaseExpired)
-    );
+    assert_eq!(common::outcome(&attempts[0]), Some("lease_expired"));
     drop(conn);
 
     cancel.cancel();
@@ -263,7 +259,7 @@ async fn shutdown_cancels_handlers_and_interrupted_task_is_released() {
     let task = task_of(&db, id).await;
     assert_eq!(task.state, TaskState::Queued);
     assert_eq!(task.attempts, 0, "the interrupted attempt must not count");
-    assert_eq!(outcomes(&db, id).await, [Some(AttemptOutcome::Released)]);
+    assert_eq!(outcomes(&db, id).await, [Some("released")]);
     db.cleanup().await;
 }
 
@@ -298,7 +294,7 @@ async fn handler_still_running_at_shutdown_timeout_is_released() {
     let task = task_of(&db, id).await;
     assert_eq!(task.state.status(), TaskStatus::Queued);
     assert_eq!(task.attempts, 0, "the dropped attempt must not count");
-    assert_eq!(outcomes(&db, id).await, [Some(AttemptOutcome::Released)]);
+    assert_eq!(outcomes(&db, id).await, [Some("released")]);
     db.cleanup().await;
 }
 
@@ -330,7 +326,7 @@ async fn handler_finishing_during_drain_is_completed() {
     handle.await.unwrap();
 
     assert_eq!(task_of(&db, id).await.state.status(), TaskStatus::Done);
-    assert_eq!(outcomes(&db, id).await, [Some(AttemptOutcome::Done)]);
+    assert_eq!(outcomes(&db, id).await, [Some("done")]);
     db.cleanup().await;
 }
 

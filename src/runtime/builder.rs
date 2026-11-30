@@ -40,6 +40,7 @@ pub(crate) struct Config {
     pub retention: Retention,
     pub shutdown_timeout: Duration,
     pub registry_interval: Duration,
+    pub stall_timeout: Duration,
     /// Shown in the worker registry; the worker id stands in when `None`.
     pub label: Option<String>,
 }
@@ -97,6 +98,10 @@ impl<P: SchedulerPool> SchedulerBuilder<P> {
         /// Period of the worker's registry row refresh; the row reads as lost after 3 × this
         /// (default 15 s).
         registry_interval: Duration;
+        /// Longest one background database wait may take before it counts as failed: a pool
+        /// acquire, or a lock wait, statement or idle gap in one of the runtime's transactions
+        /// (default 30 s).
+        stall_timeout: Duration;
     }
 
     /// Lease granted by each claim and heartbeat, in PostgreSQL time; from 1 microsecond to
@@ -190,6 +195,7 @@ impl<P: SchedulerPool> SchedulerBuilder<P> {
             c.crash_retry_delay,
             c.shutdown_timeout,
             c.registry_interval,
+            c.stall_timeout,
         ];
         c.retention.check()?;
         let invalid = if self.registry.is_empty() {
@@ -201,11 +207,14 @@ impl<P: SchedulerPool> SchedulerBuilder<P> {
             c.max_poll_interval,
             c.reaper_interval,
             c.registry_interval,
+            c.stall_timeout,
         ]
         .iter()
         .any(|d| d.as_micros() == 0)
         {
-            Some("heartbeat, poll, reaper and registry intervals must be at least 1 microsecond")
+            Some(
+                "heartbeat, poll, reaper and registry intervals and stall_timeout must be at least 1 microsecond",
+            )
         } else if c
             .queues
             .iter()
@@ -267,6 +276,7 @@ impl<P: SchedulerPool> Scheduler<P> {
                 retention: Retention::default(),
                 shutdown_timeout: Duration::from_secs(25),
                 registry_interval: Duration::from_secs(15),
+                stall_timeout: Duration::from_secs(30),
                 label: std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()),
             },
         }
@@ -434,7 +444,7 @@ mod tests {
         // Each setting, with any companion value its other rules need. heartbeat_interval is
         // absent: at most lease / 3, it can never reach the cap without the lease passing it.
         type Set = fn(SchedulerBuilder<FakePool>, Duration) -> SchedulerBuilder<FakePool>;
-        let settings: [Set; 12] = [
+        let settings: [Set; 13] = [
             |b, d| b.lease_duration(d),
             |b, d| b.max_poll_interval(d),
             |b, d| b.base_retry_delay(d).max_retry_delay(d),
@@ -444,6 +454,7 @@ mod tests {
             |b, d| b.crash_retry_delay(d),
             |b, d| b.shutdown_timeout(d),
             |b, d| b.registry_interval(d),
+            |b, d| b.stall_timeout(d),
             |b, d| {
                 b.retention(Retention {
                     done: d,
@@ -479,6 +490,17 @@ mod tests {
         assert!(rejected(builder().heartbeat_interval(Duration::ZERO)));
         assert!(rejected(builder().max_poll_interval(Duration::ZERO)));
         assert!(rejected(builder().reaper_interval(Duration::ZERO)));
+    }
+
+    #[test]
+    fn build_rejects_zero_stall_timeout() {
+        assert!(rejected(builder().stall_timeout(Duration::ZERO)));
+        assert!(
+            builder()
+                .stall_timeout(Duration::from_micros(1))
+                .build()
+                .is_ok()
+        );
     }
 
     #[test]

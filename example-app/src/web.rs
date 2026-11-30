@@ -39,6 +39,7 @@ use uuid::Uuid;
 use crate::Pool;
 use crate::panel::Panel;
 use crate::panel::{self};
+use crate::tasks::AmountCents;
 use crate::tasks::BulkImport;
 use crate::tasks::BulkImportArgs;
 use crate::tasks::Digest;
@@ -222,7 +223,7 @@ async fn enqueue_orders(pool: &Pool) -> Result<Flash, BoxError> {
         for _ in 0..5 {
             let key = TaskKey::try_from(format!("order:{}", Uuid::new_v4()))?;
             let args = OrderArgs {
-                amount_cents: random_between(500, 5000) as i32,
+                amount_cents: AmountCents::try_from(i32::try_from(random_between(500, 5000))?)?,
             };
             enqueue::<PlaceOrder>(c, key, args, EnqueueOptions::immediate()).await?;
         }

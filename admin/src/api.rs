@@ -218,7 +218,7 @@ struct ReplayRequest {
 
 async fn replay_task<P: SchedulerPool>(
     State(s): State<AppState<P>>,
-    Operator(operator): Operator,
+    operator: Operator,
     Path(id): Path<i64>,
     Json(req): Json<ReplayRequest>,
 ) -> Result<StatusCode, ApiError> {
@@ -228,7 +228,7 @@ async fn replay_task<P: SchedulerPool>(
         r => r,
     };
     let mut c = acquire(&s.pool).await?;
-    if queue::replay(&mut c, TaskId(id), &operator, reason)
+    if queue::replay(&mut c, TaskId(id), operator.as_str(), reason)
         .await
         .map_err(error)?
     {

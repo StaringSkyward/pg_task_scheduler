@@ -48,17 +48,31 @@ async fn overview_counts_per_queue() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, queue, due_at) VALUES \
-           ('d1', 'a', 'default', now() - interval '10 minutes'), \
-           ('d2', 'a', 'default', now() - interval '1 minute'), \
-           ('d3', 'a', 'default', now()), \
-           ('f1', 'a', 'default', now() + interval '1 hour'), \
-           ('b1', 'a', 'bulk', now()); \
-         INSERT INTO queue_tasks (task_key, task_name, queue, status, attempts, locked_by, locked_until) \
-           VALUES ('r1', 'a', 'default', 'running', 1, 'w', now() + interval '1 minute'); \
-         INSERT INTO queue_tasks (task_key, task_name, queue, status, completed_at) VALUES \
-           ('x1', 'a', 'default', 'done', now()), ('x2', 'a', 'default', 'done', now()), \
-           ('y1', 'a', 'default', 'dead', now())",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue, due_at) VALUES \
+             ('d1', 'a', 'default', now() - interval '10 minutes'), \
+             ('d2', 'a', 'default', now() - interval '1 minute'), \
+             ('d3', 'a', 'default', now()), \
+             ('f1', 'a', 'default', now() + interval '1 hour'), \
+             ('b1', 'a', 'bulk', now())",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue, status, attempts, locked_by, locked_until) \
+             VALUES ('r1', 'a', 'default', 'running', 1, 'w', now() + interval '1 minute')",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue, status, completed_at) VALUES \
+             ('x1', 'a', 'default', 'done', now()), ('x2', 'a', 'default', 'done', now()), \
+             ('y1', 'a', 'default', 'dead', now())",
+        ),
     )
     .await;
     let o = overview(&db, &OverviewParams::default()).await;
@@ -87,11 +101,19 @@ async fn overview_caps_counts() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, due_at) \
-           SELECT 'd' || g, 'a', now() FROM generate_series(1, 8) g; \
-         INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
-           SELECT 'x' || g, 'a', 'done', now() - g * interval '1 minute' \
-           FROM generate_series(1, 8) g",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, due_at) \
+             SELECT 'd' || g, 'a', now() FROM generate_series(1, 8) g",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+             SELECT 'x' || g, 'a', 'done', now() - g * interval '1 minute' \
+             FROM generate_series(1, 8) g",
+        ),
     )
     .await;
     let p = OverviewParams {
@@ -111,8 +133,16 @@ async fn overview_groups_failures() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at, last_error) \
-           VALUES ('k1', 'send', 'dead', now(), 'smtp refused'); \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+             VALUES ('k1', 'send', 'dead', now())",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO queue_task_errors (task_id, last_error) \
+         SELECT id, 'smtp refused' FROM queue_tasks WHERE task_key = 'k1'; \
          INSERT INTO queue_task_attempts \
            (task_id, attempt_no, lock_token, worker_id, finished_at, outcome, error) \
            SELECT id, 1, 1, 'w', now(), 'retry', 'smtp refused' FROM queue_tasks; \
@@ -132,17 +162,26 @@ async fn overview_groups_failures() {
     db.cleanup().await;
 }
 
-/// A NULL error and an empty one are different groups, for dead tasks and failed attempts.
+/// NULL and empty task errors are different groups; only the empty error can group a failed attempt.
 #[tokio::test]
 async fn null_and_empty_errors_are_separate_groups() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at, last_error) \
-           VALUES ('empty', 'send', 'dead', now(), ''), ('null', 'send', 'dead', now(), NULL); \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+             VALUES ('empty', 'send', 'dead', now()), ('null', 'send', 'dead', now())",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO queue_task_errors (task_id, last_error) \
+         SELECT id, '' FROM queue_tasks WHERE task_key = 'empty'; \
          INSERT INTO queue_task_attempts \
            (task_id, attempt_no, lock_token, worker_id, finished_at, outcome, error) \
-           SELECT id, 1, 1, 'w', now(), 'retry', last_error FROM queue_tasks",
+           SELECT t.id, 1, 1, 'w', now(), 'retry', e.last_error FROM queue_tasks t \
+           JOIN queue_task_errors e ON e.task_id = t.id",
     )
     .await;
     let o = overview(&db, &OverviewParams::default()).await;
@@ -161,8 +200,8 @@ async fn null_and_empty_errors_are_separate_groups() {
     assert_eq!(
         groups,
         [
-            ("send", None, c(1, false), c(1, false)),
             ("send", Some(""), c(1, false), c(1, false)),
+            ("send", None, c(1, false), c(0, false)),
         ]
     );
     db.cleanup().await;
@@ -176,9 +215,15 @@ async fn overview_caps_failed_attempts() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
-           VALUES ('k1', 'send', 'done', now()); \
-         INSERT INTO queue_task_attempts \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+             VALUES ('k1', 'send', 'done', now())",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO queue_task_attempts \
            (task_id, attempt_no, lock_token, worker_id, started_at, finished_at, outcome, error) \
            SELECT (SELECT id FROM queue_tasks), g, g, 'w', now() - g * interval '1 minute', \
                   now() - g * interval '1 minute', \
@@ -237,8 +282,16 @@ async fn overview_finds_unhandled_due_names() {
     drop(conn);
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name) VALUES ('1', 'a'), ('2', 'b'); \
-         INSERT INTO queue_tasks (task_key, task_name, queue) VALUES ('3', 'z', 'orphan')",
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name) VALUES ('1', 'a'), ('2', 'b')",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue) VALUES ('3', 'z', 'orphan')",
+        ),
     )
     .await;
     let o = overview(&db, &OverviewParams::default()).await;
@@ -282,9 +335,11 @@ async fn overview_queue_set_covers_every_queued_queue() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name, queue, priority) \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue, priority) \
          SELECT q || g, 'a', q, g FROM unnest(array['b-q', 'a-q', 'd-q', 'c-q']) q, \
                 generate_series(1, 4) g",
+        ),
     )
     .await;
     let o = overview(&db, &OverviewParams::default()).await;

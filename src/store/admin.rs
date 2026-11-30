@@ -7,9 +7,11 @@ use std::time::Duration;
 use chrono::DateTime;
 use chrono::Utc;
 use diesel::sql_types;
+use diesel_async::AnsiTransactionManager;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
+use diesel_async::TransactionManager;
 
 use crate::error::SchedulerError;
 use crate::ids::QueueName;
@@ -17,7 +19,9 @@ use crate::ids::TaskId;
 use crate::ids::TaskName;
 use crate::models::ParseEnumError;
 use crate::models::text_enum;
+use crate::queue::REPLAY_TIMEOUT;
 use crate::store::Count;
+use crate::store::bounds::set_timeouts;
 
 /// What an operator did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +62,12 @@ pub enum ErrorFilter {
 }
 
 impl ErrorFilter {
-    /// The stored mode and the text the statements bind: `($m = 'any' OR ($m = 'missing' AND
-    /// last_error IS NULL) OR ($m = 'exact' AND last_error = $v))`.
+    /// Stored vocabulary for schema checks; not API.
+    #[doc(hidden)]
+    pub const STORED: &'static [&'static str] = &["any", "missing", "exact"];
+
+    /// The stored mode and the text the statements bind; the statements probe
+    /// `queue_task_errors` for `Missing` and `Exact`.
     pub(crate) fn binds(&self) -> (&'static str, Option<&str>) {
         match self {
             Self::Any => ("any", None),
@@ -131,8 +139,8 @@ pub struct AdminAction {
     pub id: i64,
     /// What was done, and to what.
     pub target: AdminActionTarget,
-    /// Tasks it changed (its `queue_admin_action_tasks` rows), counted up to the reader's
-    /// count cap.
+    /// Tasks it changed: 1 for a single action; a bulk action's membership rows, counted up to
+    /// the reader's count cap.
     pub affected: Count,
     /// Who did it, as the caller passed it.
     pub operator: String,
@@ -277,15 +285,14 @@ impl TryFrom<ActionRow> for AdminAction {
     }
 }
 
-// Binds: $1 count cap. `affected` counts the action's membership rows, reading at most the cap
-// (capped when it reaches it, the admin UI's convention). A single action's task is its one
-// membership row; were there two, the scalar subquery fails rather than pick one.
+// Binds: $1 count cap. A bulk action's `affected` counts its membership rows, reading at most
+// the cap (capped when it reaches it, the admin UI's convention). A single action affects one.
 const SELECT_ACTIONS: &str = "\
-    SELECT a.id, a.action, \
-           (SELECT m.task_id FROM queue_admin_action_tasks m \
-            WHERE m.action_id = a.id AND a.max_task_id IS NULL) AS task_id, \
+    SELECT a.id, a.action, a.task_id, \
            a.task_name, a.queue, a.error_filter, a.last_error_filter, a.max_task_id, \
-           c.n AS affected, c.n >= $1 AS capped, a.operator, a.reason, a.at \
+           CASE WHEN a.task_id IS NULL THEN c.n ELSE 1 END AS affected, \
+           CASE WHEN a.task_id IS NULL THEN c.n >= $1 ELSE false END AS capped, \
+           a.operator, a.reason, a.at \
     FROM queue_admin_actions a CROSS JOIN LATERAL (SELECT count(*) AS n FROM \
         (SELECT 1 FROM queue_admin_action_tasks m WHERE m.action_id = a.id LIMIT $1) s) c";
 
@@ -336,9 +343,11 @@ pub async fn task_actions(
 ) -> Result<Vec<AdminAction>, SchedulerError> {
     rows(
         diesel::sql_query(format!(
-            "{SELECT_ACTIONS} WHERE a.id IN \
-             (SELECT action_id FROM queue_admin_action_tasks WHERE task_id = $2) \
-             ORDER BY a.id DESC"
+            "{SELECT_ACTIONS} WHERE a.id IN (\
+                 SELECT id FROM queue_admin_actions WHERE task_id = $2 \
+                 UNION ALL \
+                 SELECT action_id FROM queue_admin_action_tasks WHERE task_id = $2\
+             ) ORDER BY a.id DESC"
         ))
         .bind::<sql_types::BigInt, _>(i64::from(count_cap.get()))
         .bind::<sql_types::BigInt, _>(task_id)
@@ -363,8 +372,8 @@ pub enum CancelOutcome {
     Busy,
 }
 
-// One statement, never waiting on a row lock (SKIP LOCKED): the audit row, its membership row
-// and the transition commit together. `busy` reads the statement's snapshot without a lock:
+// One statement, never waiting on a row lock (SKIP LOCKED): the audit row names its task and
+// commits with the transition. `busy` reads the statement's snapshot without a lock:
 // queued or running there means the row was skipped (or changed after the snapshot), so the
 // caller retries.
 // The attempt is closed by upsert, not UPDATE: a claim that committed after this statement's
@@ -376,8 +385,8 @@ const CANCEL: &str = r#"
         WHERE id = $1 AND status IN ('queued', 'running')
         FOR UPDATE SKIP LOCKED
     ), act AS (
-        INSERT INTO queue_admin_actions (action, task_name, queue, operator, reason)
-        SELECT 'cancel', task_name, queue, $2, $3 FROM target
+        INSERT INTO queue_admin_actions (action, task_id, task_name, queue, operator, reason)
+        SELECT 'cancel', id, task_name, queue, $2, $3 FROM target
         RETURNING id
     ), closed AS (
         INSERT INTO queue_task_attempts
@@ -395,9 +404,6 @@ const CANCEL: &str = r#"
         FROM target
         WHERE t.id = target.id
         RETURNING t.id
-    ), member AS (
-        INSERT INTO queue_admin_action_tasks (action_id, action, task_id)
-        SELECT act.id, 'cancel', cancelled.id FROM act, cancelled
     )
     SELECT EXISTS (SELECT 1 FROM cancelled) AS cancelled,
            EXISTS (SELECT 1 FROM queue_tasks WHERE id = $1 AND status IN ('queued', 'running'))
@@ -469,8 +475,6 @@ pub enum BulkStop {
 /// What one bulk call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BulkOutcome {
-    /// The `queue_admin_actions` row recording the action.
-    pub action_id: i64,
     /// Tasks this call changed, exactly.
     pub affected: i64,
     /// Why the call stopped.
@@ -489,6 +493,14 @@ struct NewAction {
 struct N {
     #[diesel(sql_type = sql_types::BigInt)]
     n: i64,
+}
+
+#[derive(diesel::QueryableByName)]
+struct ReplayBatch {
+    #[diesel(sql_type = sql_types::BigInt)]
+    n: i64,
+    #[diesel(sql_type = sql_types::Array<sql_types::BigInt>)]
+    ids: Vec<i64>,
 }
 
 // Binds: $1 task_name, $2 queue (NULL = any), $3 max_task_id, $4 action id, $5 batch size.
@@ -539,43 +551,101 @@ pub const CANCEL_BATCH: &str = r#"
 "#;
 
 // Binds: $1 task_name, $2 queue, $3 error mode and $4 its text (`ErrorFilter::binds`),
-// $5 max_task_id, $6 action id, $7 batch size. Mirrors `queue::REPLAY`'s column updates. As in `CANCEL_BATCH`, the changed
-// tasks become the action's membership rows and the anti-join skips the ones it already changed,
-// so a replayed task that fails or is cancelled again is not replayed twice by one action.
+// $5 max_task_id, $6 action id, $7 batch size. Locks up to a batch of candidates only. Its
+// error and membership checks can predate commits made after its snapshot, so
+// `REPLAY_BATCH_APPLY` rechecks them in a later statement whose READ COMMITTED snapshot does.
+// Exact's OFFSET 0 blocks a hashed subplan so its error lookup uses queue_task_errors_pkey.
 #[doc(hidden)]
 pub const REPLAY_BATCH: &str = r#"
     WITH target AS (
-        SELECT id FROM queue_tasks
+        SELECT id FROM queue_tasks t
         WHERE id <= $5 AND task_name = $1 AND ($2::text IS NULL OR queue = $2)
           AND status IN ('dead', 'cancelled')
-          AND ($3::text = 'any' OR ($3 = 'missing' AND last_error IS NULL)
-               OR ($3 = 'exact' AND last_error = $4))
+          AND ($3::text = 'any' OR ($3 = 'missing' AND NOT EXISTS (
+                   SELECT 1 FROM queue_task_errors e WHERE e.task_id = t.id))
+               OR ($3 = 'exact' AND EXISTS (
+                   SELECT 1 FROM queue_task_errors e WHERE e.task_id = t.id AND e.last_error = $4
+                   OFFSET 0)))
           AND NOT EXISTS (SELECT 1 FROM queue_admin_action_tasks m
-                          WHERE m.action_id = $6 AND m.task_id = queue_tasks.id)
+                          WHERE m.action_id = $6 AND m.task_id = t.id)
         LIMIT $7
         FOR UPDATE SKIP LOCKED
+    )
+    SELECT count(*) AS n, coalesce(array_agg(id), '{}'::bigint[]) AS ids FROM target
+"#;
+
+// Binds: $1 locked ids (`REPLAY_BATCH`), $2 error mode, $3 its text, $4 action id. Rechecks the
+// status, error filter and action membership in this statement's snapshot, then mirrors
+// `queue::REPLAY`'s column updates. The changed tasks become the action's membership rows,
+// their errors go, and each wakes a worker. As in `CANCEL_BATCH`, the anti-join skips the ones
+// the action already changed, so a replayed task that fails or is cancelled again is not
+// replayed twice by one action.
+#[doc(hidden)]
+pub const REPLAY_BATCH_APPLY: &str = r#"
+    WITH target AS (
+        SELECT id FROM queue_tasks t
+        WHERE id = ANY($1)
+          AND status IN ('dead', 'cancelled')
+          AND ($2::text = 'any' OR ($2 = 'missing' AND NOT EXISTS (
+                   SELECT 1 FROM queue_task_errors e WHERE e.task_id = t.id))
+               OR ($2 = 'exact' AND EXISTS (
+                   SELECT 1 FROM queue_task_errors e WHERE e.task_id = t.id AND e.last_error = $3
+                   OFFSET 0)))
+          AND NOT EXISTS (SELECT 1 FROM queue_admin_action_tasks m
+                          WHERE m.action_id = $4 AND m.task_id = t.id)
     ), replayed AS (
         UPDATE queue_tasks t
         SET status = 'queued', attempts = 0, due_at = statement_timestamp(), locked_by = NULL,
-            lock_token = lock_token + 1, locked_until = NULL, last_error = NULL,
+            lock_token = lock_token + 1, locked_until = NULL,
             completed_at = NULL, updated_at = statement_timestamp()
         FROM target
         WHERE t.id = target.id
         RETURNING t.id
     ), member AS (
         INSERT INTO queue_admin_action_tasks (action_id, action, task_id)
-        SELECT $6, 'replay', id FROM replayed
+        SELECT $4, 'replay', id FROM replayed
+    ), cleared AS (
+        DELETE FROM queue_task_errors e USING replayed r WHERE e.task_id = r.id
     )
-    SELECT count(*) AS n FROM (SELECT pg_notify('queue_available', '') FROM replayed) notified
+    SELECT count(*) AS n FROM (SELECT id, pg_notify('queue_available', '') FROM replayed) notified
 "#;
 
-async fn start_action(
+fn require_autocommit(conn: &mut AsyncPgConnection) -> Result<(), SchedulerError> {
+    if AnsiTransactionManager::transaction_manager_status_mut(conn)
+        .transaction_depth()?
+        .is_some()
+    {
+        return Err(SchedulerError::Config(
+            "bulk actions require an autocommit connection".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Record a bulk action and return its id, without running a batch.
+///
+/// `start_bulk` records `max_task_id`: the highest task id visible to its statement. Each batch,
+/// on the first run or a Continue, re-evaluates visibility and eligibility. It changes tasks with
+/// `id <= max_task_id` that it can see and that match the filter when it runs, each at most once
+/// per action. So a task with an earlier id whose producer commits after the start can enter a
+/// later batch. So can a task that starts matching after the start, such as one that dies during a
+/// bulk replay. A bulk action authorizes "matching tasks up to this id, as the sweep reaches them",
+/// not "the tasks eligible when I confirmed". That would need the target ids stored at confirmation,
+/// which this crate does not do.
+///
+/// This call and [`resume_bulk`] require an autocommit connection: each batch must commit on its
+/// own for the id to stay a valid handle. They return [`SchedulerError::Config`] when diesel-async
+/// reports an open transaction. The check sees only transactions opened through diesel-async's API
+/// (`conn.transaction`, `begin_test_transaction`); a `BEGIN` sent as raw SQL goes undetected, and
+/// the caller must not use one.
+pub async fn start_bulk(
     conn: &mut AsyncPgConnection,
     action: &BulkAction,
     filter: &BulkFilter,
     operator: &str,
     reason: &str,
-) -> Result<NewAction, SchedulerError> {
+) -> Result<i64, SchedulerError> {
+    require_autocommit(conn)?;
     let (kind, (mode, text)) = match action {
         BulkAction::Replay { error } => {
             let (mode, text) = error.binds();
@@ -583,7 +653,7 @@ async fn start_action(
         }
         BulkAction::Cancel => (AdminActionKind::Cancel, (None, None)),
     };
-    Ok(diesel::sql_query(
+    let act = diesel::sql_query(
         "INSERT INTO queue_admin_actions (action, task_name, queue, error_filter, \
              last_error_filter, max_task_id, operator, reason) \
          SELECT $1, $2, $3, $4, $5, coalesce(max(id), 0), $6, $7 FROM queue_tasks \
@@ -597,7 +667,8 @@ async fn start_action(
     .bind::<sql_types::Text, _>(operator)
     .bind::<sql_types::Text, _>(reason)
     .get_result::<NewAction>(conn)
-    .await?)
+    .await?;
+    Ok(act.id)
 }
 
 /// Batches of the action `act` until one comes back short, or `budget` is spent after a full
@@ -612,22 +683,44 @@ async fn run_batches(
     let started = tokio::time::Instant::now();
     let mut affected = 0;
     loop {
-        let batch = match action {
+        // `locked` is the batch the lock statement took; `n` is what the apply replayed after
+        // rechecking, which can be fewer. The batch ends short when the lock came back short.
+        let (n, locked) = match action {
             BulkAction::Replay { error } => {
                 let (mode, text) = error.binds();
-                diesel::sql_query(REPLAY_BATCH)
-                    .bind::<sql_types::Text, _>(&filter.task_name)
-                    .bind::<sql_types::Nullable<sql_types::Text>, _>(&filter.queue)
-                    .bind::<sql_types::Text, _>(mode)
-                    .bind::<sql_types::Nullable<sql_types::Text>, _>(text)
-                    .bind::<sql_types::BigInt, _>(act.max_task_id)
-                    .bind::<sql_types::BigInt, _>(act.id)
-                    .bind::<sql_types::BigInt, _>(BULK_BATCH)
-                    .get_result::<N>(conn)
+                // The lock statement's snapshot can predate failures that commit while it
+                // scans, so the apply statement rechecks in a later snapshot. READ COMMITTED
+                // guarantees it is a fresh one even if the session default is REPEATABLE READ.
+                conn.build_transaction()
+                    .read_committed()
+                    .run::<(i64, i64), SchedulerError, _>(async |conn| {
+                        set_timeouts(conn, REPLAY_TIMEOUT).await?;
+                        let locked = diesel::sql_query(REPLAY_BATCH)
+                            .bind::<sql_types::Text, _>(&filter.task_name)
+                            .bind::<sql_types::Nullable<sql_types::Text>, _>(&filter.queue)
+                            .bind::<sql_types::Text, _>(mode)
+                            .bind::<sql_types::Nullable<sql_types::Text>, _>(text)
+                            .bind::<sql_types::BigInt, _>(act.max_task_id)
+                            .bind::<sql_types::BigInt, _>(act.id)
+                            .bind::<sql_types::BigInt, _>(BULK_BATCH)
+                            .get_result::<ReplayBatch>(conn)
+                            .await?;
+                        if locked.ids.is_empty() {
+                            return Ok((0, locked.n));
+                        }
+                        let applied = diesel::sql_query(REPLAY_BATCH_APPLY)
+                            .bind::<sql_types::Array<sql_types::BigInt>, _>(&locked.ids)
+                            .bind::<sql_types::Text, _>(mode)
+                            .bind::<sql_types::Nullable<sql_types::Text>, _>(text)
+                            .bind::<sql_types::BigInt, _>(act.id)
+                            .get_result::<N>(conn)
+                            .await?;
+                        Ok((applied.n, locked.n))
+                    })
                     .await?
             }
             BulkAction::Cancel => {
-                diesel::sql_query(CANCEL_BATCH)
+                let n = diesel::sql_query(CANCEL_BATCH)
                     .bind::<sql_types::Text, _>(&filter.task_name)
                     .bind::<sql_types::Nullable<sql_types::Text>, _>(&filter.queue)
                     .bind::<sql_types::BigInt, _>(act.max_task_id)
@@ -635,71 +728,46 @@ async fn run_batches(
                     .bind::<sql_types::BigInt, _>(BULK_BATCH)
                     .get_result::<N>(conn)
                     .await?
+                    .n;
+                (n, n)
             }
         };
-        affected += batch.n;
-        let stopped = if batch.n < BULK_BATCH {
+        affected += n;
+        let stopped = if locked < BULK_BATCH {
             BulkStop::ShortBatch
         } else if started.elapsed() >= budget {
             BulkStop::BudgetSpent
         } else {
             continue;
         };
-        return Ok(BulkOutcome {
-            action_id: act.id,
-            affected,
-            stopped,
-        });
+        return Ok(BulkOutcome { affected, stopped });
     }
 }
 
-/// Cancel queued and running tasks of `filter`, in batches of [`BULK_BATCH`], for at most
-/// `budget` (checked after each full batch). Only tasks that existed when it started are
-/// touched, each at most once per action. Rows locked elsewhere are skipped, so concurrent
-/// calls split the work.
-pub async fn cancel_matching(
-    conn: &mut AsyncPgConnection,
-    filter: &BulkFilter,
-    operator: &str,
-    reason: &str,
-    budget: Duration,
-) -> Result<BulkOutcome, SchedulerError> {
-    let action = BulkAction::Cancel;
-    let act = start_action(conn, &action, filter, operator, reason).await?;
-    run_batches(conn, &act, filter, &action, budget).await
-}
-
-/// Requeue dead and cancelled tasks of `filter` whose `last_error` matches `error`, same budget
-/// rules as [`cancel_matching`]. Each non-empty batch notifies workers
-/// in its own statement. After an error, earlier batches stay committed (each batch is its own
-/// statement), and the action's count of changed tasks is the committed progress.
-/// One action replays each task at most once: a batch skips the tasks its action already
-/// changed, so a replayed task that fails or is cancelled again is left alone, by this call
-/// and by a [`resume_bulk`] of it.
-pub async fn replay_matching(
-    conn: &mut AsyncPgConnection,
-    filter: &BulkFilter,
-    error: &ErrorFilter,
-    operator: &str,
-    reason: &str,
-    budget: Duration,
-) -> Result<BulkOutcome, SchedulerError> {
-    let action = BulkAction::Replay {
-        error: error.clone(),
-    };
-    let act = start_action(conn, &action, filter, operator, reason).await?;
-    run_batches(conn, &act, filter, &action, budget).await
-}
-
-/// Continue the bulk replay or cancel `action_id` with more batches, under the same budget
-/// rules: its own filter and id bound, and its own operator and reason (no new audit row).
-/// `None` if no bulk replay or cancel has that id. The outcome's `affected` counts this call
-/// only.
+/// Continue the bulk replay or cancel `action_id` with more batches of [`BULK_BATCH`], for at
+/// most `budget` (checked after each full batch). `None` means no bulk action has that id. The
+/// outcome's `affected` counts this call only. Rows locked elsewhere are skipped.
+///
+/// `start_bulk` records `max_task_id`: the highest task id visible to its statement. Each batch,
+/// on the first run or a Continue, re-evaluates visibility and eligibility. It changes tasks with
+/// `id <= max_task_id` that it can see and that match the filter when it runs, each at most once
+/// per action. So a task with an earlier id whose producer commits after the start can enter a
+/// later batch. So can a task that starts matching after the start, such as one that dies during a
+/// bulk replay. A bulk action authorizes "matching tasks up to this id, as the sweep reaches them",
+/// not "the tasks eligible when I confirmed". That would need the target ids stored at confirmation,
+/// which this crate does not do.
+///
+/// This call and [`start_bulk`] require an autocommit connection: each batch must commit on its
+/// own for the id to stay a valid handle. They return [`SchedulerError::Config`] when diesel-async
+/// reports an open transaction. The check sees only transactions opened through diesel-async's API
+/// (`conn.transaction`, `begin_test_transaction`); a `BEGIN` sent as raw SQL goes undetected, and
+/// the caller must not use one.
 pub async fn resume_bulk(
     conn: &mut AsyncPgConnection,
     action_id: i64,
     budget: Duration,
 ) -> Result<Option<BulkOutcome>, SchedulerError> {
+    require_autocommit(conn)?;
     // Only the target is read; a cap of 1 keeps its count to one index probe.
     let Some(AdminAction {
         target:
@@ -736,14 +804,16 @@ pub const COUNT_CANCELLABLE: &str = "\
 // selection as `REPLAY_BATCH`.
 #[doc(hidden)]
 pub const COUNT_REPLAYABLE: &str = "\
-    SELECT count(*) AS n FROM (SELECT 1 FROM queue_tasks \
+    SELECT count(*) AS n FROM (SELECT 1 FROM queue_tasks t \
     WHERE task_name = $1 AND ($2::text IS NULL OR queue = $2) \
       AND status IN ('dead', 'cancelled') \
-      AND ($3::text = 'any' OR ($3 = 'missing' AND last_error IS NULL) \
-           OR ($3 = 'exact' AND last_error = $4)) \
+      AND ($3::text = 'any' OR ($3 = 'missing' AND NOT EXISTS (\
+           SELECT 1 FROM queue_task_errors e WHERE e.task_id = t.id)) \
+           OR ($3 = 'exact' AND EXISTS (\
+           SELECT 1 FROM queue_task_errors e WHERE e.task_id = t.id AND e.last_error = $4))) \
     LIMIT $5) s";
 
-/// How many tasks `cancel_matching` would match, counting at most `cap`.
+/// How many tasks a bulk cancel of `filter` would match, counting at most `cap`.
 pub async fn count_cancellable(
     conn: &mut AsyncPgConnection,
     filter: &BulkFilter,
@@ -758,7 +828,7 @@ pub async fn count_cancellable(
         .n)
 }
 
-/// How many tasks `replay_matching` would match, counting at most `cap`.
+/// How many tasks a bulk replay of `filter` with `error` would match, counting at most `cap`.
 pub async fn count_replayable(
     conn: &mut AsyncPgConnection,
     filter: &BulkFilter,

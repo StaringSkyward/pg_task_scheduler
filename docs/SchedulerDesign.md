@@ -16,7 +16,8 @@ decisions are recorded in [Admin UI decisions](AdminUI.md). A single PostgreSQL
 database is the system of record for task state, scheduling, retries, ownership
 and completion. There is no clustering, consensus, or multi-database
 coordination. PostgreSQL high availability can be added without changing the
-queue protocol.
+queue protocol. The minimum supported version is PostgreSQL 14, which reached
+end of life upstream on 2026-11-12.
 
 Producers are:
 
@@ -68,11 +69,11 @@ that calls it, named `<table>_<column>_identifier`. Plain-text columns such as
 ### `queue_tasks`
 
 There is one row per logical task. It holds the identity (`id`, `task_key`), the
-immutable content (`task_name`, `payload`), the logical `queue` (default
-`'default'`; workers run each queue with its own concurrency), the scheduling
-fields (`priority`, `due_at`), the attempt budget (`attempts`, and
-`max_attempts`, at least 1), the ownership fields (`locked_by`, `lock_token`,
-`locked_until`), `last_error`, and timestamps.
+immutable handler name (`task_name`), the logical `queue` (default `'default'`;
+workers run each queue with its own concurrency), the scheduling fields
+(`priority`, `due_at`), the attempt budget (`attempts`, and `max_attempts`, at
+least 1), the ownership fields (`locked_by`, `lock_token`, `locked_until`), and
+timestamps.
 
 `status` is `TEXT` with a CHECK for `queued | running | done | dead |
 cancelled`. Two row CHECKs enforce the state shape:
@@ -89,6 +90,15 @@ PostgreSQL's `infinity` and `-infinity` never reach a claim. `task_key`,
 
 `lock_token` is never cleared. It increments on every claim and on every replay,
 so it identifies one ownership generation.
+
+`queue_task_payloads (task_id, payload)` holds each task's immutable input.
+Enqueue and the materializer insert the task and payload in one statement. The
+`NOT DEFERRABLE` reverse key `queue_tasks_payload_fk` requires every task to have
+its payload, and deleting a task cascades to its payload.
+
+`queue_task_errors (task_id, last_error)` holds the optional latest error: no row
+means no error. Retry, fail and reap upsert it; replay deletes it. Deleting a task
+cascades to both relations.
 
 The claim and due indexes lead with `queue`:
 
@@ -136,10 +146,19 @@ a cross-task key collision fails instead of silently deduplicating. `CommandKey`
 allows at most 2048 bytes, a margin below PostgreSQL's B-tree entry limit of
 about 2704 bytes, so the unique index can hold every key the type accepts, and
 `queue_outbox_command_key_length` holds the column to 1 to 2048 bytes too.
-`task_key`, `effect_name` and `topic` have identifier CHECKs.
-`queue_outbox_unpublished_idx (id) WHERE published_at IS NULL` serves a relay, and
-`queue_outbox_published_idx (published_at, id) WHERE published_at IS NOT NULL`
-serves retention cleanup, so a backlog of unpublished rows never slows it.
+`task_key`, `effect_name` and `topic` have identifier CHECKs. The command and its
+`created_at` are written once; no publication time is recorded.
+
+`queue_outbox_pending (outbox_id)` is an optional key-and-fact relation: a row
+exists exactly while the command awaits a relay. Completion inserts the command
+and pending row in one statement. The relay polls through
+`queue_outbox_pending_pkey`, delivers, and publishes by deleting the pending row
+in the same transaction. Outbox stats count and age the pending rows through
+their join to `queue_outbox`.
+
+`queue_outbox_created_idx (created_at, id)` serves retention. Published rows are
+kept this long after creation, once published; cleanup deletes only expired rows
+with no pending row, so a pending command survives however old it is.
 
 ### `queue_admin_actions`
 
@@ -147,27 +166,30 @@ The audit trail for administrative actions: one row per replay, cancel, pause or
 resume, however many tasks it changed. It holds the action, the filter of a bulk
 action (`task_name`, `queue`, `error_filter`, `last_error_filter`), `max_task_id` (the bulk id
 bound), `operator`, `reason` and `at`. A row never changes after its insert, and
-nothing deletes one. `UNIQUE (id, action)` is the target of
-`queue_admin_action_tasks`' foreign key.
+nothing deletes one. A single replay or cancel names its task in `task_id`
+(`affected = 1`) and has no membership rows; `UNIQUE (id, action, bulk)` is the
+target of `queue_admin_action_tasks`' foreign key.
 
 A CHECK fixes the shape of each action:
 
 | Action | Carries |
 | --- | --- |
 | pause, resume | `queue` only |
-| single replay or cancel | `task_name` and `queue`; its task is its one `queue_admin_action_tasks` row, which its one statement writes (a CHECK cannot see that) |
+| single replay or cancel | `task_id`, `task_name` and `queue`; `task_id` names its task, and it has no `queue_admin_action_tasks` row |
 | bulk replay or cancel | `task_name` and `max_task_id`, optionally `queue`; a bulk replay always has `error_filter` (`any`, `missing` or `exact`), and `last_error_filter` exactly when it is `exact`; a bulk cancel has neither |
 
 `task_name` and `queue` have identifier CHECKs, which a NULL passes.
 
 ### `queue_admin_action_tasks`
 
-One row per task a replay or cancel changed: `action_id`, `action` and `task_id`,
-with primary key `(action_id, task_id)`. The statement that changes the task
-inserts it, single or bulk, so the audit cannot drift from what was applied. The
-composite foreign key `(action_id, action)` to `queue_admin_actions (id, action)`
-binds the row to a replay or cancel action (`action` is CHECKed to those two).
-There is no foreign key to the task, so the audit outlives task retention.
+One row per task a bulk replay or cancel changed: `action_id`, `action`,
+`task_id` and `bulk`, with primary key `(action_id, task_id)`. The statement
+that changes the task inserts it, so the audit cannot drift from what was
+applied. Membership rows are bulk-only: `bulk` is `true`, and the composite
+foreign key `(action_id, action, bulk)` to `queue_admin_actions (id, action,
+bulk)` binds the row to a bulk replay or cancel action (`action` is CHECKed to
+those two). There is no foreign key to the task, so the audit outlives task
+retention.
 
 A bulk batch skips the tasks its action already changed, so an action changes
 each task at most once, and `store::resume_bulk` continues an action with the
@@ -189,28 +211,39 @@ CHECK `queue_pauses_queue_identifier`.
 
 The display-only worker registry: one row per running scheduler, written by the
 worker itself (see [Worker Runtime](#worker-runtime)). Nothing in claiming,
-ownership or health reads it. It holds `worker_id`, `label`, `started_at`,
-`last_seen_at`, `lost_after`, `status` and `last_error`. `lost_after` is
+ownership or health reads it. `queue_workers` holds `worker_id`, `started_at`,
+`last_seen_at` and `lost_after`. `lost_after` is
 `statement_timestamp() + 3 × registry_interval` at each write, so a reader can tell a lost
-worker without knowing the worker's configuration.
+worker without knowing the worker's configuration. The same statement writes
+`last_seen_at` and `lost_after`, establishing `last_seen_at < lost_after`.
 
-Two child tables, both cascading from `queue_workers`, hold what the worker
-serves:
+Exactly one `queue_worker_statuses (worker_id, status)` row holds each worker's
+status. A `NOT DEFERRABLE` reverse foreign key from `queue_workers` rejects a
+worker without its status; the upsert's first statement writes both through a
+CTE. Optional `queue_worker_labels (worker_id, label)` and
+`queue_worker_errors (worker_id, last_error)` rows exist only while those
+observations are present.
 
-- `queue_worker_queues (worker_id, queue)`: `slot_limit ≥ 1`, `in_use` between 0
-  and `slot_limit`, and `last_finished_at`;
+Three more child tables hold what the worker serves:
+
+- `queue_worker_queues (worker_id, queue)`: `slot_limit ≥ 1` and `in_use`
+  between 0 and `slot_limit`;
+- `queue_worker_queue_finishes (worker_id, queue)`: the optional
+  `last_finished_at` for that queue;
 - `queue_worker_task_names (worker_id, task_name)`: one row per task name the
   worker has a handler for.
 
-Every `worker_id`, `queue` and `task_name` in the three tables has an identifier
-CHECK.
+Every `worker_id`, `queue` and `task_name` in the registry tables has an
+identifier CHECK. All these relations cascade from `queue_workers`, so pruning
+and removal delete every observation with the worker.
 
-Each write replaces the worker's rows in both. Whether a queue is paused is not
-stored here: `store::workers` reads it from `queue_pauses` when it lists the
-workers, so it is always current. `store::workers` is one statement: subqueries
-aggregate each worker's queues as JSON and its task names as an array, so one
-statement snapshot covers all three tables at any isolation level, inside a
-caller's transaction too.
+Each write synchronizes all these rows and removes optional rows whose values
+are no longer reported. Whether a queue is paused is not stored here:
+`store::workers` reads it from `queue_pauses` when it lists the workers, so it
+is always current. `store::workers` is one statement: it joins the status,
+label and error, and subqueries aggregate each worker's queues and finishes as
+JSON and its task names as an array. One statement snapshot therefore covers
+the whole registry at any isolation level, inside a caller's transaction too.
 
 ### `scheduler_jobs` (`cron` feature)
 
@@ -237,37 +270,60 @@ None of these tables is part of the queue protocol. A schedule only produces
 
 ## Normal Form
 
-The schema is in fifth normal form (5NF), with optional facts and multi-valued
-facts in relations of their own. It is not in sixth normal form.
+The schema is in sixth normal form (6NF): a relation holds a key and one fact.
+Several facts share a relation only when splitting them would lose one of these:
 
-- An optional fact, one an entity may or may not have, is a row in its own
-  relation, not a nullable column or a flag. A pause is a row in `queue_pauses`
-  or `scheduler_job_pauses`.
-- A multi-valued fact is a relation keyed so that a value cannot repeat, not
-  JSONB or an array. A worker's queues are rows of `queue_worker_queues`, keyed
-  `(worker_id, queue)`, and its task names are rows of
-  `queue_worker_task_names`, keyed `(worker_id, task_name)`.
+- a **CHECK that its writers establish**: one statement writes every column the
+  CHECK relates, so the order or shape is true by construction;
+- a **guard** that one statement reads under one row lock;
+- a **candidate key**.
 
-6NF would go further and split every attribute that can change on its own into
-a relation of its own. The schema keeps the groups below together instead. Each
-is an exception, renewed with its reason in
-[entry 77](ReviewDecisions.md#77-three-relations-split-the-schedule-cursor-bulk-progress-and-the-pause).
-A reason is **needed for a CHECK** or an **access cost**:
+Every other grouping is an explicit exception below, with its reason. Optional
+facts are rows of their own relation, and multi-valued facts are relations keyed
+against repeats. A pause is therefore a row in `queue_pauses` or
+`scheduler_job_pauses`; a worker's queues and task names are keyed rows, not
+JSONB or arrays.
 
-| Kept together | Reason |
-| --- | --- |
-| `queue_tasks` is one wide row, with nullable `locked_by`, `locked_until`, `completed_at` and `last_error` | Its state-shape CHECKs (running ⇔ owner and lease set; terminal ⇔ `completed_at` set) relate those columns, and a CHECK sees only one row. **Needed for a CHECK.** Each transition changes them in one guarded statement. `last_error` changes only in the statements that change the state. |
-| `queue_task_attempts` keeps `finished_at`, `outcome` and `error` on the attempt row | They are written together when the attempt closes, and the CHECK `(finished_at IS NULL) = (outcome IS NULL)` keeps them a pair. `error` is a detail of the close. **Needed for a CHECK.** |
-| `queue_outbox.published_at` is a nullable column (user decision) | A row is either published or not, so the column cannot contradict itself. The partial index `WHERE published_at IS NULL` keeps relay polling proportional to the pending rows; a separate table would make every poll an anti-join over every retained published row. **Access cost.** |
-| `queue_admin_actions` is one audit table with nullable target columns: one durable row per action | Each action's shape CHECK decides which columns it carries, so the nulls are the action's shape, not independent facts. The row never changes after its insert: the tasks a replay or cancel changed are rows of `queue_admin_action_tasks`, and its `affected` is their count, so a role that runs admin actions needs only `INSERT` on both. **Needed for a CHECK** (its shape CHECK). |
-| The worker registry keeps its observed values in its rows: `queue_workers.label`, `last_error`, `status`, `last_seen_at` and `lost_after`; `queue_worker_queues.in_use` and `last_finished_at` | They are display-only observations. Their one writer, the worker, rewrites them together in one transaction at every registry write, and nothing reads them for correctness. `in_use` also has a CHECK against `slot_limit` in the same row. **Needed for a CHECK** (`in_use` against `slot_limit`) for `in_use`; **access cost** for the rest, which are display-only observations. |
+No ordering CHECK is kept unless its writer establishes it. The worker sighting
+CHECK qualifies because one statement writes both columns. The task
+`created_at <= updated_at` and worker `started_at <= last_seen_at` checks do not:
+their columns are written by different statements under a wall clock that can
+step back. Likewise, `ensure_job` samples `db_now` before it can wait on a
+competing insert, so it can write an `updated_at` earlier than the winner's
+`created_at`. Those timestamp groupings are recorded exceptions instead.
+
+A task's payload is a key-and-fact relation, `queue_task_payloads`, not a column
+of its mutable state. Each enqueue writes a second row and primary-key entry;
+each claimed task costs one primary-key probe to read the payload. Its optional
+last error is likewise a row in `queue_task_errors`: each retry, fail and reap
+writes or replaces that row and its primary-key entry, and replay deletes it.
+Readers use primary-key joins and error probes; `Missing` is `NOT EXISTS`, while
+`Exact` is `EXISTS` with the text comparison. Claims, heartbeats and transitions
+write narrower `queue_tasks` tuple versions, and retention cascades to both
+relations.
+
+| Grouping | Kind | Reason |
+| --- | --- | --- |
+| `queue_tasks.queue`, `priority`, `due_at` (the claim index) and `task_name` (the claim predicate and the failed-task indexes) beside the state | **Exception (user): the claim's access path** | An index or a per-row predicate cannot span relations. The claim would join on every candidate. |
+| `queue_tasks.created_at`, `updated_at` | **Exception** | Row times with no order their writers establish |
+| `queue_task_attempts.attempt_no`, `worker_id`, `started_at` beside the close columns | **Exception** | The attempt's opening facts, written once by the claim |
+| `queue_outbox.created_at` beside the command | **Exception** | Written once with the command; the retention index reads it |
+| `queue_admin_actions.operator`, `reason`, `at` beside the target | **Exception** | The audit's who, why and when, written once |
+| `queue_workers.started_at` beside the sighting | **Exception** | Written once, at the first registration |
+| `scheduler_jobs`' definition, with its `created_at` and `updated_at` | **Exception (user)** | `ensure_job` replaces it whole, and `updated_at` dates it whole |
+| `queue_tasks` state: `status`, `attempts`, `max_attempts`, `locked_by`, `locked_until`, `completed_at` | Rule: CHECK | The state CHECKs, all written by each transition's one statement |
+| `queue_tasks.lock_token` with `locked_by` and `status` | Rule: guard | The ownership guard reads them under the row lock |
+| `queue_tasks.task_key` | Rule: key | Candidate key, and enqueue's `ON CONFLICT` target |
+| `queue_task_attempts` `finished_at`, `outcome`, `error` | Rule: CHECK | Written by the close's one statement (#9) |
+| `queue_outbox` command columns | Rule: key, CHECK-like comparison | Two unique keys. Completion's idempotency compares the whole command. |
+| `queue_admin_actions` target columns, `task_id` and `bulk` | Rule: CHECK, key | The shape CHECK, and the membership key's discriminator |
+| `queue_worker_queues.slot_limit`, `in_use` | Rule: CHECK | `in_use <= slot_limit`, written in one statement |
+| `queue_workers.last_seen_at`, `lost_after` | Rule: CHECK | Written in one statement |
 
 The schedule cursor, the pause's operator, reason and time, and a bulk action's
-running count are not exceptions: each is a relation of its own or derived. A
-schedule's cursor is a relation of its own, `scheduler_job_cursors`, so
-advancing it leaves the definition and its `updated_at` alone. Every cursor
-write happens under its job's row lock (`FOR UPDATE` on `scheduler_jobs`), from
-the materializer, `jobs::reschedule`, or the statement in `jobs::create` and
+running count are relations of their own or derived. Every cursor write happens
+under its job's row lock (`FOR UPDATE` on `scheduler_jobs`), from the
+materializer, `jobs::reschedule`, or the statement in `jobs::create` and
 `jobs::ensure_job` that inserts the job, so the lock order is job → cursor →
 pause.
 
@@ -346,9 +402,9 @@ transaction (nested transactions become savepoints).
 | Permanent failure | `store::fail_permanently(conn, lease, error)` | Task and attempt → `dead`. |
 | Release | `store::release(conn, lease)` | Worker shutdown only. `running → queued`, `attempts − 1`; `due_at` and `last_error` unchanged, so the task is due at once and keeps its place. Attempt → `released`. |
 | Reap | `store::reap_expired(conn, batch, crash_retry_delay)` | Bounded `SKIP LOCKED` batch of expired leases, back to `queued` at `statement_timestamp() + crash_retry_delay` or to `dead`. Closes the attempt as `lease_expired` in the same statement. |
-| Replay | `queue::replay(conn, id, operator, reason)` | `dead` or `cancelled` → `queued`, due now, with the same `task_key`: `attempts = 0`, `lock_token + 1` (which fences a very late worker), `last_error` cleared, with an audit row and its membership row. One statement, which also sends `NOTIFY queue_available`. A genuinely new effect needs a new `task_key`, not a replay. |
+| Replay | `queue::replay(conn, id, operator, reason)` | `dead` or `cancelled` → `queued`, due now, with the same `task_key`: `attempts = 0`, `lock_token + 1` (which fences a very late worker), `last_error` cleared, with an audit row and its membership row. One transaction containing the transition/audit/notification statement, followed by the error deletion statement. A genuinely new effect needs a new `task_key`, not a replay. |
 | Cancel | `store::cancel(conn, id, operator, reason)` | `queued` or `running` → `cancelled`: lock fields cleared, `completed_at` set, open attempt closed as `cancelled`, audit row and membership row. One statement that locks the row `SKIP LOCKED`; a row held elsewhere is retried every 100 ms for 2 s, then `Busy`. Terminal or missing: `NotCancellable`. |
-| Bulk cancel / replay | `store::cancel_matching`, `store::replay_matching` | By task name (and optionally queue; replay by an `ErrorFilter`: any `last_error`, none, or exactly a text, where `''` is not none). One audit row with `max_task_id = max(id)` at the start; then batches of 500 `SKIP LOCKED` rows with `id ≤ max_task_id` that the action has not changed yet, each one statement that also inserts a membership row per changed task; a replay batch sends one `NOTIFY`. So an action changes each task at most once. `BulkOutcome::stopped` says why it stopped: `ShortBatch` (a batch came back short, so the matches ran out or locked rows were skipped) or `BudgetSpent` (a full batch ended after the 10 s budget). |
+| Bulk cancel / replay | `store::start_bulk`, then `store::resume_bulk` | By task name (and optionally queue; replay by an `ErrorFilter`: any `last_error`, none, or exactly a text, where `''` is not none). One audit row with `max_task_id = max(id)` at the start; then batches of 500 `SKIP LOCKED` rows with `id ≤ max_task_id` that the action has not changed yet. Each cancel batch is one statement that also inserts a membership row per changed task; each replay batch is one transaction containing the transition/audit/notification statement, which inserts a membership row per changed task and sends one `NOTIFY`, followed by the error deletion statement. So an action changes each task at most once. `BulkOutcome::stopped` says why it stopped: `ShortBatch` (a batch came back short, so the matches ran out or locked rows were skipped) or `BudgetSpent` (a full batch ended after the 10 s budget). |
 | Resume a bulk action | `store::resume_bulk(conn, action_id, budget)` | More batches of that bulk replay or cancel, with its filter, bound, operator and reason, and no new audit row. `None` if no bulk action has that id. |
 | Pause / resume | `store::pause_queue`, `store::resume_queue` | Pause inserts the audit action and then the `queue_pauses` row in one transaction, and rolls back when the queue is already paused, so an audit row exists only when the state changed. Resume deletes the row and writes its audit row. Resume sends `NOTIFY queue_available`. |
 | Cleanup | `store::cleanup(conn, &retention)` | One bounded delete per terminal status (so `completed_at` is an index condition): `done`, then `dead`, then `cancelled` (kept for `Retention.dead`), each up to its own `batch_size`, so a backlog in one status never starves the others; then one of published outbox rows. `CleanupSummary` reports each count. A retention over 5 years is `SchedulerError::Config` before any delete. The deletes commit separately, so a database error mid-call leaves the earlier ones committed. |

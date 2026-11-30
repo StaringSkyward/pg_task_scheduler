@@ -22,7 +22,8 @@ async fn sql(db: &TestDb, stmt: &str) {
 }
 
 fn app(db: &TestDb) -> Router {
-    router(db.pool.clone(), AdminConfig::default()).layer(Extension(Operator("ops".into())))
+    router(db.pool.clone(), AdminConfig::default())
+        .layer(Extension(Operator::new("ops".into()).unwrap()))
 }
 
 struct Res {
@@ -64,6 +65,7 @@ async fn post(app: Router, uri: &str, fields: &[(&str, &str)]) -> Res {
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(header::HOST, "admin.test")
         .header(header::ORIGIN, "http://admin.test")
+        .header("sec-fetch-site", "same-origin")
         .body(Body::from(serde_urlencoded::to_string(fields).unwrap()))
         .unwrap();
     send(app, req).await
@@ -73,8 +75,10 @@ async fn queued(db: &TestDb, name: &str, queue: &str, key: &str) -> i64 {
     let mut conn = db.pool.get().await.unwrap();
     let id = diesel_async::RunQueryDsl::get_result::<Id>(
         diesel::sql_query(format!(
-            "INSERT INTO queue_tasks (task_key, task_name, queue) \
-             VALUES ('{key}', '{name}', '{}') RETURNING id AS n",
+            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name, queue) \
+             VALUES ('{key}', '{name}', '{}') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{{}}'::jsonb FROM t) \
+             SELECT id AS n FROM t",
             queue.replace('\'', "''")
         )),
         &mut conn,
@@ -154,8 +158,7 @@ async fn cancel_and_replay_via_forms() {
     let n = db
         .scalar(&format!(
             "SELECT count(*) AS n FROM queue_admin_actions a \
-             JOIN queue_admin_action_tasks m ON m.action_id = a.id \
-             WHERE m.task_id = {id} AND operator = 'ops' AND a.action IN ('cancel', 'replay')"
+             WHERE a.task_id = {id} AND operator = 'ops' AND a.action IN ('cancel', 'replay')"
         ))
         .await;
     assert_eq!(n, 2);
@@ -166,7 +169,7 @@ async fn cancel_and_replay_via_forms() {
 async fn cancel_requires_reason() {
     let db = TestDb::new().await;
     let id = queued(&db, "a", "default", "k1").await;
-    for reason in ["", "   "] {
+    for reason in ["", "   ", "\u{a0}"] {
         let r = post(
             app(&db),
             &format!("/tasks/{id}/cancel"),
@@ -347,7 +350,7 @@ async fn bulk_cancel_runs_and_offers_rerun() {
     assert_eq!(n, 3);
 
     // Replay-all from the failure-group link's confirm page.
-    sql(&db, "UPDATE queue_tasks SET status = 'dead', last_error = 'boom <b>', completed_at = now(), attempts = max_attempts WHERE task_name = 'other'").await;
+    sql(&db, "WITH dead AS (UPDATE queue_tasks SET status = 'dead', completed_at = now(), attempts = max_attempts WHERE task_name = 'other' RETURNING id) INSERT INTO queue_task_errors (task_id, last_error) SELECT id, 'boom <b>' FROM dead").await;
     let c = get(
         app(&db),
         "/bulk?action=replay&task_name=other&error_filter=exact&error=boom+%3Cb%3E",
@@ -411,6 +414,258 @@ async fn bulk_cancel_runs_and_offers_rerun() {
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn a_failed_bulk_run_offers_continue() {
+    let db = TestDb::new().await;
+    queued(&db, "a", "default", "k1").await;
+    let pool = db.pool_with_options(4, "-c lock_timeout=100ms");
+    let app = router(pool.clone(), AdminConfig::default())
+        .layer(Extension(Operator::new("ops".into()).unwrap()));
+    let mut lock = db.lock_table("queue_admin_action_tasks").await;
+    let r = post(
+        app.clone(),
+        "/bulk",
+        &[
+            ("action", "cancel"),
+            ("task_name", "a"),
+            ("queue", ""),
+            ("confirm_name", "a"),
+            ("reason", "cleanup"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    let id = db
+        .scalar("SELECT max(id) AS n FROM queue_admin_actions")
+        .await;
+    assert!(r.body.contains("lock timeout"), "{}", r.body);
+    assert!(
+        r.body
+            .contains("Batches before the failure stay applied. Continue resumes this action."),
+        "{}",
+        r.body
+    );
+    assert!(
+        r.body
+            .contains(&format!("name=\"action_id\" value=\"{id}\"")),
+        "{}",
+        r.body
+    );
+    // A failure offers the same action-id-plus-button form as a successful, budget-spent result.
+    assert!(
+        r.body.contains(&format!(
+            "<form class=\"continue\" method=\"post\" action=\"/bulk\">\n  \
+             <input type=\"hidden\" name=\"action_id\" value=\"{id}\">\n  \
+             <button type=\"submit\">Continue</button>\n</form>"
+        )),
+        "{}",
+        r.body
+    );
+
+    // The form posts through the same Origin CSRF guard as every other admin form.
+    lock.batch_execute("COMMIT").await.unwrap();
+    let action_id = id.to_string();
+    let continued = post(app, "/bulk", &[("action_id", &action_id)]).await;
+    assert_eq!(continued.status, StatusCode::OK, "{}", continued.body);
+    assert!(
+        continued
+            .body
+            .contains("<p id=\"bulk-result\">1 cancelled</p>"),
+        "{}",
+        continued.body
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_admin_actions")
+            .await,
+        1
+    );
+    drop(lock);
+    pool.close();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_failed_continue_still_offers_continue() {
+    let db = TestDb::new().await;
+    let task = queued(&db, "a", "default", "k1").await;
+    let app = app(&db);
+    // Every membership insert fails, so the first POST creates the action and then fails.
+    sql(
+        &db,
+        "CREATE FUNCTION refuse_membership() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN RAISE EXCEPTION 'membership refused'; END $$; \
+         CREATE TRIGGER refuse_membership BEFORE INSERT ON queue_admin_action_tasks \
+         FOR EACH ROW EXECUTE FUNCTION refuse_membership()",
+    )
+    .await;
+    let r = post(
+        app.clone(),
+        "/bulk",
+        &[
+            ("action", "cancel"),
+            ("task_name", "a"),
+            ("queue", ""),
+            ("confirm_name", "a"),
+            ("reason", "cleanup"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    let id = db
+        .scalar("SELECT max(id) AS n FROM queue_admin_actions")
+        .await;
+    let action_id = id.to_string();
+    assert!(
+        r.body
+            .contains(&format!("name=\"action_id\" value=\"{id}\"")),
+        "{}",
+        r.body
+    );
+
+    // The failure is still active: Continue keeps the durable id and its button.
+    let failed = post(app.clone(), "/bulk", &[("action_id", &action_id)]).await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        failed.body
+    );
+    assert!(failed.body.contains("Bulk result"), "{}", failed.body);
+    assert!(
+        failed.body.contains("membership refused"),
+        "{}",
+        failed.body
+    );
+    assert!(
+        failed
+            .body
+            .contains(&format!("name=\"action_id\" value=\"{id}\"")),
+        "{}",
+        failed.body
+    );
+    assert!(
+        failed
+            .body
+            .contains("<button type=\"submit\">Continue</button>"),
+        "{}",
+        failed.body
+    );
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) AS n FROM queue_admin_actions WHERE id = {id}"
+        ))
+        .await,
+        1
+    );
+
+    // Clearing the failure finishes the exact same action.
+    sql(
+        &db,
+        "DROP TRIGGER refuse_membership ON queue_admin_action_tasks; \
+         DROP FUNCTION refuse_membership()",
+    )
+    .await;
+    let completed = post(app, "/bulk", &[("action_id", &action_id)]).await;
+    assert_eq!(completed.status, StatusCode::OK, "{}", completed.body);
+    assert!(
+        completed
+            .body
+            .contains("<p id=\"bulk-result\">1 cancelled</p>"),
+        "{}",
+        completed.body
+    );
+    assert_eq!(status_of(&db, task).await, "cancelled");
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_admin_actions")
+            .await,
+        1
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_failed_continue_lookup_still_offers_continue() {
+    let db = TestDb::new().await;
+    let task = queued(&db, "a", "default", "k1").await;
+    let pool = db.pool_with_options(4, "-c lock_timeout=100ms");
+    let app = router(pool.clone(), AdminConfig::default())
+        .layer(Extension(Operator::new("ops".into()).unwrap()));
+    // The preliminary lookup reads this table through its membership count; the initial POST
+    // also fails there, after start_bulk has committed the action row.
+    let mut lock = db.lock_table("queue_admin_action_tasks").await;
+    let r = post(
+        app.clone(),
+        "/bulk",
+        &[
+            ("action", "cancel"),
+            ("task_name", "a"),
+            ("queue", ""),
+            ("confirm_name", "a"),
+            ("reason", "cleanup"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.body);
+    let id = db
+        .scalar("SELECT max(id) AS n FROM queue_admin_actions")
+        .await;
+    let action_id = id.to_string();
+
+    // Continue fails in the lookup, before it can read the action's metadata.
+    let failed = post(app.clone(), "/bulk", &[("action_id", &action_id)]).await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        failed.body
+    );
+    assert!(failed.body.contains("Bulk result"), "{}", failed.body);
+    assert!(
+        failed
+            .body
+            .contains(&format!("name=\"action_id\" value=\"{id}\"")),
+        "{}",
+        failed.body
+    );
+    assert!(
+        failed
+            .body
+            .contains("<button type=\"submit\">Continue</button>"),
+        "{}",
+        failed.body
+    );
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) AS n FROM queue_admin_actions WHERE id = {id}"
+        ))
+        .await,
+        1
+    );
+
+    // Releasing the lock lets the same action finish.
+    lock.batch_execute("COMMIT").await.unwrap();
+    let completed = post(app, "/bulk", &[("action_id", &action_id)]).await;
+    assert_eq!(completed.status, StatusCode::OK, "{}", completed.body);
+    assert!(
+        completed
+            .body
+            .contains("<p id=\"bulk-result\">1 cancelled</p>"),
+        "{}",
+        completed.body
+    );
+    assert_eq!(status_of(&db, task).await, "cancelled");
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) AS n FROM queue_admin_actions WHERE id = {id}"
+        ))
+        .await,
+        1
+    );
+    drop(lock);
+    pool.close();
+    db.cleanup().await;
+}
+
 /// Continue posts only the action id: the batches belong to that action, its filter, operator
 /// and reason, and the audit keeps one row.
 #[tokio::test]
@@ -418,8 +673,10 @@ async fn continue_resumes_the_same_action() {
     let db = TestDb::new().await;
     sql(
         &db,
-        "INSERT INTO queue_tasks (task_key, task_name) \
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name) \
          SELECT 'k' || g, 'a' FROM generate_series(1, 600) g",
+        ),
     )
     .await;
     let mut conn = db.pool.get().await.unwrap();
@@ -427,14 +684,24 @@ async fn continue_resumes_the_same_action() {
         task_name: pg_task_scheduler::TaskName::try_from("a").unwrap(),
         queue: None,
     };
-    let first = store::cancel_matching(&mut conn, &filter, "first", "cleanup", Duration::ZERO)
+    let id = store::start_bulk(
+        &mut conn,
+        &store::BulkAction::Cancel,
+        &filter,
+        "first",
+        "cleanup",
+    )
+    .await
+    .unwrap();
+    let first = store::resume_bulk(&mut conn, id, Duration::ZERO)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(
         (first.affected, first.stopped),
         (500, store::BulkStop::BudgetSpent)
     );
-    let id = first.action_id.to_string();
+    let id = id.to_string();
     let r = post(app(&db), "/bulk", &[("action_id", id.as_str())]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(
@@ -481,7 +748,7 @@ async fn forms_work_under_base_path() {
     };
     let app = Router::new()
         .nest("/admin", router(db.pool.clone(), config))
-        .layer(Extension(Operator("ops".into())));
+        .layer(Extension(Operator::new("ops".into()).unwrap()));
     let page = get(app.clone(), &format!("/admin/tasks/{id}")).await;
     let action = page
         .body
@@ -536,8 +803,9 @@ async fn pause_form_with_url_characters() {
 async fn overview_offers_resume_and_replay_all() {
     let db = TestDb::new().await;
     queued(&db, "a", "email", "k1").await;
-    sql(&db, "INSERT INTO queue_tasks (task_key, task_name, queue, status, last_error, completed_at, attempts, max_attempts) \
-        VALUES ('d', 'send', 'email', 'dead', 'boom', now(), 3, 3)").await;
+    sql(&db, &common::with_payloads("INSERT INTO queue_tasks (task_key, task_name, queue, status, completed_at, attempts, max_attempts) \
+        VALUES ('d', 'send', 'email', 'dead', now(), 3, 3)")).await;
+    sql(&db, "INSERT INTO queue_task_errors (task_id, last_error) SELECT id, 'boom' FROM queue_tasks WHERE task_key = 'd'").await;
     post(
         app(&db),
         "/queues/pause",

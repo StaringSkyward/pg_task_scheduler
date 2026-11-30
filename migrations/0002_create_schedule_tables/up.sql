@@ -21,6 +21,11 @@ CREATE TABLE scheduler_job_cursors (
     job_id      UUID PRIMARY KEY REFERENCES scheduler_jobs (id) ON DELETE CASCADE,
     next_run_at queue_timestamptz NOT NULL
 );
+
+-- Every job has its cursor: writers insert both rows in one statement.
+ALTER TABLE scheduler_jobs ADD CONSTRAINT scheduler_jobs_cursor_fk
+    FOREIGN KEY (id) REFERENCES scheduler_job_cursors (job_id) NOT DEFERRABLE;
+
 CREATE INDEX scheduler_job_cursors_due_idx ON scheduler_job_cursors (next_run_at);
 
 -- A row pauses its job: no occurrences are materialized until it is deleted.

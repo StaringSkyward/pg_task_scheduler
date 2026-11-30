@@ -129,19 +129,19 @@ pub enum RegisterError {
 /// }
 /// ```
 ///
-/// Its `Display` is the cause's and is what gets stored in `queue_tasks.last_error`;
-/// [`source`](std::error::Error::source) is the cause's own source, as `#[error(transparent)]`
-/// does, so an error chain does not repeat the message. [`cause`](Self::cause) returns the cause
-/// itself, to downcast.
+/// For [`retry`](Self::retry) and [`permanent`](Self::permanent), `Display` is the cause's and is
+/// what gets stored in `queue_task_errors.last_error`; [`source`](std::error::Error::source) is the
+/// cause's own source, so an error chain does not repeat the message. [`cause`](Self::cause) returns
+/// the cause itself, to downcast. An interrupted error displays `interrupted` and has no cause.
+#[derive(Debug)]
 pub struct TaskError {
-    source: Box<dyn std::error::Error + Send + Sync>,
     kind: Kind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Retry,
-    Permanent,
+#[derive(Debug)]
+pub(crate) enum Kind {
+    Retry(Box<dyn std::error::Error + Send + Sync>),
+    Permanent(Box<dyn std::error::Error + Send + Sync>),
     Interrupted,
 }
 
@@ -150,8 +150,7 @@ impl TaskError {
     /// any error) is displayed in `last_error`.
     pub fn permanent(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self {
-            source: cause.into(),
-            kind: Kind::Permanent,
+            kind: Kind::Permanent(cause.into()),
         }
     }
 
@@ -159,8 +158,7 @@ impl TaskError {
     /// `max_attempts` is used up. The cause is displayed in `last_error`.
     pub fn retry(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self {
-            source: cause.into(),
-            kind: Kind::Retry,
+            kind: Kind::Retry(cause.into()),
         }
     }
 
@@ -168,46 +166,49 @@ impl TaskError {
     /// task is released without counting the attempt. Outside shutdown it is retried like `retry`.
     pub fn interrupted() -> Self {
         Self {
-            source: "interrupted by worker shutdown".into(),
             kind: Kind::Interrupted,
         }
     }
 
-    /// The cause this error was made from, for downcasting.
-    pub fn cause(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
-        &*self.source
+    /// The cause this error was made from, for downcasting; `None` when interrupted.
+    pub fn cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+        match &self.kind {
+            Kind::Retry(cause) | Kind::Permanent(cause) => Some(&**cause),
+            Kind::Interrupted => None,
+        }
     }
 
     /// Whether the task will be tried again: true for [`retry`](Self::retry) and
     /// [`interrupted`](Self::interrupted).
     pub fn is_retryable(&self) -> bool {
-        matches!(self.kind, Kind::Retry | Kind::Interrupted)
+        matches!(&self.kind, Kind::Retry(_) | Kind::Interrupted)
     }
 
     /// Whether this was made by [`interrupted`](Self::interrupted).
     pub fn is_interrupted(&self) -> bool {
-        self.kind == Kind::Interrupted
+        matches!(&self.kind, Kind::Interrupted)
     }
-}
 
-impl std::fmt::Debug for TaskError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TaskError")
-            .field("source", &self.source)
-            .field("kind", &self.kind)
-            .finish()
+    pub(crate) fn into_kind(self) -> Kind {
+        self.kind
     }
 }
 
 impl std::fmt::Display for TaskError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.source, f)
+        match &self.kind {
+            Kind::Retry(cause) | Kind::Permanent(cause) => std::fmt::Display::fmt(cause, f),
+            Kind::Interrupted => f.write_str("interrupted"),
+        }
     }
 }
 
 impl std::error::Error for TaskError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.source()
+        match &self.kind {
+            Kind::Retry(cause) | Kind::Permanent(cause) => cause.source(),
+            Kind::Interrupted => None,
+        }
     }
 }
 
@@ -221,7 +222,12 @@ mod tests {
         assert!(e.is_retryable());
         assert_eq!(e.to_string(), "disk");
         assert!(std::error::Error::source(&e).is_none());
-        assert!(e.cause().downcast_ref::<std::io::Error>().is_some());
+        assert!(
+            e.cause()
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .is_some()
+        );
         assert_eq!(TaskError::permanent("x").to_string(), "x");
     }
 
@@ -246,7 +252,12 @@ mod tests {
         assert!(e.is_interrupted() && e.is_retryable());
         assert!(!TaskError::retry("e").is_interrupted());
         assert!(!TaskError::permanent("e").is_interrupted());
-        assert_eq!(e.to_string(), "interrupted by worker shutdown");
+        assert_eq!(e.to_string(), "interrupted");
+    }
+
+    #[test]
+    fn interrupted_has_no_cause() {
+        assert!(TaskError::interrupted().cause().is_none());
     }
 
     #[cfg(feature = "cron")]
