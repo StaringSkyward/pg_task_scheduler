@@ -1,13 +1,16 @@
 /// A scheduler's overall state, as reported by [`Scheduler::health`](crate::Scheduler::health).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthStatus {
-    /// No claim cycle has finished yet.
+    /// Not every input has reported success yet: the first claim cycle, the first reap pass
+    /// and (with `cron`) the first materializer run. Any failure makes it
+    /// [`Degraded`](HealthStatus::Degraded) at once, even before the others report.
     Starting,
     /// No error is standing: the last claim cycle, the last reap pass and (with `cron`) the
     /// materializer's last run all succeeded.
     Healthy,
-    /// The last claim cycle failed, the last reap pass failed, or the materializer's last run
-    /// failed. A reap failure stays until a reap pass succeeds, whatever the claims do.
+    /// The last claim cycle failed, the last reap pass failed, the materializer's last run
+    /// failed, or a reaper or materializer loop exited unexpectedly. A reap failure stays until
+    /// a reap pass succeeds, whatever the claims do.
     Degraded,
     /// `run_until_shutdown` returned, or its future was dropped.
     Stopped,
@@ -18,10 +21,11 @@ pub enum HealthStatus {
 pub struct WorkerHealth {
     /// The overall state.
     pub status: HealthStatus,
-    /// Failures since health was last [`Healthy`](HealthStatus::Healthy). Each failed reap pass
-    /// counts once from the cumulative snapshot delta, even if snapshots coalesce or a later pass
-    /// succeeds before health is next published. A failed claim cycle and a failed materializer
-    /// run reported together count as one. Reset to 0 only when no error is standing.
+    /// Failures since no error was last standing. Each failed claim cycle counts once, and so does
+    /// each failed reap pass, materializer run, or unexpected reaper or materializer loop exit,
+    /// however they interleave with claims: every pass publishes what the receiver observes, not a
+    /// coalesced snapshot. Reset to 0 once every input has recovered: `Failed -> Succeeded ->
+    /// Failed` on one loop leaves 1, not 2.
     pub consecutive_failures: u64,
     /// The message of the failure reported as the cause (the claim's, else the materializer's,
     /// else the reaper's), cleared when no error is standing.

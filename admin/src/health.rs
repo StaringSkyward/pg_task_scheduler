@@ -14,8 +14,8 @@ use crate::QueueThresholds;
 pub enum QueueStatus {
     /// An operator paused it.
     Paused,
-    /// It has due tasks, but no live worker serves it, or none has finished one of its
-    /// tasks (or started) within `stall_after`.
+    /// It has due tasks, but no worker serves it, or none has finished one of its tasks (or
+    /// started) within `stall_after`.
     Stalled,
     /// Its oldest due task has waited longer than `backlog_after`.
     Backlog,
@@ -35,13 +35,40 @@ impl QueueStatus {
     }
 }
 
+/// Why a queue has its status. Its `Display` is the short text the page shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueReason {
+    /// Healthy: no reason, shown as nothing.
+    None,
+    /// `paused`.
+    Paused,
+    /// `no live worker`: tasks are due and no worker [serves](WorkerView::serves) the queue.
+    NoServingWorker,
+    /// `nothing finished in {0}`, with `stall_after` formatted by [`fmt_duration`].
+    NoRecentFinish(String),
+    /// Why the queue is backlogged, such as `all 4 slots busy`.
+    Backlog(String),
+}
+
+impl std::fmt::Display for QueueReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => Ok(()),
+            Self::Paused => f.write_str("paused"),
+            Self::NoServingWorker => f.write_str("no live worker"),
+            Self::NoRecentFinish(after) => write!(f, "nothing finished in {after}"),
+            Self::Backlog(why) => f.write_str(why),
+        }
+    }
+}
+
 /// A queue's status and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     /// The status.
     pub status: QueueStatus,
-    /// A short explanation, such as `"no live worker"`; empty when healthy.
-    pub reason: String,
+    /// Why; [`QueueReason::None`] when healthy.
+    pub reason: QueueReason,
 }
 
 /// `5m`, `14m 03s`, `1h 05m`.
@@ -56,29 +83,28 @@ pub fn fmt_duration(d: Duration) -> String {
     }
 }
 
-fn verdict_of(status: QueueStatus, reason: impl Into<String>) -> Verdict {
-    Verdict {
-        status,
-        reason: reason.into(),
-    }
+fn verdict_of(status: QueueStatus, reason: QueueReason) -> Verdict {
+    Verdict { status, reason }
 }
 
-/// The status of queue `q`. `serving` holds the live workers whose queues include
-/// `q.queue`; `unhandled_names` counts its due task names that no serving worker handles.
+/// The status of queue `q`. `workers` holds the workers whose queues include `q.queue`; only
+/// those that [serve](WorkerView::serves) count. `unhandled_names` counts its due task names that
+/// no serving worker handles.
 pub fn verdict(
     q: &QueueOverview,
-    serving: &[&WorkerView],
+    workers: &[&WorkerView],
     paused: bool,
     unhandled_names: usize,
     t: &QueueThresholds,
     now: DateTime<Utc>,
 ) -> Verdict {
     if paused {
-        return verdict_of(QueueStatus::Paused, "paused");
+        return verdict_of(QueueStatus::Paused, QueueReason::Paused);
     }
+    let serving: Vec<&WorkerView> = workers.iter().copied().filter(|w| w.serves()).collect();
     if q.due.value > 0 {
         if serving.is_empty() {
-            return verdict_of(QueueStatus::Stalled, "no live worker");
+            return verdict_of(QueueStatus::Stalled, QueueReason::NoServingWorker);
         }
         let recent = |w: &&WorkerView| {
             let last = w
@@ -90,26 +116,27 @@ pub fn verdict(
             (now - last).to_std().is_ok_and(|age| age <= t.stall_after) || last > now
         };
         if !serving.iter().any(recent) {
-            let reason = format!("nothing finished in {}", fmt_duration(t.stall_after));
+            let reason = QueueReason::NoRecentFinish(fmt_duration(t.stall_after));
             return verdict_of(QueueStatus::Stalled, reason);
         }
     }
     if let Some(age) = q.oldest_due_age.filter(|a| *a > t.backlog_after) {
-        let slots: i64 = serving
+        // `i128` because a worker's limit is `i64` and several serving workers may sum past it.
+        let slots: i128 = serving
             .iter()
             .flat_map(|w| w.queues.iter().filter(|wq| wq.name == q.queue))
-            .map(|wq| wq.limit)
+            .map(|wq| i128::from(wq.limit))
             .sum();
         let reason = if unhandled_names > 0 {
             format!("{unhandled_names} task names have no handler")
-        } else if q.running >= slots {
+        } else if i128::from(q.running) >= slots {
             format!("all {slots} slots busy")
         } else {
             format!("oldest due task waited {}", fmt_duration(age))
         };
-        return verdict_of(QueueStatus::Backlog, reason);
+        return verdict_of(QueueStatus::Backlog, QueueReason::Backlog(reason));
     }
-    verdict_of(QueueStatus::Healthy, "")
+    verdict_of(QueueStatus::Healthy, QueueReason::None)
 }
 
 #[cfg(test)]
@@ -179,7 +206,7 @@ mod tests {
             &QueueThresholds::default(),
             now(),
         );
-        (v.status, v.reason)
+        (v.status, v.reason.to_string())
     }
 
     #[test]
@@ -219,5 +246,47 @@ mod tests {
         // nothing due
         assert_eq!(run(&queue(0, MIN, 0), &fresh, false, 0), (Healthy, s("")));
         assert_eq!(run(&queue(0, MIN, 0), &[], false, 0).0, Healthy);
+    }
+
+    #[test]
+    fn a_stopping_worker_does_not_serve() {
+        let mut stopping = worker(60 * MIN, Some(MIN), 4);
+        stopping.status = WorkerStatus::Stopping;
+        let refs = [&stopping];
+        let v = verdict(
+            &queue(1, MIN, 0),
+            &refs,
+            false,
+            0,
+            &QueueThresholds::default(),
+            now(),
+        );
+        assert_eq!(
+            (v.status, v.reason),
+            (QueueStatus::Stalled, QueueReason::NoServingWorker)
+        );
+    }
+
+    /// Two workers each with `limit = i64::MAX` must sum to `2 * i64::MAX` in `i128` without
+    /// overflowing or wrapping, so `all … slots busy` never falsely triggers.
+    #[test]
+    fn two_max_limit_workers_do_not_overflow_the_slot_sum() {
+        let fresh = [
+            worker(60 * MIN, Some(MIN), i64::MAX),
+            worker(60 * MIN, Some(MIN), i64::MAX),
+        ];
+        let s = |x: &str| x.to_owned();
+        // Running below the summed slots: backlog reason is the wait, not "all slots busy".
+        let q = queue(5, 6 * MIN, 1);
+        assert_eq!(
+            run(&q, &fresh, false, 0),
+            (QueueStatus::Backlog, s("oldest due task waited 6m"))
+        );
+        // Running equal to one worker's limit is still below the sum of two.
+        let q = queue(5, 6 * MIN, i64::MAX);
+        assert_eq!(
+            run(&q, &fresh, false, 0),
+            (QueueStatus::Backlog, s("oldest due task waited 6m"))
+        );
     }
 }

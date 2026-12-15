@@ -16,7 +16,7 @@ pub(crate) async fn guard(
     req: Request,
     next: Next,
 ) -> Response {
-    // POST is what the rule names; DELETE (the cron API) is covered too, as it costs nothing.
+    // POST is what the rule names; every other unsafe method is covered too, as it costs nothing.
     let unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if unsafe_method && !allowed(req.headers(), public_origin.as_deref()) {
         return (StatusCode::FORBIDDEN, "cross-site request rejected").into_response();

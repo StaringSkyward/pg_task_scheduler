@@ -8,11 +8,17 @@ import sys
 
 def sample(readme: str, heading: str, language: str) -> list[str]:
     lines = readme.splitlines()
-    start = lines.index(f"## {heading}")
-    end = next(
-        (index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")),
-        len(lines),
-    )
+    start = lines.index(heading)
+    level = len(heading) - len(heading.lstrip("#"))
+    higher = tuple("#" * n + " " for n in range(1, level + 1))
+    end = len(lines)
+    fenced = False
+    for index in range(start + 1, len(lines)):
+        if lines[index].strip().startswith("```"):
+            fenced = not fenced
+        elif not fenced and lines[index].startswith(higher):
+            end = index
+            break
     opening = next(
         index
         for index in range(start + 1, end)
@@ -40,7 +46,7 @@ def main() -> None:
     consumer_path.mkdir(parents=True)
     (consumer_path / "src").mkdir()
 
-    dependencies = sample(readme, "Install", "toml")
+    dependencies = sample(readme, "## Install", "toml")
     dependency = 'pg_task_scheduler = { path = ' + json.dumps(str(packaged_path)) + ' }'
     replacements = 0
     for index, line in enumerate(dependencies):
@@ -58,8 +64,14 @@ publish = false
 
 """ + "\n".join(dependencies) + "\n"
     (consumer_path / "Cargo.toml").write_text(manifest)
-    (consumer_path / "src" / "enqueue.rs").write_text(rust_sample(readme, "Enqueue"))
-    (consumer_path / "src" / "worker.rs").write_text(rust_sample(readme, "Worker"))
+    (consumer_path / "src" / "enqueue.rs").write_text(rust_sample(readme, "## Enqueue"))
+    (consumer_path / "src" / "worker.rs").write_text(rust_sample(readme, "## Worker"))
+    (consumer_path / "src" / "shipping.rs").write_text(
+        rust_sample(readme, "### PostgreSQL-contained work")
+    )
+    (consumer_path / "src" / "outbox.rs").write_text(
+        rust_sample(readme, "### Transactional outbox")
+    )
 
 
 if __name__ == "__main__":

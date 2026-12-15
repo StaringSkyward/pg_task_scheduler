@@ -4,6 +4,10 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use std::time::Duration;
 
 mod enqueue;
+#[allow(dead_code)]
+mod outbox;
+#[allow(dead_code)]
+mod shipping;
 mod worker;
 
 #[derive(QueryableByName)]

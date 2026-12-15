@@ -94,6 +94,7 @@ mod tests {
     fn ctx() -> TaskContext {
         TaskContext {
             lease: TaskLease::from_parts(
+                uuid::Uuid::new_v4(),
                 TaskId(1),
                 WorkerId::generate(),
                 LockToken(1),

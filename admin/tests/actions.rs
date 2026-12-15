@@ -9,7 +9,9 @@ use axum::http::Request;
 use axum::http::StatusCode;
 use axum::http::header;
 use common::TestDb;
+use diesel_async::AsyncPgConnection;
 use diesel_async::SimpleAsyncConnection;
+use diesel_async::pooled_connection::deadpool::Pool;
 use pg_task_scheduler::store;
 use pg_task_scheduler_admin::AdminConfig;
 use pg_task_scheduler_admin::Operator;
@@ -177,6 +179,23 @@ async fn cancel_requires_reason() {
         )
         .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(status_of(&db, id).await, "queued");
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancel_form_rejects_nul_and_blank_reasons_with_400() {
+    let db = TestDb::new().await;
+    let id = queued(&db, "a", "default", "k1").await;
+    for reason in ["a\0b", "\u{3000}"] {
+        let r = post(
+            app(&db),
+            &format!("/tasks/{id}/cancel"),
+            &[("reason", reason)],
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{reason:?}");
     }
     assert_eq!(status_of(&db, id).await, "queued");
     db.cleanup().await;
@@ -666,6 +685,89 @@ async fn a_failed_continue_lookup_still_offers_continue() {
     db.cleanup().await;
 }
 
+/// An admin over `pool` whose `statement_timeout` is 200 ms.
+fn bounded_app(pool: Pool<AsyncPgConnection>) -> Router {
+    let config = AdminConfig {
+        statement_timeout: Duration::from_millis(200),
+        ..AdminConfig::default()
+    };
+    router(pool, config).layer(Extension(Operator::new("ops".into()).unwrap()))
+}
+
+#[tokio::test]
+async fn an_exhausted_pool_fails_within_the_bound() {
+    let db = TestDb::new().await;
+    let pool = db.sized_pool(1);
+    let held = pool.get().await.unwrap();
+    let r = tokio::time::timeout(
+        Duration::from_secs(2),
+        get(bounded_app(pool.clone()), "/overview"),
+    )
+    .await
+    .expect("GET /overview waited 2 s for a connection");
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    drop(held);
+    pool.close();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn continue_lookup_under_a_relation_lock_fails_within_the_bound() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let filter = store::BulkFilter {
+        task_name: pg_task_scheduler::TaskName::try_from("a").unwrap(),
+        queue: None,
+    };
+    let id = store::start_bulk(
+        &mut conn,
+        &store::BulkAction::Cancel,
+        &filter,
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let mut lock = db.lock_table("queue_admin_actions").await;
+
+    let action_id = id.to_string();
+    let failed = tokio::time::timeout(
+        Duration::from_secs(2),
+        post(
+            bounded_app(db.pool.clone()),
+            "/bulk",
+            &[("action_id", &action_id)],
+        ),
+    )
+    .await
+    .expect("Continue waited 2 s on the relation lock");
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        failed.body
+    );
+    assert!(failed.body.contains("Bulk result"), "{}", failed.body);
+    assert!(
+        failed
+            .body
+            .contains(&format!("name=\"action_id\" value=\"{id}\"")),
+        "{}",
+        failed.body
+    );
+    assert!(
+        failed
+            .body
+            .contains("<button type=\"submit\">Continue</button>"),
+        "{}",
+        failed.body
+    );
+    lock.batch_execute("COMMIT").await.unwrap();
+    drop(lock);
+    db.cleanup().await;
+}
+
 /// Continue posts only the action id: the batches belong to that action, its filter, operator
 /// and reason, and the audit keeps one row.
 #[tokio::test]
@@ -688,8 +790,8 @@ async fn continue_resumes_the_same_action() {
         &mut conn,
         &store::BulkAction::Cancel,
         &filter,
-        "first",
-        "cleanup",
+        &"first".try_into().unwrap(),
+        &"cleanup".try_into().unwrap(),
     )
     .await
     .unwrap();

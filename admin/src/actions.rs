@@ -14,6 +14,8 @@ use axum::response::Redirect;
 use axum::response::Response;
 use axum::routing::get;
 use axum::routing::post;
+use pg_task_scheduler::ActionReason;
+use pg_task_scheduler::IdentifierError;
 use pg_task_scheduler::QueueName;
 use pg_task_scheduler::SchedulerError;
 use pg_task_scheduler::SchedulerPool;
@@ -34,6 +36,7 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::Operator;
+use crate::db;
 use crate::pages::ErrorPage;
 use crate::pages::error_filter;
 use crate::pages::render;
@@ -76,16 +79,15 @@ fn db_fail(state: &AppState<impl SchedulerPool>, e: SchedulerError) -> Response 
     fail(state, status, e.to_string())
 }
 
-/// The trimmed reason, or the 400 response for an empty one.
-fn reason<P: SchedulerPool>(state: &AppState<P>, r: &str) -> Result<String, Response> {
-    match r.trim() {
-        "" => Err(fail(
-            state,
-            StatusCode::BAD_REQUEST,
-            "A reason is required.",
-        )),
-        r => Ok(r.to_owned()),
-    }
+/// The trimmed reason, or the 400 response for a blank one or one holding a NUL.
+fn reason<P: SchedulerPool>(state: &AppState<P>, r: &str) -> Result<ActionReason, Response> {
+    ActionReason::try_from(r.trim()).map_err(|e| {
+        let msg = match e {
+            IdentifierError::ContainsNul => "A reason must not contain NUL characters.",
+            _ => "A reason is required.",
+        };
+        fail(state, StatusCode::BAD_REQUEST, msg)
+    })
 }
 
 #[derive(Deserialize)]
@@ -104,11 +106,11 @@ async fn cancel<P: SchedulerPool>(
         Ok(r) => r,
         Err(e) => return e,
     };
-    let mut conn = match state.pool.acquire().await {
+    let mut conn = match db::acquire(&state.pool, state.config.statement_timeout).await {
         Ok(c) => c,
-        Err(e) => return db_fail(&state, SchedulerError::Pool(e)),
+        Err(e) => return db_fail(&state, e),
     };
-    match store::cancel(&mut conn, TaskId(id), op.as_str(), &reason).await {
+    match store::cancel(&mut conn, TaskId(id), op.name(), &reason).await {
         Ok(CancelOutcome::Cancelled) => to_task(&state, id),
         Ok(CancelOutcome::Busy) => fail(&state, StatusCode::CONFLICT, "Task is busy; try again."),
         Ok(CancelOutcome::NotCancellable) => fail(
@@ -130,11 +132,11 @@ async fn replay_task<P: SchedulerPool>(
         Ok(r) => r,
         Err(e) => return e,
     };
-    let mut conn = match state.pool.acquire().await {
+    let mut conn = match db::acquire(&state.pool, state.config.statement_timeout).await {
         Ok(c) => c,
-        Err(e) => return db_fail(&state, SchedulerError::Pool(e)),
+        Err(e) => return db_fail(&state, e),
     };
-    match replay(&mut conn, TaskId(id), op.as_str(), &reason).await {
+    match replay(&mut conn, TaskId(id), op.name(), &reason).await {
         Ok(true) => to_task(&state, id),
         Ok(false) => fail(
             &state,
@@ -170,14 +172,14 @@ async fn queue<P: SchedulerPool>(
     let Ok(queue) = QueueName::try_from(f.queue) else {
         return fail(&state, StatusCode::BAD_REQUEST, "Invalid queue name.");
     };
-    let mut conn = match state.pool.acquire().await {
+    let mut conn = match db::acquire(&state.pool, state.config.statement_timeout).await {
         Ok(c) => c,
-        Err(e) => return db_fail(&state, SchedulerError::Pool(e)),
+        Err(e) => return db_fail(&state, e),
     };
     let r = if pause {
-        store::pause_queue(&mut conn, &queue, op.as_str(), &reason).await
+        store::pause_queue(&mut conn, &queue, op.name(), &reason).await
     } else {
-        store::resume_queue(&mut conn, &queue, op.as_str(), &reason).await
+        store::resume_queue(&mut conn, &queue, op.name(), &reason).await
     };
     match r {
         Ok(_) => Redirect::to(&format!("{}/overview", state.config.base_path)).into_response(),
@@ -276,16 +278,18 @@ async fn confirm<P: SchedulerPool>(
         Err(m) => return fail(&state, StatusCode::BAD_REQUEST, m),
     };
     let cap = state.config.overview.count_cap;
-    let mut conn = match state.pool.acquire().await {
-        Ok(c) => c,
-        Err(e) => return db_fail(&state, SchedulerError::Pool(e)),
-    };
-    let n = match &b.action {
-        BulkAction::Replay { error } => {
-            store::count_replayable(&mut conn, &b.filter, error, cap).await
-        }
-        BulkAction::Cancel => store::count_cancellable(&mut conn, &b.filter, cap).await,
-    };
+    let (action, filter) = (b.action.clone(), b.filter.clone());
+    let n = db::read(&state.pool, state.config.statement_timeout, move |c| {
+        Box::pin(async move {
+            match &action {
+                BulkAction::Replay { error } => {
+                    store::count_replayable(c, &filter, error, cap).await
+                }
+                BulkAction::Cancel => store::count_cancellable(c, &filter, cap).await,
+            }
+        })
+    })
+    .await;
     let (no_error, error) = match &b.action {
         BulkAction::Replay {
             error: ErrorFilter::Missing,
@@ -339,11 +343,11 @@ async fn bulk<P: SchedulerPool>(
         Ok(r) => r,
         Err(e) => return e,
     };
-    let mut conn = match state.pool.acquire().await {
+    let mut conn = match db::acquire(&state.pool, state.config.statement_timeout).await {
         Ok(c) => c,
-        Err(e) => return db_fail(&state, SchedulerError::Pool(e)),
+        Err(e) => return db_fail(&state, e),
     };
-    let id = match store::start_bulk(&mut conn, &b.action, &b.filter, op.as_str(), &reason).await {
+    let id = match store::start_bulk(&mut conn, &b.action, &b.filter, op.name(), &reason).await {
         Ok(id) => id,
         Err(e) => return db_fail(&state, e),
     };
@@ -390,11 +394,12 @@ async fn resume<P: SchedulerPool>(state: &AppState<P>, id: &str) -> Response {
     // The real action and filter are unknown if the lookup fails, but the failure page only
     // needs the id: keeping it lets Continue retry the same durable action.
     let failure = |e| bulk_failure(state, &BulkParams::default(), &BulkAction::Cancel, id, e);
-    let mut conn = match state.pool.acquire().await {
-        Ok(c) => c,
-        Err(e) => return failure(SchedulerError::Pool(e)),
-    };
-    let found = match store::admin_action(&mut conn, id, state.config.overview.count_cap).await {
+    let cap = state.config.overview.count_cap;
+    let found = match db::read(&state.pool, state.config.statement_timeout, move |c| {
+        Box::pin(store::admin_action(c, id, cap))
+    })
+    .await
+    {
         Ok(a) => a,
         Err(e) => return failure(e),
     };
@@ -431,6 +436,10 @@ async fn resume<P: SchedulerPool>(state: &AppState<P>, id: &str) -> Response {
         confirm_name: task_name.as_str().into(),
         reason,
         ..Default::default()
+    };
+    let mut conn = match db::acquire(&state.pool, state.config.statement_timeout).await {
+        Ok(c) => c,
+        Err(e) => return bulk_failure(state, &p, &action, id, e),
     };
     match store::resume_bulk(&mut conn, id, BULK_BUDGET).await {
         Ok(Some(o)) => result(state, &p, &action, id, o),

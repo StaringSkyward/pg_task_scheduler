@@ -32,6 +32,9 @@ pub enum IdentifierError {
     /// The string contains a NUL character, which PostgreSQL text cannot store.
     #[error("identifier must not contain NUL")]
     ContainsNul,
+    /// The string has no non-whitespace character.
+    #[error("must contain a non-whitespace character")]
+    Blank,
     /// A command key is longer than 2048 bytes.
     //
     // The literal "2048" must track `MAX_COMMAND_KEY_BYTES`.
@@ -48,7 +51,7 @@ impl From<std::convert::Infallible> for IdentifierError {
 }
 
 /// The crate-owned identifier policy for [`TaskName`], [`TaskKey`], [`QueueName`], [`WorkerId`],
-/// [`EffectName`], [`Topic`] and (with `cron`) `ScheduleName`.
+/// [`Topic`] and [`ScheduleName`].
 ///
 /// Non-empty, no NUL, no leading/trailing whitespace (per `str::trim`), at most 255 chars.
 /// Every identifier column carries the same rule as a named SQL CHECK
@@ -85,6 +88,21 @@ fn validate_command_key(s: &str) -> Result<(), IdentifierError> {
     Ok(())
 }
 
+/// Policy for [`OperatorName`] and [`ActionReason`]: non-empty, NUL-free, not all whitespace.
+/// Not trimmed and not length-capped.
+fn validate_audit_text(s: &str) -> Result<(), IdentifierError> {
+    if s.is_empty() {
+        return Err(IdentifierError::Empty);
+    }
+    if s.contains('\0') {
+        return Err(IdentifierError::ContainsNul);
+    }
+    if s.trim().is_empty() {
+        return Err(IdentifierError::Blank);
+    }
+    Ok(())
+}
+
 /// Database identity of a task row (`queue_tasks.id`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, DieselNewType)]
 pub struct TaskId(pub i64);
@@ -94,7 +112,6 @@ pub struct TaskId(pub i64);
 pub struct LockToken(pub i64);
 
 /// Identity of a recurring schedule (`scheduler_jobs.id`).
-#[cfg(feature = "cron")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, DieselNewType)]
 pub struct JobId(pub Uuid);
 
@@ -160,22 +177,30 @@ validated_string!(
 );
 
 validated_string!(
-    /// Name of an outbox effect (identifier policy).
-    EffectName
-);
-validated_string!(
     /// Topic of an outbox command (identifier policy).
     Topic
 );
 validated_string!(
     /// Idempotency key of an outbox command: non-empty, no NUL, at most 2048 bytes (the
-    /// outbox's unique index cannot hold more). Hash a longer key, for example a hex SHA-256
-    /// of the `(task_key, effect_name)` tuple.
+    /// outbox's unique index cannot hold more). Hash a longer key, for example as a hex
+    /// SHA-256.
     CommandKey,
     validate_command_key
 );
 
-#[cfg(feature = "cron")]
+validated_string!(
+    /// Who performed an admin action (`queue_admin_actions.operator`): non-empty, NUL-free,
+    /// not all whitespace; kept as given.
+    OperatorName,
+    validate_audit_text
+);
+validated_string!(
+    /// Why an admin action was taken (`queue_admin_actions.reason`): non-empty, NUL-free,
+    /// not all whitespace; kept as given.
+    ActionReason,
+    validate_audit_text
+);
+
 validated_string!(
     /// Unique name of a recurring schedule (`scheduler_jobs.name`), distinct from the
     /// task name its occurrences run.
@@ -199,9 +224,10 @@ impl WorkerId {
 mod identifier_tests {
     use std::str::FromStr;
 
+    use super::ActionReason;
     use super::CommandKey;
-    use super::EffectName;
     use super::IdentifierError;
+    use super::OperatorName;
     use super::QueueName;
     use super::TaskKey;
     use super::TaskName;
@@ -328,14 +354,37 @@ mod identifier_tests {
     }
 
     #[test]
-    fn effect_name_and_topic_follow_the_identifier_policy() {
+    fn topic_follows_the_identifier_policy() {
         assert_eq!(
-            EffectName::try_from(" e"),
+            Topic::try_from(" t"),
             Err(IdentifierError::SurroundingWhitespace)
         );
         assert_eq!(
             Topic::try_from("x".repeat(256)),
             Err(IdentifierError::TooLong)
         );
+    }
+
+    #[test]
+    fn audit_text_needs_a_visible_character_and_no_nul() {
+        assert_eq!(ActionReason::try_from(""), Err(IdentifierError::Empty));
+        for blank in [" ", "\t\n", "\u{3000}", "\u{00A0}"] {
+            assert_eq!(ActionReason::try_from(blank), Err(IdentifierError::Blank));
+            assert_eq!(OperatorName::try_from(blank), Err(IdentifierError::Blank));
+        }
+        assert_eq!(
+            ActionReason::try_from("a\0b"),
+            Err(IdentifierError::ContainsNul)
+        );
+        assert_eq!(
+            OperatorName::try_from("a\0b"),
+            Err(IdentifierError::ContainsNul)
+        );
+        assert_eq!(
+            ActionReason::try_from(" kept as given ").unwrap().as_str(),
+            " kept as given "
+        );
+        assert!(ActionReason::try_from("x".repeat(10_000).as_str()).is_ok());
+        assert!(serde_json::from_str::<ActionReason>("\" \"").is_err());
     }
 }

@@ -7,6 +7,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use chrono::DateTime;
+use chrono::Datelike;
 use chrono::Utc;
 use common::TestDb;
 use diesel_async::AsyncPgConnection;
@@ -94,7 +95,7 @@ async fn add(db: &TestDb, key: &str) -> TaskId {
     )
     .await
     .unwrap()
-    .id
+    .id()
 }
 
 async fn workers(db: &TestDb) -> Vec<WorkerView> {
@@ -204,7 +205,7 @@ async fn registry_reports_last_finished_and_paused() {
 
     done(&db, add(&db, "a").await).await;
     let mut conn = db.pool.get().await.unwrap();
-    store::pause_queue(&mut conn, &q("bulk"), "op", "why")
+    store::pause_queue(&mut conn, &q("bulk"), &common::op(), &common::why())
         .await
         .unwrap();
     drop(conn);
@@ -530,9 +531,14 @@ async fn paused_is_read_when_listed() {
         .await
         .unwrap();
     assert!(
-        store::pause_queue(&mut conn, &q("a"), "op", "r")
-            .await
-            .unwrap()
+        store::pause_queue(
+            &mut conn,
+            &q("a"),
+            &"op".try_into().unwrap(),
+            &"r".try_into().unwrap()
+        )
+        .await
+        .unwrap()
     );
     assert!(store::workers(&mut conn).await.unwrap()[0].queues[0].paused);
     db.cleanup().await;
@@ -619,5 +625,47 @@ async fn a_locked_registry_does_not_delay_reaping() {
     lock.batch_execute("COMMIT").await.unwrap();
     cancel.cancel();
     handle.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn worker_finish_times_across_the_domain_decode() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let reg = WorkerRegistration {
+        worker_id: WorkerId::try_from("w").unwrap(),
+        label: None,
+        status: WorkerStatus::Healthy,
+        last_error: None,
+        queues: ["a", "b"]
+            .map(|n| QueueSlots {
+                name: q(n),
+                limit: 1,
+                in_use: 0,
+                finished_ago: Some(Duration::from_secs(1)),
+            })
+            .to_vec(),
+        task_names: vec![TaskName::try_from("job").unwrap()],
+        lost_after: Duration::from_secs(45),
+    };
+    store::upsert_worker(&mut conn, &reg).await.unwrap();
+    diesel::sql_query(
+        "UPDATE queue_worker_queue_finishes SET last_finished_at = CASE queue \
+             WHEN 'a' THEN '0001-12-31 00:00:00+00 BC'::timestamptz \
+             ELSE '262142-12-31 00:00:00+00'::timestamptz END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let rows = store::workers(&mut conn).await.unwrap();
+    let at = |i: usize| rows[0].queues[i].last_finished_at.unwrap();
+    let ymd = |t: DateTime<Utc>| (t.year(), t.month(), t.day());
+    assert_eq!(ymd(at(0)), (0, 12, 31));
+    assert_eq!(ymd(at(1)), (262_142, 12, 31));
+    store::overview(&mut conn, &Default::default())
+        .await
+        .unwrap();
+    drop(conn);
     db.cleanup().await;
 }

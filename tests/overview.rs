@@ -307,6 +307,54 @@ async fn overview_finds_unhandled_due_names() {
     db.cleanup().await;
 }
 
+/// The due names of `q` the no-handler probe reports when its only worker has `status` and
+/// handles `a`, and `a` and `b` are due there.
+async fn unhandled_with_only_worker(status: WorkerStatus) -> Vec<String> {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let mut reg = registration("q", &["a"]);
+    reg.status = status;
+    store::upsert_worker(&mut conn, &reg).await.unwrap();
+    drop(conn);
+    sql(
+        &db,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, queue) \
+             VALUES ('1', 'a', 'q'), ('2', 'b', 'q')",
+        ),
+    )
+    .await;
+    let o = overview(&db, &OverviewParams::default()).await;
+    db.cleanup().await;
+    o.no_handler
+        .iter()
+        .flat_map(|n| {
+            n.task_names
+                .iter()
+                .map(|t| format!("{}: {}", n.queue.as_str(), t.as_str()))
+        })
+        .collect()
+}
+
+/// A stopping worker claims nothing, so its queue is unserved: the health rule reports it, not
+/// the probe.
+#[tokio::test]
+async fn a_stopping_worker_does_not_serve_its_queue() {
+    assert!(
+        unhandled_with_only_worker(WorkerStatus::Stopping)
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_starting_worker_serves_its_queue() {
+    assert_eq!(
+        unhandled_with_only_worker(WorkerStatus::Starting).await,
+        ["q: b"]
+    );
+}
+
 #[tokio::test]
 async fn overview_lists_paused_and_registered_queues_without_tasks() {
     let db = TestDb::new().await;

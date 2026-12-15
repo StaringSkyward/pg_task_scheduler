@@ -10,6 +10,7 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::SimpleAsyncConnection;
 use futures::StreamExt;
 use pg_task_scheduler::EnqueueOptions;
+use pg_task_scheduler::Enqueued;
 use pg_task_scheduler::IdentifierError;
 use pg_task_scheduler::QueueName;
 use pg_task_scheduler::SchedulerError;
@@ -62,8 +63,7 @@ async fn enqueue_inserts_queued_task() {
     )
     .await
     .unwrap();
-    assert!(e.inserted);
-    assert_eq!(e.status, TaskStatus::Queued);
+    assert!(matches!(e, Enqueued::Inserted { .. }));
     assert_eq!(
         db.scalar(
             "SELECT count(*) AS n FROM queue_tasks \
@@ -95,9 +95,9 @@ async fn duplicate_enqueue_returns_existing_task() {
     )
     .await
     .unwrap();
-    assert_eq!(a.id, b.id);
-    assert!(a.inserted);
-    assert!(!b.inserted);
+    assert_eq!(a.id(), b.id());
+    assert!(matches!(a, Enqueued::Inserted { .. }));
+    assert!(matches!(b, Enqueued::Existing { .. }));
     db.cleanup().await;
 }
 
@@ -124,8 +124,14 @@ async fn concurrent_duplicate_enqueue_creates_one_task() {
         results.push(h.await.unwrap());
     }
     assert_eq!(db.scalar("SELECT count(*) AS n FROM queue_tasks").await, 1);
-    assert!(results.iter().all(|r| r.id == results[0].id));
-    assert_eq!(results.iter().filter(|r| r.inserted).count(), 1);
+    assert!(results.iter().all(|r| r.id() == results[0].id()));
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Enqueued::Inserted { .. }))
+            .count(),
+        1
+    );
     db.cleanup().await;
 }
 
@@ -214,8 +220,8 @@ async fn duplicate_with_reordered_payload_keys_is_not_a_conflict() {
     let second = enqueue::<Email>(&mut conn, key("k"), reordered, EnqueueOptions::immediate())
         .await
         .unwrap();
-    assert_eq!(first.id, second.id);
-    assert!(!second.inserted);
+    assert_eq!(first.id(), second.id());
+    assert!(matches!(second, Enqueued::Existing { .. }));
     db.cleanup().await;
 }
 
@@ -247,7 +253,7 @@ async fn scheduled_enqueue_sets_due_at() {
     let e = enqueue::<Email>(&mut conn, key("later"), json!({}), EnqueueOptions::at(t))
         .await
         .unwrap();
-    assert_eq!(e.due_at, t);
+    assert_eq!(e.due_at(), t);
     db.cleanup().await;
 }
 
@@ -265,7 +271,7 @@ async fn a_due_time_rounds_up_to_the_microsecond() {
     )
     .await
     .unwrap();
-    assert_eq!(e.due_at, want);
+    assert_eq!(e.due_at(), want);
     let stored = db
         .scalar(
             "SELECT count(*) AS n FROM queue_tasks WHERE due_at = '2030-01-01T00:00:00.000001Z'",
@@ -290,7 +296,7 @@ async fn a_leap_second_due_time_is_stored_as_the_next_second() {
     let e = enqueue::<Email>(&mut conn, key("leap"), json!({}), EnqueueOptions::at(leap))
         .await
         .unwrap();
-    assert_eq!(e.due_at, want);
+    assert_eq!(e.due_at(), want);
     db.cleanup().await;
 }
 
@@ -395,7 +401,7 @@ async fn queue_comes_from_task_type_unless_overridden() {
     .await
     .unwrap();
     for (e, want) in [(a, "default"), (b, "bulk"), (c, "urgent")] {
-        let t = store::task(&mut conn, e.id).await.unwrap().unwrap();
+        let t = store::task(&mut conn, e.id()).await.unwrap().unwrap();
         assert_eq!(t.queue.as_str(), want);
     }
     db.cleanup().await;
@@ -416,9 +422,9 @@ async fn same_key_in_another_queue_returns_the_existing_task() {
     )
     .await
     .unwrap();
-    assert!(!second.inserted);
-    assert_eq!(second.id, first.id);
-    let t = store::task(&mut conn, first.id).await.unwrap().unwrap();
+    assert!(matches!(second, Enqueued::Existing { .. }));
+    assert_eq!(second.id(), first.id());
+    let t = store::task(&mut conn, first.id()).await.unwrap().unwrap();
     assert_eq!(t.queue.as_str(), "default");
     db.cleanup().await;
 }
@@ -570,7 +576,7 @@ async fn idempotency_ignores_payload_key_order() {
     )
     .await
     .unwrap();
-    assert!(first.inserted);
+    assert!(matches!(first, Enqueued::Inserted { .. }));
     let second = enqueue::<Email>(
         &mut conn,
         key("order"),
@@ -579,7 +585,7 @@ async fn idempotency_ignores_payload_key_order() {
     )
     .await
     .unwrap();
-    assert!(!second.inserted);
+    assert!(matches!(second, Enqueued::Existing { .. }));
     db.cleanup().await;
 }
 
@@ -787,7 +793,7 @@ async fn enqueue_survives_cleanup_deleting_the_incumbent() {
         .unwrap();
 
     let e = handle.await.unwrap().unwrap();
-    assert!(e.inserted);
+    assert!(matches!(e, Enqueued::Inserted { .. }));
     assert_eq!(
         db.scalar(
             "SELECT count(*) AS n FROM queue_tasks WHERE task_key = 'k' AND status = 'queued'"
@@ -892,8 +898,8 @@ async fn idempotency_matches_equal_sets_in_another_order() {
     let second = enqueue::<MixedTask>(&mut conn, key("set"), b, EnqueueOptions::default())
         .await
         .unwrap();
-    assert!(!second.inserted);
-    assert_eq!(second.id, first.id);
+    assert!(matches!(second, Enqueued::Existing { .. }));
+    assert_eq!(second.id(), first.id());
     db.cleanup().await;
 }
 
@@ -951,5 +957,36 @@ async fn idempotency_with_value_args_keeps_numeric_scale() {
         matches!(r, Err(SchedulerError::IdempotencyConflict(_))),
         "{r:?}"
     );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn enqueue_reports_inserted_then_existing() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let first = enqueue::<Email>(
+        &mut conn,
+        key("k"),
+        json!({"a": 1}),
+        EnqueueOptions::immediate(),
+    )
+    .await
+    .unwrap();
+    let Enqueued::Inserted { id, .. } = first else {
+        panic!("first call must insert: {first:?}");
+    };
+    let second = enqueue::<Email>(
+        &mut conn,
+        key("k"),
+        json!({"a": 1}),
+        EnqueueOptions::immediate(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        second,
+        Enqueued::Existing { id: same, status: TaskStatus::Queued, .. } if same == id
+    ));
+    assert_eq!(first.due_at(), second.due_at());
     db.cleanup().await;
 }

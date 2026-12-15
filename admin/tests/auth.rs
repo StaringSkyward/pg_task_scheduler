@@ -40,7 +40,7 @@ async fn enqueue_one(db: &TestDb) -> i64 {
     )
     .await
     .unwrap()
-    .id
+    .id()
     .0
 }
 
@@ -110,7 +110,7 @@ async fn every_route_401_without_operator() {
             (Method::GET, "/api/jobs".to_owned()),
             (Method::POST, format!("/api/jobs/{job}/pause")),
             (Method::POST, format!("/api/jobs/{job}/resume")),
-            (Method::DELETE, format!("/api/jobs/{job}")),
+            (Method::POST, format!("/api/jobs/{job}/delete")),
         ]);
     }
     for (method, uri) in routes {
@@ -342,8 +342,8 @@ async fn csrf_requires_fetch_metadata_or_exact_public_origin() {
     {
         let resp = send(
             &app,
-            Method::DELETE,
-            "/api/jobs/00000000-0000-0000-0000-000000000000",
+            Method::POST,
+            "/api/jobs/00000000-0000-0000-0000-000000000000/delete",
             &[],
         )
         .await;

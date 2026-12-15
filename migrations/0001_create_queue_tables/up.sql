@@ -40,6 +40,15 @@ $$;
 CREATE DOMAIN queue_timestamptz AS TIMESTAMPTZ
     CHECK (isfinite(VALUE) AND VALUE < '262143-01-01 00:00:00+00');
 
+-- Identifies one installation (one queue schema). Leases record this id so a lease from a
+-- cloned schema cannot drive transitions in the original. Cloning a schema verbatim copies the
+-- id; rotate it with: UPDATE queue_installation SET id = gen_random_uuid();
+CREATE TABLE queue_installation (
+    singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    id UUID NOT NULL DEFAULT gen_random_uuid()
+);
+INSERT INTO queue_installation DEFAULT VALUES;
+
 CREATE TABLE queue_tasks (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 
@@ -179,24 +188,33 @@ CREATE INDEX queue_task_attempts_started_idx
 
 CREATE TABLE queue_outbox (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    task_key TEXT NOT NULL
-        CONSTRAINT queue_outbox_task_key_identifier CHECK (queue_is_identifier(task_key)),
-    effect_name TEXT NOT NULL
-        CONSTRAINT queue_outbox_effect_name_identifier CHECK (queue_is_identifier(effect_name)),
-    -- `CommandKey`'s rule: whitespace allowed, at most 2048 bytes for the unique index.
+    -- The task row that emitted the command. No FK: task retention is independent of the
+    -- outbox's, and identity values never repeat, so the column stays unique after the task goes.
+    task_id BIGINT NOT NULL UNIQUE,
     command_key TEXT NOT NULL UNIQUE
         CONSTRAINT queue_outbox_command_key_length
         CHECK (octet_length(command_key) BETWEEN 1 AND 2048),
-    topic TEXT NOT NULL
-        CONSTRAINT queue_outbox_topic_identifier CHECK (queue_is_identifier(topic)),
-    payload JSONB NOT NULL,
-    created_at queue_timestamptz NOT NULL DEFAULT statement_timestamp(),
-
-    UNIQUE (task_key, effect_name)
+    created_at queue_timestamptz NOT NULL DEFAULT statement_timestamp()
 );
 
 -- Retention cleanup of published rows, oldest first.
 CREATE INDEX queue_outbox_created_idx ON queue_outbox (created_at, id);
+
+-- Every command has exactly one topic and one payload. Completion writes all three rows in
+-- one statement; the reverse keys reject a command without them.
+CREATE TABLE queue_outbox_topics (
+    outbox_id BIGINT PRIMARY KEY REFERENCES queue_outbox (id) ON DELETE CASCADE,
+    topic TEXT NOT NULL
+        CONSTRAINT queue_outbox_topics_topic_identifier CHECK (queue_is_identifier(topic))
+);
+CREATE TABLE queue_outbox_payloads (
+    outbox_id BIGINT PRIMARY KEY REFERENCES queue_outbox (id) ON DELETE CASCADE,
+    payload JSONB NOT NULL
+);
+ALTER TABLE queue_outbox ADD CONSTRAINT queue_outbox_topic_fk
+    FOREIGN KEY (id) REFERENCES queue_outbox_topics (outbox_id) NOT DEFERRABLE;
+ALTER TABLE queue_outbox ADD CONSTRAINT queue_outbox_payload_fk
+    FOREIGN KEY (id) REFERENCES queue_outbox_payloads (outbox_id) NOT DEFERRABLE;
 
 -- Optional: a row exists iff the command awaits a relay. Publication deletes this row.
 CREATE TABLE queue_outbox_pending (

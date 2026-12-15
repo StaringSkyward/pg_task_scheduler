@@ -69,7 +69,7 @@ async fn enqueue_job(db: &TestDb, key: &str, options: EnqueueOptions) -> TaskId 
     )
     .await
     .unwrap()
-    .id
+    .id()
 }
 
 struct Worker {
@@ -173,6 +173,78 @@ async fn a_locked_task_table_degrades_health_and_claims_nothing() {
     db.cleanup().await;
 }
 
+/// An empty `queue_installation` must degrade health instead of looking like an idle queue, and
+/// restoring the row must recover the worker and let a queued task run.
+#[tokio::test]
+async fn missing_installation_row_degrades_health_and_recovers() {
+    let db = TestDb::new().await;
+    let scheduler = Scheduler::builder(db.pool.clone())
+        .stall_timeout(ms(200))
+        .max_poll_interval(ms(50))
+        .register_task::<Job, _, _>(|_ctx, _args| async { Ok(()) })
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut health = scheduler.health();
+    let run = start(scheduler);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        health.wait_for(|h| h.status == HealthStatus::Healthy),
+    )
+    .await
+    .expect("health never became healthy")
+    .unwrap();
+
+    {
+        let mut conn = db.pool.get().await.unwrap();
+        conn.batch_execute("DELETE FROM queue_installation")
+            .await
+            .unwrap();
+    }
+    let degraded = tokio::time::timeout(
+        Duration::from_secs(5),
+        health.wait_for(|h| {
+            h.status == HealthStatus::Degraded
+                && h.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("queue_installation"))
+        }),
+    )
+    .await
+    .expect("health never degraded")
+    .unwrap()
+    .clone();
+    assert!(degraded.last_error.unwrap().contains("queue_installation"));
+
+    let id = enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
+    tokio::time::sleep(ms(300)).await;
+    {
+        let mut conn = db.pool.get().await.unwrap();
+        let task = store::task(&mut conn, id).await.unwrap().unwrap();
+        assert_eq!(task.state.status(), TaskStatus::Queued);
+        assert_eq!(task.attempts, 0);
+        assert!(store::attempts(&mut conn, id).await.unwrap().is_empty());
+    }
+
+    {
+        let mut conn = db.pool.get().await.unwrap();
+        conn.batch_execute("INSERT INTO queue_installation DEFAULT VALUES")
+            .await
+            .unwrap();
+    }
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        health.wait_for(|h| h.status == HealthStatus::Healthy),
+    )
+    .await
+    .expect("health never recovered")
+    .unwrap();
+
+    run.stop().await;
+    db.cleanup().await;
+}
+
 /// A host's session `lock_timeout` stricter than `stall_timeout` still applies to the claim.
 #[tokio::test]
 async fn a_claim_keeps_a_stricter_host_lock_timeout() {
@@ -264,12 +336,19 @@ async fn worker_completes_task_and_reports_healthy() {
         .unwrap()
         .build()
         .unwrap();
-    let health = scheduler.health();
+    let mut health = scheduler.health();
     let run = start(scheduler);
 
     wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
     assert_eq!(outcomes(&db, id).await, [Some("done")]);
-    assert_eq!(health.borrow().status, HealthStatus::Healthy);
+    // Healthy once the reap (and, with `cron`, the materializer) has reported too.
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        health.wait_for(|h| h.status == HealthStatus::Healthy),
+    )
+    .await
+    .expect("health never became healthy")
+    .unwrap();
 
     run.stop().await;
     assert_eq!(health.borrow().status, HealthStatus::Stopped);
@@ -1279,16 +1358,19 @@ async fn outbox_cleanup_wraps_past_a_long_pending_backlog() {
         .get()
         .await
         .unwrap()
-        .batch_execute(
-            "WITH o AS ( \
-                 INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
-                 SELECT 'p' || g, 'e', 'p' || g, 't', '{}', now() - interval '9 days' \
-                 FROM generate_series(1, 40) AS g RETURNING id \
-             ) INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM o; \
-             INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
-             SELECT 'q' || g, 'e', 'q' || g, 't', '{}', now() - interval '8 days' \
-             FROM generate_series(1, 3) AS g",
-        )
+        .batch_execute(&format!(
+            "{}; {}",
+            common::with_outbox(
+                "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+                 SELECT g, 'p' || g, now() - interval '9 days' FROM generate_series(1, 40) AS g",
+                true,
+            ),
+            common::with_outbox(
+                "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+                 SELECT g, 'q' || g, now() - interval '8 days' FROM generate_series(41, 43) AS g",
+                false,
+            ),
+        ))
         .await
         .unwrap();
     let scheduler = Scheduler::builder(db.pool.clone())
@@ -1306,7 +1388,7 @@ async fn outbox_cleanup_wraps_past_a_long_pending_backlog() {
 
     assert!(
         until(Duration::from_secs(20), async || db
-            .scalar("SELECT count(*) AS n FROM queue_outbox WHERE task_key LIKE 'q%'")
+            .scalar("SELECT count(*) AS n FROM queue_outbox WHERE command_key LIKE 'q%'")
             .await
             == 0)
         .await,
@@ -1332,7 +1414,7 @@ async fn outbox_cleanup_wraps_past_a_long_pending_backlog() {
         .unwrap();
     assert!(
         until(Duration::from_secs(10), async || db
-            .scalar("SELECT count(*) AS n FROM queue_outbox WHERE task_key = 'p1'")
+            .scalar("SELECT count(*) AS n FROM queue_outbox WHERE command_key = 'p1'")
             .await
             == 0)
         .await,
@@ -1344,7 +1426,7 @@ async fn outbox_cleanup_wraps_past_a_long_pending_backlog() {
         39
     );
     assert_eq!(
-        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE task_key LIKE 'p%'")
+        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE command_key LIKE 'p%'")
             .await,
         39
     );
@@ -1449,16 +1531,29 @@ async fn slow_claims(db: &TestDb, delay: Duration, fail: bool) {
     .await;
 }
 
-/// Each failed reap pass counts once, however many fail while one claim cycle runs: snapshots
-/// may coalesce, but the run loop adds their cumulative failure delta. The exact count depends
-/// on timing, so this checks a floor far under the ~25 passes; the unit tests in
-/// `src/runtime/worker.rs` pin it exactly.
+/// Each failed reap pass publishes and counts once, eagerly, while the claim loop is held in a
+/// deliberately slow claim. The test counts failed passes independently in PostgreSQL (a
+/// non-transactional sequence advanced by the BEFORE INSERT trigger that runs before the failing
+/// `reap_blocked` CHECK constraint, so the rolled-back insert still counts) and checks that
+/// health's streak equals the passes observed when that slow claim's task completes.
 #[tokio::test]
 async fn every_failed_reap_pass_counts_once() {
     let db = TestDb::new().await;
     block_reaps(&db).await;
     slow_claims(&db, ms(500), false).await;
-    enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
+    // Independent count of failed reap passes: every attempt insert for `lease_expired` runs
+    // this BEFORE trigger, which advances a sequence. Sequence increments are not transactional,
+    // so they survive the statement rolling back on the `reap_blocked` CHECK rejection.
+    db.install(
+        "CREATE SEQUENCE failed_reap_passes; \
+         CREATE FUNCTION count_failed_reap() RETURNS trigger AS $$ \
+         BEGIN PERFORM nextval('failed_reap_passes'); RETURN NEW; END $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER count_failed_reap BEFORE INSERT ON queue_task_attempts \
+         FOR EACH ROW WHEN (NEW.outcome IS NOT DISTINCT FROM 'lease_expired') \
+         EXECUTE FUNCTION count_failed_reap();",
+    )
+    .await;
+    let slow = enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
     let scheduler = Scheduler::builder(db.pool.clone())
         .reaper_interval(ms(20)) // some 25 failed passes during the 0.5 s claim
         .max_poll_interval(Duration::from_secs(60))
@@ -1469,27 +1564,51 @@ async fn every_failed_reap_pass_counts_once() {
     let mut health = scheduler.health();
     let run = start(scheduler);
 
-    // The first report comes from the claim cycle that holds the loop for 0.5 s.
-    let first = tokio::time::timeout(
+    // Independent boundary: the slow 500 ms claim has finished and its task has completed (about
+    // 25 failed reap passes at 20 ms). Then freeze the reaper where it cannot reach the failing
+    // insert: an ACCESS EXCLUSIVE lock on queue_tasks waits for any statement already running
+    // and blocks the next reap before its CTE touches the table, so the sequence stops moving.
+    // Any pass that already failed has incremented it; once its record reaches health, the
+    // snapshot below is read once.
+    wait_for(&db, slow, TaskStatus::Done, Duration::from_secs(10)).await;
+    let mut lock = db.lock_table("queue_tasks").await;
+    #[derive(diesel::QueryableByName)]
+    struct SequenceValue {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let mut conn = db.pool.get().await.unwrap();
+    let observed = diesel::sql_query("SELECT last_value AS n FROM failed_reap_passes")
+        .get_result::<SequenceValue>(&mut conn)
+        .await
+        .unwrap()
+        .n;
+    let last = tokio::time::timeout(
         Duration::from_secs(10),
-        health.wait_for(|h| h.status == HealthStatus::Degraded),
+        health.wait_for(|h| h.consecutive_failures >= observed as u64),
     )
     .await
-    .expect("health never degraded")
+    .expect("health never caught up with the counted reap failures")
     .unwrap()
     .clone();
+    assert_eq!(last.status, HealthStatus::Degraded, "{last:?}");
     assert!(
-        first
-            .last_error
+        last.last_error
             .as_deref()
-            .unwrap()
-            .contains("reap_blocked")
+            .unwrap_or_default()
+            .contains("reap_blocked"),
+        "{last:?}"
     );
     assert!(
-        first.consecutive_failures >= 5,
-        "failed reap passes were collapsed: {first:?}"
+        observed >= 5,
+        "too few failed reap passes ({observed}) for the 0.5 s claim"
+    );
+    assert_eq!(
+        last.consecutive_failures, observed as u64,
+        "failed reap passes were collapsed or overcounted: {last:?}, observed {observed}"
     );
 
+    lock.batch_execute("COMMIT").await.unwrap();
     run.stop().await;
     db.cleanup().await;
 }

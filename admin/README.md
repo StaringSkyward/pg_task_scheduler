@@ -5,7 +5,8 @@ An optional admin UI and JSON API for
 workers registered, are tasks being dequeued and completed, and if not, why not
 and how big is the problem? Below that it lists workers and tasks, shows a task's
 attempts and audit trail, and lets an operator cancel, replay, bulk cancel or
-replay by task name, and pause or resume a queue.
+replay by task name, pause or resume a queue, and (with `cron`) pause, resume or
+delete a schedule.
 
 It is a separate crate so that an application that doesn't use it takes on none
 of its HTTP dependencies. Cancel, pause and the worker registry themselves live
@@ -266,11 +267,12 @@ GRANT INSERT, UPDATE ON queue_task_attempts TO pg_task_admin;
 GRANT INSERT ON queue_admin_actions, queue_admin_action_tasks TO pg_task_admin;
 GRANT DELETE ON queue_task_errors TO pg_task_admin;
 GRANT INSERT, DELETE ON queue_pauses TO pg_task_admin;
--- only with the `cron` feature (/api/jobs): list and delete (the delete's cascade
--- removes the cursor); pause and resume lock the job row (FOR KEY SHARE needs
--- UPDATE) and add or remove its pause
+-- only with the `cron` feature (/api/jobs): list, with each job's rejection; pause,
+-- resume and delete lock the job row (FOR UPDATE needs UPDATE), then add or remove
+-- its pause or delete it (the cascade removes the cursor and the rejection), and
+-- write the audit row granted above
 GRANT SELECT, UPDATE, DELETE ON scheduler_jobs TO pg_task_admin;
-GRANT SELECT ON scheduler_job_cursors TO pg_task_admin;
+GRANT SELECT ON scheduler_job_cursors, scheduler_job_rejections TO pg_task_admin;
 GRANT SELECT, INSERT, DELETE ON scheduler_job_pauses TO pg_task_admin;
 ```
 
@@ -278,18 +280,28 @@ These grants are checked by `admin/tests/role_grants.rs`, which reads this
 recipe and runs every page and action as such a role.
 A role with only the `SELECT` grants can view the pages but not act.
 
-Page reads run in a transaction that sets `statement_timeout` (5 s by default)
-and `idle_in_transaction_session_timeout` to the same value, so no page statement
-runs longer than that. If a client disconnects mid-read, the transaction stays
-open on its pooled connection until the next checkout; the idle timeout makes
-the server end that session after the same 5 s, releasing its locks. Actions,
-and the bulk confirm page's count, run outside that transaction, as their own
-statements. A single cancel never waits on a row lock (it retries for up to 2 s,
-then reports the task busy); a single replay locks a dead or cancelled row,
-which nothing else normally holds; a bulk run lasts up to its 10 s budget plus
-one batch. A single replay and each bulk replay batch set `lock_timeout`,
-`statement_timeout` and `idle_in_transaction_session_timeout` to 30 s (keeping
-a stricter session value), so a dropped replay cannot leave its row locked.
+Reads (the pages, the JSON API's reads, the bulk confirm page's count and
+Continue's action lookup) run in a transaction that bounds `lock_timeout`,
+`statement_timeout` and `idle_in_transaction_session_timeout` by
+`statement_timeout` (5 s by default), keeping a stricter value the host's
+session already has, so no read statement runs longer than that. If a client
+disconnects mid-read, the transaction stays open on its pooled connection until
+the next checkout; the idle timeout makes the server end that session after the
+same 5 s, releasing its locks. Every request also waits at most
+`statement_timeout` for a pool connection, then fails with 503. A
+`statement_timeout` of zero means no bound: reads keep the host's settings, and
+pool waits are unlimited.
+
+Actions run in their own transactions, bounded by the core at 30 s per
+statement: replay, queue and schedule pause and resume, schedule delete, a bulk
+start, its action lookup and each bulk batch set `lock_timeout`,
+`statement_timeout` and `idle_in_transaction_session_timeout` to 30 s (keeping a
+stricter session value), so a dropped action cannot leave its rows locked. A single cancel never
+waits on a row lock: it retries for up to 2 s, then reports the task busy (409),
+and each try is bounded by what is left of the 2 s (at least 100 ms). A cancel that times out, for
+example on a table lock held elsewhere, is an error (500), not busy. A bulk run
+keeps starting batches for `BULK_BUDGET` (10 s), so it lasts up to 10 s plus one
+batch: that is the budget for starting another batch, not a per-statement bound.
 
 ## Configuration reference
 
@@ -303,10 +315,10 @@ keys, which map onto it. Unknown TOML keys are an error.
 | `refresh_seconds` | `refresh_seconds` | 10 | Page auto-refresh; 0 turns it off. |
 | `overview_cache` | `overview_cache_seconds` | 5 s | The overview is computed at most once per this, shared by every viewer. |
 | `page_size` | (none) | 50 | Rows per list page; positive. |
-| `statement_timeout` | `statement_timeout_seconds` | 5 s | Limit on each page-read statement, and on idle time inside a page read's transaction. 0 means no timeout; a positive value rounds up to whole milliseconds. |
+| `statement_timeout` | `statement_timeout_seconds` | 5 s | Limit on each read statement and lock wait, on idle time inside a read's transaction, and on each wait for a pool connection; a stricter host setting is kept. 0 means no bound and keeps the host's settings; a positive value rounds up to whole milliseconds. |
 | `overview.window` | `window_seconds` | 1 h | How far back the Done and Dead columns and the failure groups look. |
 | `overview.count_cap` | `count_cap` | 10,000 | Most rows any count reads (positive); larger counts show as `10,000+`. Also caps the bulk confirm count. |
-| `overview.no_handler_probe` | (none) | 100 | Oldest due tasks per queue checked for task names no live worker handles. |
+| `overview.no_handler_probe` | (none) | 100 | Oldest due tasks per queue checked for task names no serving worker handles. |
 | `overview.failure_groups` | (none) | 20 | Failure groups shown. |
 | `overview.recent_actions` | (none) | 10 | Recent admin actions shown. |
 | `thresholds.default.backlog_after` | `[thresholds] backlog_after_seconds` | 5 min | When a queue's oldest due task makes it `backlog`. |
@@ -368,9 +380,18 @@ strings, so any name works, `/`, `&` and `#` included.
 | `GET /bulk?action=cancel\|replay&task_name=…[&queue=…][&error_filter=any\|missing\|exact[&error=…]]`, `POST /bulk` | Confirm page with the capped match count, then one budgeted run. The error filter is for `replay` only, and `error` is only for `exact` (400 otherwise); a cancel with a `missing` or `exact` filter is 400. When the budget ran out, Continue posts only the `action_id` and runs more batches of the same action; otherwise Run again starts a new action with the same filters (rows locked by other work are skipped). |
 | `GET /api/tasks/:id` | The task as JSON. `task_key` is `{"valid": "<key>"}`, or `{"invalid": {"text": "...", "error": "..."}}` when the stored key breaks the identifier rule (possible only in a database whose identifier CHECK was dropped by hand): its text, and why it is invalid. `payload` is `{"json": <arguments>}`, or `{"unreadable": {"text": "...", "error": "..."}}` when the stored payload does not parse: its text as PostgreSQL prints it, and why it does not parse. |
 | `POST /api/tasks/:id/replay` | JSON body `{"reason": "…"}`; 204, 400 if the reason is blank, or 409 if the task is not dead or cancelled. |
-| `GET /api/jobs`, `POST /api/jobs/:id/pause`, `POST /api/jobs/:id/resume`, `DELETE /api/jobs/:id` | Cron schedules (`cron` feature only). |
+| `GET /api/jobs` | Cron schedules (`cron` feature only). |
+| `POST /api/jobs/:id/pause`, `/api/jobs/:id/resume`, `/api/jobs/:id/delete` | Pause, resume or delete a cron schedule (`cron` feature only). JSON body `{"reason": "…"}`; 204, 400 if the reason is blank, or 404 if no schedule has that id. Pausing a paused schedule or resuming an active one is 204 and changes nothing. |
 
-Every action needs a non-empty reason (400 otherwise). A bulk action also needs
+Every action needs a non-empty reason (400 otherwise). Each one, schedule
+pause, resume and delete included, records the authenticated operator and the
+reason in `queue_admin_actions`, in the transaction that makes the change: if
+the audit row cannot be written, nothing changes. A queue or schedule pause or resume that
+changes nothing (pausing a paused one, resuming an active one) records nothing. A schedule's audit row names its job and the schedule, and outlives a
+deleted schedule. A JSON action's body without `reason` is the same 400
+`a reason is required` as a blank one; malformed JSON is a 400 of its own, a
+`reason` that is null or not a string is Axum's 422, and a content type other
+than `application/json` is 415. A bulk action also needs
 the task name typed again. Lists show "Next" links only, with no page numbers or
 totals. Pages reload every `refresh_seconds`, except while a form field has
 focus, and never on the bulk confirm and result pages or on a failed action's
@@ -386,9 +407,9 @@ live worker; dismissing it lasts until that set of queues changes.
 | Status (reason) | Meaning | What to do |
 | --- | --- | --- |
 | **paused** | An operator paused the queue. No worker claims from it; running tasks finish. | Resume it when ready. Recent actions show who paused it and why. |
-| **stalled** (no live worker) | Tasks are due and no live, registered worker serves the queue. | Start or fix a worker that serves this queue. On the Workers page, check for lost workers. |
-| **stalled** (nothing finished in 5m) | Tasks are due, and every live worker serving the queue last finished a task there (or, if it never has, started) more than `stall_after` ago. | Look at the Running list: handlers that run for minutes or hang hold every slot. Check workers' status and last error on the Workers page (a `degraded` worker is failing to claim). For a queue whose normal tasks run longer than `stall_after`, raise its threshold. |
-| **backlog** (N task names have no handler) | The oldest due task has waited longer than `backlog_after`, and N due task names have no handler on any live worker serving the queue. Those tasks never run. | Register the handlers, or route those tasks to a queue whose workers have them. The "No handler" section names them. |
+| **stalled** (no live worker) | Tasks are due and no registered worker serves the queue: none is live, or every live one is `stopping`. | Start or fix a worker that serves this queue. On the Workers page, check for lost and stopping workers. |
+| **stalled** (nothing finished in 5m) | Tasks are due, and every worker serving the queue last finished a task there (or, if it never has, started) more than `stall_after` ago. | Look at the Running list: handlers that run for minutes or hang hold every slot. Check workers' status and last error on the Workers page (a `degraded` worker is failing to claim). For a queue whose normal tasks run longer than `stall_after`, raise its threshold. |
+| **backlog** (N task names have no handler) | The oldest due task has waited longer than `backlog_after`, and N due task names have no handler on any worker serving the queue. Those tasks never run. | Register the handlers, or route those tasks to a queue whose workers have them. The "No handler" section names them. |
 | **backlog** (all N slots busy) | The oldest due task waited longer than `backlog_after`, and running tasks fill every slot the serving workers offer. | Add instances or raise the queue's limit, or find handlers that run too long. |
 | **backlog** (oldest due task waited X) | The oldest due task waited longer than `backlog_after`, though slots are free and every checked name has a handler. | Look for a degraded worker (claim errors), an undersized pool, rows held by long DB-contained transactions, or due task names beyond the oldest 100 that no worker handles. |
 | **healthy** | None of the above. A queue with nothing due is healthy, even with no worker. | Nothing. |

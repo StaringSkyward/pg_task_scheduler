@@ -492,15 +492,20 @@ async fn cleanup_keeps_an_old_pending_outbox_row() {
     let mut conn = db.pool.get().await.unwrap();
     exec(
         &mut conn,
-        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
-         VALUES ('a', 'e', 'a', 't', '{}', now() - interval '9 days'), \
-                ('b', 'e', 'b', 't', '{}', now() - interval '9 days')",
+        &common::with_outbox(
+            "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+             VALUES (1, 'a', now() - interval '9 days')",
+            false,
+        ),
     )
     .await;
     exec(
         &mut conn,
-        "INSERT INTO queue_outbox_pending (outbox_id) \
-         SELECT id FROM queue_outbox WHERE task_key = 'b'",
+        &common::with_outbox(
+            "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+             VALUES (2, 'b', now() - interval '9 days')",
+            true,
+        ),
     )
     .await;
     let retention = Retention {
@@ -513,13 +518,13 @@ async fn cleanup_keeps_an_old_pending_outbox_row() {
     assert_eq!(
         db.scalar(
             "SELECT count(*) AS n FROM queue_outbox o \
-             JOIN queue_outbox_pending p ON p.outbox_id = o.id WHERE o.task_key = 'b'",
+             JOIN queue_outbox_pending p ON p.outbox_id = o.id WHERE o.command_key = 'b'",
         )
         .await,
         1
     );
     assert_eq!(
-        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE task_key = 'a'")
+        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE command_key = 'a'")
             .await,
         0
     );
@@ -533,18 +538,20 @@ async fn cleanup_deletes_published_outbox_behind_old_pending_backlog() {
     let mut conn = db.pool.get().await.unwrap();
     exec(
         &mut conn,
-        "WITH o AS ( \
-             INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
-             SELECT 'p' || g, 'e', 'p' || g, 't', '{}', now() - interval '9 days' \
-             FROM generate_series(1, 5) AS g RETURNING id \
-         ) INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM o",
+        &common::with_outbox(
+            "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+             SELECT g, 'p' || g, now() - interval '9 days' FROM generate_series(1, 5) AS g",
+            true,
+        ),
     )
     .await;
     exec(
         &mut conn,
-        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
-         SELECT 'q' || g, 'e', 'q' || g, 't', '{}', now() - interval '8 days' \
-         FROM generate_series(1, 3) AS g",
+        &common::with_outbox(
+            "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+             SELECT g, 'q' || g, now() - interval '8 days' FROM generate_series(101, 103) AS g",
+            false,
+        ),
     )
     .await;
     let retention = Retention {
@@ -555,7 +562,7 @@ async fn cleanup_deletes_published_outbox_behind_old_pending_backlog() {
     let s = store::cleanup(&mut conn, &retention).await.unwrap();
     assert_eq!(s.outbox, 3);
     assert_eq!(
-        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE task_key LIKE 'q%'")
+        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE command_key LIKE 'q%'")
             .await,
         0
     );
@@ -575,19 +582,21 @@ async fn cleanup_outbox_deletion_budget_bounds_one_call() {
     let mut conn = db.pool.get().await.unwrap();
     exec(
         &mut conn,
-        "WITH o AS ( \
-             INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
-             SELECT 'p' || g, 'e', 'p' || g, 't', '{}', now() - interval '9 days' \
-             FROM generate_series(1, 3) AS g RETURNING id \
-         ) INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM o",
+        &common::with_outbox(
+            "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+             SELECT g, 'p' || g, now() - interval '9 days' FROM generate_series(1, 3) AS g",
+            true,
+        ),
     )
     .await;
     exec(
         &mut conn,
-        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
-         SELECT 'q' || g, 'e', 'q' || g, 't', '{}', \
-                now() - interval '8 days' + g * interval '1 minute' \
-         FROM generate_series(1, 5) AS g",
+        &common::with_outbox(
+            "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+             SELECT 100 + g, 'q' || g, now() - interval '8 days' + g * interval '1 minute' \
+             FROM generate_series(1, 5) AS g",
+            false,
+        ),
     )
     .await;
     let retention = Retention {
@@ -601,7 +610,7 @@ async fn cleanup_outbox_deletion_budget_bounds_one_call() {
     let s = store::cleanup(&mut conn, &retention).await.unwrap();
     assert_eq!(s.outbox, 4);
     assert_eq!(
-        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE task_key LIKE 'q%'")
+        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE command_key LIKE 'q%'")
             .await,
         1
     );
@@ -622,9 +631,14 @@ async fn replay_requeues_dead_task_and_audits() {
         .await
         .unwrap();
     assert!(
-        replay(&mut conn, c.lease.task_id(), "ops@example", "fixed config")
-            .await
-            .unwrap()
+        replay(
+            &mut conn,
+            c.lease.task_id(),
+            &"ops@example".try_into().unwrap(),
+            &"fixed config".try_into().unwrap()
+        )
+        .await
+        .unwrap()
     );
     let t = store::task(&mut conn, c.lease.task_id())
         .await
@@ -658,11 +672,25 @@ async fn replay_refuses_non_dead_task() {
     let mut conn = db.pool.get().await.unwrap();
     enqueue_key(&mut conn, "k", 3).await;
     let id = claim_one(&mut conn).await.unwrap().lease.task_id(); // running
-    assert!(!replay(&mut conn, id, "op", "r").await.unwrap());
     assert!(
-        !replay(&mut conn, pg_task_scheduler::TaskId(999_999), "op", "r")
-            .await
-            .unwrap()
+        !replay(
+            &mut conn,
+            id,
+            &"op".try_into().unwrap(),
+            &"r".try_into().unwrap()
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !replay(
+            &mut conn,
+            pg_task_scheduler::TaskId(999_999),
+            &"op".try_into().unwrap(),
+            &"r".try_into().unwrap()
+        )
+        .await
+        .unwrap()
     );
     assert_eq!(
         db.scalar("SELECT count(*) AS n FROM queue_admin_actions WHERE action = 'replay'")
@@ -682,9 +710,14 @@ async fn replayed_task_is_claimable_and_records_new_attempt() {
         .await
         .unwrap();
     assert!(
-        replay(&mut conn, c.lease.task_id(), "op", "r")
-            .await
-            .unwrap()
+        replay(
+            &mut conn,
+            c.lease.task_id(),
+            &"op".try_into().unwrap(),
+            &"r".try_into().unwrap()
+        )
+        .await
+        .unwrap()
     );
     let again = claim_one(&mut conn).await.unwrap();
     assert_eq!(again.lease.attempt_no(), AttemptNo::FIRST);
@@ -718,10 +751,11 @@ async fn queue_stats_reports_counts_depth_and_outbox() {
     insert_terminal(&mut conn, "x", "dead", "1 day").await;
     exec(
         &mut conn,
-        "WITH o AS (INSERT INTO queue_outbox \
-             (task_key, effect_name, command_key, topic, payload, created_at) \
-         VALUES ('o', 'e', 'o', 't', '{}', now() - interval '1 minute') RETURNING id) \
-         INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM o",
+        &common::with_outbox(
+            "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+             VALUES (1, 'o', now() - interval '1 minute')",
+            true,
+        ),
     )
     .await;
 

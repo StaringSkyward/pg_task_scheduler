@@ -56,7 +56,7 @@ changed and why.
 - **Why:** An operator opening the page during an incident needs the verdict
   before the detail.
 - **Expected behaviour:** The overview, top to bottom: an alert for queues that
-  are paused or have due tasks and no live worker; a workers summary (live,
+  are paused or have due tasks and no serving worker; a workers summary (live,
   lost, last seen); one row per queue with a status and its reason, and its
   queued, due, done and dead counts; failure
   groups; due task names with no handler; the last 10 admin actions; links to
@@ -126,6 +126,20 @@ changed and why.
   stored key that breaks the identifier rule. It was a string, and such a task
   could not be read at all
   ([Review decisions, entry 44](ReviewDecisions.md#44-a-dead-letter-with-an-invalid-task-key-can-be-opened)).
+- **Changed by review 2026-11-30:** `GET /api/jobs` rows gain `cron_error`
+  (why the stored cron does not parse, or `null`), `rejection` (the
+  materializer's diagnostic, or `null`) and `materializes` (whether the
+  materializer creates the schedule's tasks: not paused, not rejected, and its cron parses), and a
+  schedule whose stored cron does not parse is listed with its text
+  (`api::list_jobs_returns_view`). Schedule pause, resume and delete are
+  `POST /api/jobs/:id/pause`, `/resume` and `/delete`, each with a JSON body
+  `{"reason": "…"}` parsed as replay's is, and audited (§1.6). `DELETE
+  /api/jobs/:id` is removed: no method is routed at that path, so it is 404
+  (`api::delete_route_is_post_only`). A POST matches pause and resume, and a
+  proxy need not forward a DELETE's body. A body without `reason` is the same
+  400 `a reason is required` as a blank one, malformed JSON is axum's own 400,
+  and a non-JSON content type is 415, on these routes and replay's
+  (`api::schedule_routes_reason_boundary`, `api::replay_route_reason_boundary`).
 - **Debug redaction:** `TaskView` and `Attempt` expose `lock_token` as public
   inspection data and derive `Debug`, so their `Debug` output does not redact
   it. The ownership types do: `TaskLease` and `PoisonedClaim` print it as
@@ -157,10 +171,10 @@ changed and why.
 ### 1.6 One audit row per action, and a row per task it changed
 
 - **Source:** spec §5.6 (call).
-- **Decision:** Each replay, cancel, pause or resume writes one
+- **Decision:** Each replay, cancel, pause, resume or schedule delete writes one
   `queue_admin_actions` row: the action, a bulk action's filter (`task_name`,
-  `queue`, `error_filter`, `last_error_filter`), `max_task_id`, `operator`,
-  `reason` and `at`.
+  `queue`, `error_filter`, `last_error_filter`), `max_task_id`, a schedule
+  action's `job_id` and `schedule_name`, `operator`, `reason` and `at`.
   The row never changes after its insert. A single replay or cancel names its
   task in `task_id` and has `affected = 1`; it writes no membership row. A bulk
   replay or cancel has no `task_id`, and each task it changes is a
@@ -195,6 +209,20 @@ changed and why.
   imports of every valid shape remain readable
   (`admin_audit::recent_actions_read_every_valid_imported_shape`)
   ([Review decisions, entry 90](ReviewDecisions.md#90-a-single-action-names-its-task-membership-proves-bulk)).
+- **Changed by review 2026-11-30:** schedule pause, resume and delete were
+  unaudited. Now `store::pause_schedule`, `resume_schedule` and
+  `delete_schedule` lock the job, apply the change and, only when it changed
+  something, insert a row with `action` `pause`, `resume` or the new `delete`,
+  and the job's `job_id` and `schedule_name`, all in one transaction. The shape
+  CHECK gives a schedule action those two columns and no queue or task; every
+  other action has neither. Neither has a foreign key, so a deleted schedule
+  keeps its record. Pausing a paused schedule writes nothing
+  (`admin_audit::schedule_actions_are_audited_only_when_they_change_something`),
+  and a failed audit insert rolls the change back
+  (`admin_audit::a_failed_audit_insert_rolls_back_the_schedule_delete`). Recent
+  actions show `pause schedule nightly`, with `affected` 0, as a queue pause's
+  is (`pages::overview_lists_a_schedule_action`). The plain `jobs::pause`,
+  `resume` and `delete` stay unaudited, for host code.
 
 ### 1.7 `queue_tasks.admin_action_id` points at the last action
 
@@ -548,24 +576,47 @@ changed and why.
   (`cache::tests::expires_after_ttl`). After a database outage, the error page
   can persist for up to 5 s after recovery.
 
-### 3.7 A statement timeout on page reads; actions run outside it
+### 3.7 `statement_timeout` bounds reads and pool waits; the core bounds actions
 
-- **Source:** spec §6.1 (call: about 5 s).
-- **Decision:** Every page read runs in a transaction whose first statement sets
-  `statement_timeout` (default 5 s, via `set_config(…, true)`), and the same
-  idle-in-transaction timeout (§3.13); both end with the transaction. Actions
-  (cancel, replay, pause, bulk) run on a plain connection as their own
-  statements.
-- **Why:** No page query runs longer than the timeout, and no read cut off
-  mid-transaction holds its connection's locks longer than that (§3.13).
-  Actions have their own bounds (§5).
-- **Expected behaviour:** Both timeouts apply inside the read and are gone after
-  it (`api::read_sets_statement_timeout_for_its_transaction_only`). A page whose
-  read exceeds it is a 503 error page; the JSON API answers 500 (503 only when
-  no connection is available). **Divergence:** the bulk confirm page's
-  count also runs outside the read transaction, so a slow `count_cancellable`
-  over a large live backlog (§3.2) is not cut off at 5 s; it is still capped at
-  `count_cap` matching rows.
+- **Source:** spec §6.1 (call: about 5 s); review 2026-11-30 #11 (call).
+- **Decision:** Every read (`db::read`: the pages, the JSON API's reads, the
+  bulk confirm page's count and Continue's action lookup) runs in a transaction
+  whose first statement is the core's `set_timeouts(statement_timeout)`. It
+  bounds `lock_timeout`, `statement_timeout` and the idle-in-transaction
+  timeout (§3.13) by the setting (default 5 s), keeping a stricter non-zero
+  value the host's session already has; all three end with the transaction.
+  Every handler also waits at most `statement_timeout` for a pool connection
+  (`db::acquire`); running out is a pool error. Zero means no bound: a read
+  sets nothing and keeps the host's settings, and a pool wait is unlimited.
+  Actions (cancel, replay, queue and schedule pause and resume, schedule delete,
+  bulk) run their own transactions, which the core bounds at 30 s per statement
+  (§5.6 for cancel). `BULK_BUDGET` (10 s) is the budget for starting another
+  batch, not a per-statement bound.
+- **Why:** No read statement or pool wait runs longer than the timeout, no
+  read cut off mid-transaction holds its connection's locks longer than that
+  (§3.13), and a host's stricter session bound is never loosened. Zero skips
+  the call because the core's budget never goes below 1 ms, which would give
+  every read a 1 ms limit.
+- **Expected behaviour:** All three timeouts apply inside the read and are gone
+  after it (`api::read_sets_statement_timeout_for_its_transaction_only`). A
+  host's `statement_timeout` of 50 ms survives a 30 s admin read
+  (`api::read_keeps_a_stricter_host_statement_timeout`); with zero the read
+  sees `0` and a 50 ms sleep succeeds
+  (`api::read_with_zero_timeout_keeps_host_settings`). With the pool's one
+  connection held and a 200 ms setting, `GET /overview` answers 503 within 2 s
+  (`actions::an_exhausted_pool_fails_within_the_bound`); with
+  `queue_admin_actions` locked, Continue answers its failure page, still
+  offering Continue, within 2 s
+  (`actions::continue_lookup_under_a_relation_lock_fails_within_the_bound`). A
+  page whose read exceeds the bound is a 503 error page; the JSON API answers
+  500 (503 only when no connection is available). Pause, resume and a bulk
+  start bound their transactions at 30 s (`pause::pause_and_resume_queue_bound_their_transactions`,
+  `bulk::start_bulk_bounds_its_insert`), and so do the schedule actions
+  (`admin_audit::schedule_actions_bound_their_transactions`).
+- **Changed by review 2026-11-30:** the read set `statement_timeout` and the
+  idle timeout unconditionally, overriding a stricter host value; the pool wait,
+  the confirm count and Continue's lookup were unbounded; pause, resume, a bulk
+  start and its lookup ran without the 30 s bound.
 
 ### 3.8 Small pages, keyset paging, next links only
 
@@ -669,8 +720,8 @@ changed and why.
 ### 3.13 Transactions left idle are ended by the server
 
 - **Source:** **Ledger ruling (final review)**.
-- **Decision:** `db::read` also sets `idle_in_transaction_session_timeout` to
-  the statement timeout, and the core cron materializer's per-job transaction
+- **Decision:** `db::read` also bounds `idle_in_transaction_session_timeout`
+  by the statement timeout (keeping a stricter value, and setting nothing when it is zero, as in §3.7), and the core cron materializer's per-job transaction
   (`store::materialize_due_jobs`) sets it to 30 s, both with
   `set_config(…, true)` inside the transaction.
 - **Why:** When a future holding a transaction is dropped (a client disconnects
@@ -718,8 +769,8 @@ changed and why.
   queue).
 - **Decision:** For each queue, the first rule that matches:
   1. **paused**: the queue has a `queue_pauses` row. Reason `paused`.
-  2. **stalled**: tasks are due, and either no live worker serves the queue
-     (reason `no live worker`), or no serving worker has finished a task there,
+  2. **stalled**: tasks are due, and either no worker serves the queue (§4.4;
+     reason `no live worker`), or no serving worker has finished a task there,
      or if it never has, started, within `stall_after` (reason
      `nothing finished in 5m`).
   3. **backlog**: the oldest due task has waited longer than `backlog_after`.
@@ -762,31 +813,41 @@ changed and why.
   1800`, `bulk` uses 30 min for backlog and the default for stall
   (`pg-task-admin config::parses_full_example`).
 
-### 4.4 Lost workers never serve a queue
+### 4.4 Lost and stopping workers never serve a queue
 
 - **Source:** spec §5.2 (call).
 - **Decision:** A worker whose row has not been written for 3 ×
-  `registry_interval` is lost. Lost workers are listed greyed out and never
-  count as serving a queue, in the status rules, the slot totals or the
-  no-handler check.
-- **Why:** A killed process leaves its row behind; counting it would hide the
-  outage.
+  `registry_interval` is lost. Lost workers are listed greyed out, and stopping
+  workers are listed too, but neither counts as serving a queue
+  (`WorkerView::serves`), in the queue rows, the status rules, the slot totals,
+  the alert or the no-handler check. The stall reason is a typed
+  `QueueReason`; the page renders its text, and the alert matches its
+  `NoServingWorker` variant, not the text.
+- **Why:** A killed process leaves its row behind, and a stopping worker claims
+  nothing more; counting either would hide the outage.
 - **Expected behaviour:** A due task in `email` whose only worker row is lost:
   the alert lists `email` and the row reads `stalled`, `no live worker`
-  (`pages::lost_worker_does_not_serve_queue`).
+  (`pages::lost_worker_does_not_serve_queue`). A queue whose only worker is
+  stopping reads `stalled`, `no live worker`
+  (`health::tests::a_stopping_worker_does_not_serve`).
+- **Changed by review 2026-11-30:** a stopping worker counted as serving until
+  it read as lost, and the alert matched the reason's text.
 
 ### 4.5 No-handler probe
 
 - **Source:** spec §6.4 item 5 (call: oldest 100 due tasks per queue).
-- **Decision:** For each queue with due tasks and a live worker, read the
-  task names of the oldest `no_handler_probe` (100) due rows and report those
-  that no live serving worker lists in `task_names`. A queue with no live worker
-  is left to the status rule.
+- **Decision:** For each queue with due tasks and a serving worker (§4.4), read
+  the task names of the oldest `no_handler_probe` (100) due rows and report
+  those that no serving worker lists in `task_names`. A queue with no serving
+  worker is left to the status rule.
 - **Why:** Claims filter on registered names, so such a task is never dequeued.
   A full scan of due rows would be unbounded.
 - **Expected behaviour:** A live worker serving `default` with handler `a`, due
   tasks `a` and `b`: "No handler" lists `default: b`
-  (`overview::overview_finds_unhandled_due_names`). Names that first appear
+  (`overview::overview_finds_unhandled_due_names`). A queue whose only worker
+  is stopping reports nothing there; a starting worker serves
+  (`overview::a_stopping_worker_does_not_serve_its_queue`,
+  `overview::a_starting_worker_serves_its_queue`). Names that first appear
   beyond the oldest 100 due rows are not reported; the queue still turns
   backlog once its oldest due task is old enough.
 
@@ -824,7 +885,7 @@ changed and why.
 - **Source:** spec §2 goal 6 (user: queues with no registered worker; call:
   plus paused queues, dismissal).
 - **Decision:** A dismissible alert at the top lists queues that are stalled
-  with `no live worker`, and paused queues. Dismissal is stored in the
+  with no serving worker (`no live worker`), and paused queues. Dismissal is stored in the
   browser's `localStorage`, keyed by the sorted list of queue names.
 - **Why:** Those two states mean no work will happen on a queue until someone
   acts.
@@ -928,9 +989,17 @@ changed and why.
   (`cancel::cancel_locked_row_is_busy`); the form shows 409 `Task is busy; try
   again.` Done, dead, cancelled and missing tasks are `NotCancellable`, shown as
   409 `Task is already finished or does not exist.`
-  (`cancel::cancel_terminal_or_missing_is_not_cancellable`). **Divergence:** the
-  spec describes a `lock_timeout` of about 2 s; the shipped cancel never waits on
-  a lock at all.
+  (`cancel::cancel_terminal_or_missing_is_not_cancellable`). Each try runs in
+  its own transaction whose lock, statement and idle timeouts are the time left
+  of the 2 s (at least 100 ms, so a call takes at most about 2.1 s), keeping a
+  stricter session value; a nested call sets none. A lock or statement timeout, such as a relation lock held
+  elsewhere, is a database error (the form shows 500), not `Busy`: `Busy` means
+  the row stayed locked for the whole 2 s
+  (`cancel::cancel_under_a_relation_lock_is_a_database_error_not_busy`).
+  diesel-async reports these timeouts without their SQLSTATE, so they are not
+  told apart from other database errors. **Divergence:** the spec describes a
+  `lock_timeout` of about 2 s; the shipped cancel never waits on a row lock, and
+  waits on a relation lock only for what is left of the 2 s.
 
 ### 5.7 The attempt is closed by upsert
 
@@ -969,7 +1038,7 @@ changed and why.
 - **Decision:** A cancelled row keeps its key until retention deletes it.
 - **Why:** The key's idempotency horizon must hold for every terminal state.
 - **Expected behaviour:** Enqueueing the same key again returns the existing
-  cancelled task (`inserted = false`) and does not run it. Replay runs it. No
+  cancelled task and does not run it. Replay runs it. No
   test pins this; it follows from `task_key`'s unique constraint, which covers
   every status.
 
@@ -996,10 +1065,11 @@ changed and why.
   optional queue in a `BulkFilter`, and for replay an `ErrorFilter` (`Any`,
   `Missing` or `Exact(text)`). It inserts one audit row and returns its id
   without running a batch. `store::resume_bulk` then:
-  1. runs batches of 500 rows, each one statement and transaction:
-     `id ≤ max_task_id`, not yet changed by this action,
-     `FOR UPDATE SKIP LOCKED`, the same transition as the single action, and a
-     membership row per changed task;
+  1. runs batches of 500 rows, each one READ COMMITTED transaction:
+     a lock statement (`id ≤ max_task_id`, not yet changed by this action,
+     `FOR UPDATE SKIP LOCKED`), then an apply statement that rechecks
+     eligibility and membership, makes the same transition as the single
+     action, and records a membership row per changed task;
   2. sends one `NOTIFY` after each non-empty replay batch;
   3. stops when a batch is short (`BulkStop::ShortBatch`), or after a full
      batch once the budget (10 s) has passed (`BulkStop::BudgetSpent`), and
@@ -1288,8 +1358,9 @@ changed and why.
 ### 6.9 A new worker reads `starting` until its second write
 
 - **Source:** Ledger note (Task 6).
-- **Decision:** The first upsert happens at once, before the first claim cycle
-  sets the worker healthy; the next is a `registry_interval` later.
+- **Decision:** The first upsert happens at once, before the first claim cycle,
+  reap pass and (with `cron`) materializer run have all succeeded and set the
+  worker healthy; the next is a `registry_interval` later.
 - **Why:** Writing at once makes a worker visible immediately.
 - **Expected behaviour:** For up to 15 s after start, a worker shows `starting`
   even though it is already claiming.
@@ -1338,9 +1409,9 @@ changed and why.
 ### 7.2 Which queues get a row
 
 - **Source:** spec §6.4 item 3 (call).
-- **Decision:** One row per queue that has queued or running tasks, a live
-  worker serving it, or a pause, sorted by name. Columns: queue, status and
-  reason, live workers serving it, slots in use / total, queued (every queued
+- **Decision:** One row per queue that has queued or running tasks, a worker
+  serving it (§4.4), or a pause, sorted by name. Columns: queue, status and
+  reason, workers serving it, slots in use / total, queued (every queued
   task, due or not), due, oldest due wait, Done (window), Dead (window), and a
   Pause or Resume form.
 - **Why:** A queue with only finished tasks and no worker needs no attention.
@@ -1350,7 +1421,7 @@ changed and why.
   (`pages::overview_shows_queued_total_beside_due`); both are capped counts
   (§3.3).
   "Slots in use" counts the queue's running tasks across all workers; "total"
-  sums the live serving workers' limits.
+  sums the serving workers' limits.
 
 ### 7.3 The lists
 
@@ -1664,7 +1735,6 @@ Found in review and deliberately left; none affects correctness of the queue.
 - `public_origin` must match the browser's `Origin` exactly (no trailing slash,
   same case). A selected `Sec-Fetch-Site` or `Origin` header with repeated
   values or a comma-joined value is rejected.
-- A `statement_timeout` under 1 ms becomes `0`, which means no limit.
 - Unknown basic-auth users are verified against a dummy hash with default
   argon2 parameters; a real user hashed with other parameters takes a different
   time to verify.

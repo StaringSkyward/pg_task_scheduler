@@ -4,13 +4,12 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use diesel::sql_types::BigInt;
 use diesel::sql_types::Integer;
-use diesel::sql_types::Text;
 use diesel_async::AsyncConnection;
 use diesel_async::RunQueryDsl;
 use pg_task_scheduler::AttemptNo;
 use pg_task_scheduler::CommandKey;
-use pg_task_scheduler::EffectName;
 use pg_task_scheduler::OutboxCommand;
 use pg_task_scheduler::Scheduler;
 use pg_task_scheduler::SchedulerError;
@@ -113,10 +112,45 @@ impl Task for PlaceOrder {
     type Args = OrderArgs;
 }
 
+/// A `demo_orders` id: positive, so the relay and the panel accept the same range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "i64", into = "i64")]
+pub struct OrderId(i64);
+
+impl TryFrom<i64> for OrderId {
+    type Error = &'static str;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        if value <= 0 {
+            Err("order_id must be positive")
+        } else {
+            Ok(Self(value))
+        }
+    }
+}
+
+impl From<OrderId> for i64 {
+    fn from(value: OrderId) -> Self {
+        value.0
+    }
+}
+
+impl OrderId {
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for OrderId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// The outbox payload `place_order` writes and the relay reads.
 #[derive(Serialize, Deserialize)]
 pub struct OrderPlaced {
-    pub order_id: i64,
+    pub order_id: OrderId,
     pub amount_cents: AmountCents,
 }
 
@@ -203,6 +237,8 @@ enum PlaceOrderError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Identifier(#[from] pg_task_scheduler::IdentifierError),
+    #[error("{0}")]
+    OrderId(&'static str),
 }
 
 #[derive(diesel::QueryableByName)]
@@ -216,8 +252,8 @@ struct NewOrder {
 ///
 /// The first attempt crashes on purpose, right after the INSERT. That rolls the
 /// row back, the task retries, and the second attempt leaves exactly one row.
-/// `demo_orders` deliberately has no unique key on `task_key`: only this
-/// transaction keeps it to one row per order.
+/// `demo_orders` deliberately has no unique key on `task_id`: only this
+/// transaction keeps it to one row per task row.
 async fn place_order(pool: Pool, ctx: TaskContext, args: OrderArgs) -> Result<(), TaskError> {
     let mut conn = pool
         .get()
@@ -227,9 +263,9 @@ async fn place_order(pool: Pool, ctx: TaskContext, args: OrderArgs) -> Result<()
         // Lock and validate ownership first; the reaper skips a locked row.
         store::lock_owned(c, &ctx.lease).await?;
         let order = diesel::sql_query(
-            "INSERT INTO demo_orders (task_key, amount_cents) VALUES ($1, $2) RETURNING id",
+            "INSERT INTO demo_orders (task_id, amount_cents) VALUES ($1, $2) RETURNING id",
         )
-        .bind::<Text, _>(ctx.task_key.as_str())
+        .bind::<BigInt, _>(ctx.lease.task_id().0)
         .bind::<Integer, _>(args.amount_cents.get())
         .get_result::<NewOrder>(c)
         .await?;
@@ -237,14 +273,12 @@ async fn place_order(pool: Pool, ctx: TaskContext, args: OrderArgs) -> Result<()
             return Err(PlaceOrderError::Crash);
         }
         let command = OutboxCommand {
-            effect_name: EffectName::try_from("order-placed")?,
-            command_key: CommandKey::try_from(serde_json::to_string(&(
-                ctx.task_key.as_str(),
-                "order-placed",
-            ))?)?,
+            // One command per order. Order ids repeat after the schema is recreated, so a real
+            // deployment prefixes a namespace naming this queue installation.
+            command_key: CommandKey::try_from(format!("order-placed:{}", order.id))?,
             topic: Topic::try_from("orders")?,
             payload: serde_json::to_value(OrderPlaced {
-                order_id: order.id,
+                order_id: OrderId::try_from(order.id).map_err(PlaceOrderError::OrderId)?,
                 amount_cents: args.amount_cents,
             })?,
         };
@@ -261,6 +295,7 @@ async fn place_order(pool: Pool, ctx: TaskContext, args: OrderArgs) -> Result<()
         // the same way every attempt; retrying only burns attempts.
         e @ (PlaceOrderError::Scheduler(SchedulerError::OutboxConflict { .. })
         | PlaceOrderError::Identifier(_)
+        | PlaceOrderError::OrderId(_)
         | PlaceOrderError::Json(_)) => TaskError::permanent(e.to_string()),
         // Database and other scheduler errors are transient.
         other => TaskError::retry(other.to_string()),
@@ -301,6 +336,18 @@ mod tests {
         );
         let ok: OrderPlaced =
             serde_json::from_value(serde_json::json!({"order_id": 7, "amount_cents": 5})).unwrap();
-        assert_eq!((ok.order_id, ok.amount_cents.get()), (7, 5));
+        assert_eq!((ok.order_id.get(), ok.amount_cents.get()), (7, 5));
+    }
+
+    #[test]
+    fn order_id_accepts_only_positive_i64() {
+        for bad in ["0", "-1"] {
+            assert!(
+                serde_json::from_str::<OrderId>(bad).is_err(),
+                "accepted {bad}"
+            );
+        }
+        let max: OrderId = serde_json::from_str("9223372036854775807").unwrap();
+        assert_eq!(max.get(), i64::MAX);
     }
 }

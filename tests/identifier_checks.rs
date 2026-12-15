@@ -109,11 +109,10 @@ async fn identifier_constraints_cover_every_identifier_column() {
         ("queue_tasks", "queue"),
         ("queue_tasks", "locked_by"),
         ("queue_task_attempts", "worker_id"),
-        ("queue_outbox", "task_key"),
-        ("queue_outbox", "effect_name"),
-        ("queue_outbox", "topic"),
+        ("queue_outbox_topics", "topic"),
         ("queue_admin_actions", "task_name"),
         ("queue_admin_actions", "queue"),
+        ("queue_admin_actions", "schedule_name"),
         ("queue_pauses", "queue"),
         ("queue_workers", "worker_id"),
         ("queue_worker_statuses", "worker_id"),
@@ -165,7 +164,10 @@ async fn identifier_constraints_cover_every_identifier_column() {
         "queue_worker_errors.last_error",
     ];
     #[cfg(feature = "cron")]
-    plain.push("scheduler_jobs.cron_expression");
+    plain.extend([
+        "scheduler_jobs.cron_expression",
+        "scheduler_job_rejections.diagnostic",
+    ]);
     let classified: std::collections::BTreeSet<String> = columns
         .iter()
         .map(|(t, c)| format!("{t}.{c}"))

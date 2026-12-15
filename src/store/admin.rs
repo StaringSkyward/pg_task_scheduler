@@ -1,11 +1,14 @@
-//! Admin operations and their audit: single-task cancel, bulk actions, pauses, and the
-//! `queue_admin_actions` rows (with the tasks each changed) and queries.
+//! Admin operations and their audit: single-task cancel, bulk actions, queue pauses, schedule
+//! pause, resume and delete (`cron`), and the `queue_admin_actions` rows (with the tasks each
+//! changed) and queries.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 use chrono::DateTime;
 use chrono::Utc;
+#[cfg(feature = "cron")]
+use diesel::OptionalExtension;
 use diesel::sql_types;
 use diesel_async::AnsiTransactionManager;
 use diesel_async::AsyncConnection;
@@ -14,13 +17,20 @@ use diesel_async::RunQueryDsl;
 use diesel_async::TransactionManager;
 
 use crate::error::SchedulerError;
+use crate::ids::ActionReason;
+use crate::ids::JobId;
+use crate::ids::OperatorName;
 use crate::ids::QueueName;
+use crate::ids::ScheduleName;
 use crate::ids::TaskId;
 use crate::ids::TaskName;
+#[cfg(feature = "cron")]
+use crate::jobs::Applied;
 use crate::models::ParseEnumError;
 use crate::models::text_enum;
-use crate::queue::REPLAY_TIMEOUT;
 use crate::store::Count;
+use crate::store::bounds::ACTION_TIMEOUT;
+use crate::store::bounds::bounded;
 use crate::store::bounds::set_timeouts;
 
 /// What an operator did.
@@ -30,14 +40,17 @@ pub enum AdminActionKind {
     Replay,
     /// Cancelled `queued` or `running` tasks.
     Cancel,
-    /// Paused a queue.
+    /// Paused a queue or a schedule.
     Pause,
-    /// Resumed a queue.
+    /// Resumed a queue or a schedule.
     Resume,
+    /// Deleted a schedule.
+    Delete,
 }
 
 text_enum!(AdminActionKind, "admin action", {
     Replay => "replay", Cancel => "cancel", Pause => "pause", Resume => "resume",
+    Delete => "delete",
 });
 
 /// A single-task action.
@@ -98,6 +111,18 @@ pub enum QueueAction {
     Resume,
 }
 
+/// A schedule action. With the `cron` feature, `pause_schedule`, `resume_schedule` and
+/// `delete_schedule` write them; any build reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleAction {
+    /// Paused the schedule.
+    Pause,
+    /// Resumed the schedule.
+    Resume,
+    /// Deleted the schedule.
+    Delete,
+}
+
 /// What an admin action was aimed at; the shape the table's CHECK allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminActionTarget {
@@ -129,6 +154,15 @@ pub enum AdminActionTarget {
         action: QueueAction,
         /// The queue.
         queue: QueueName,
+    },
+    /// A recurring schedule. It changes no task, so its `affected` is 0.
+    Schedule {
+        /// What was done.
+        action: ScheduleAction,
+        /// The schedule's job, which a delete removed.
+        job_id: JobId,
+        /// The schedule's name when the action ran.
+        name: ScheduleName,
     },
 }
 
@@ -166,6 +200,11 @@ impl AdminAction {
                 QueueAction::Pause => AdminActionKind::Pause,
                 QueueAction::Resume => AdminActionKind::Resume,
             },
+            AdminActionTarget::Schedule { action, .. } => match action {
+                ScheduleAction::Pause => AdminActionKind::Pause,
+                ScheduleAction::Resume => AdminActionKind::Resume,
+                ScheduleAction::Delete => AdminActionKind::Delete,
+            },
         }
     }
 }
@@ -188,6 +227,10 @@ struct ActionRow {
     last_error_filter: Option<String>,
     #[diesel(sql_type = sql_types::Nullable<sql_types::BigInt>)]
     max_task_id: Option<i64>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Uuid>)]
+    job_id: Option<JobId>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Text>)]
+    schedule_name: Option<ScheduleName>,
     #[diesel(sql_type = sql_types::BigInt)]
     affected: i64,
     #[diesel(sql_type = sql_types::Bool)]
@@ -215,12 +258,39 @@ impl TryFrom<ActionRow> for AdminAction {
             (Some("exact"), Some(e)) => Some(ErrorFilter::Exact(e)),
             _ => return Err(bad()),
         };
-        let target = match (kind, r.task_id, r.task_name, r.queue, error, r.max_task_id) {
+        let schedule = match (r.job_id, r.schedule_name) {
+            (None, None) => None,
+            (Some(job_id), Some(name)) => Some((job_id, name)),
+            _ => return Err(bad()),
+        };
+        let target = match (
+            kind,
+            r.task_id,
+            r.task_name,
+            r.queue,
+            error,
+            r.max_task_id,
+            schedule,
+        ) {
+            (kind, None, None, None, None, None, Some((job_id, name))) => {
+                let action = match kind {
+                    AdminActionKind::Pause => ScheduleAction::Pause,
+                    AdminActionKind::Resume => ScheduleAction::Resume,
+                    AdminActionKind::Delete => ScheduleAction::Delete,
+                    AdminActionKind::Replay | AdminActionKind::Cancel => return Err(bad()),
+                };
+                AdminActionTarget::Schedule {
+                    action,
+                    job_id,
+                    name,
+                }
+            }
             (
                 AdminActionKind::Pause | AdminActionKind::Resume,
                 None,
                 None,
                 Some(queue),
+                None,
                 None,
                 None,
             ) => {
@@ -236,6 +306,7 @@ impl TryFrom<ActionRow> for AdminAction {
                 Some(task_id),
                 Some(task_name),
                 Some(queue),
+                None,
                 None,
                 None,
             ) => AdminActionTarget::Task {
@@ -255,20 +326,27 @@ impl TryFrom<ActionRow> for AdminAction {
                 queue,
                 Some(error),
                 Some(max_task_id),
+                None,
             ) => AdminActionTarget::Bulk {
                 action: BulkAction::Replay { error },
                 task_name,
                 queue,
                 max_task_id,
             },
-            (AdminActionKind::Cancel, None, Some(task_name), queue, None, Some(max_task_id)) => {
-                AdminActionTarget::Bulk {
-                    action: BulkAction::Cancel,
-                    task_name,
-                    queue,
-                    max_task_id,
-                }
-            }
+            (
+                AdminActionKind::Cancel,
+                None,
+                Some(task_name),
+                queue,
+                None,
+                Some(max_task_id),
+                None,
+            ) => AdminActionTarget::Bulk {
+                action: BulkAction::Cancel,
+                task_name,
+                queue,
+                max_task_id,
+            },
             _ => return Err(bad()),
         };
         Ok(Self {
@@ -290,6 +368,7 @@ impl TryFrom<ActionRow> for AdminAction {
 const SELECT_ACTIONS: &str = "\
     SELECT a.id, a.action, a.task_id, \
            a.task_name, a.queue, a.error_filter, a.last_error_filter, a.max_task_id, \
+           a.job_id, a.schedule_name, \
            CASE WHEN a.task_id IS NULL THEN c.n ELSE 1 END AS affected, \
            CASE WHEN a.task_id IS NULL THEN c.n >= $1 ELSE false END AS capped, \
            a.operator, a.reason, a.at \
@@ -421,19 +500,41 @@ struct CancelRow {
 /// Cancel a queued or running task and audit it. A running task's attempt closes with outcome
 /// `cancelled`, and its worker loses the lease at its next heartbeat. Never blocks on a row
 /// lock: a row held elsewhere is retried every 100 ms for up to 2 s, then reported `Busy`.
+///
+/// Each try runs in its own transaction. A top-level call bounds its `lock_timeout`,
+/// `statement_timeout` and `idle_in_transaction_session_timeout` by the time left of the 2 s
+/// (at least 100 ms), keeping a stricter non-zero session value; a nested call sets none of
+/// them. So the call takes at most about 2.1 s. A lock or statement timeout, such as a relation
+/// lock held elsewhere, is a database error, not `Busy`.
+///
+#[doc = isolation_doc!()]
 pub async fn cancel(
     conn: &mut AsyncPgConnection,
     id: TaskId,
-    operator: &str,
-    reason: &str,
+    operator: &OperatorName,
+    reason: &ActionReason,
 ) -> Result<CancelOutcome, SchedulerError> {
+    let top_level = AnsiTransactionManager::transaction_manager_status_mut(conn)
+        .transaction_depth()?
+        .is_none();
     let deadline = tokio::time::Instant::now() + CANCEL_WAIT;
     loop {
-        let row = diesel::sql_query(CANCEL)
-            .bind::<sql_types::BigInt, _>(id)
-            .bind::<sql_types::Text, _>(operator)
-            .bind::<sql_types::Text, _>(reason)
-            .get_result::<CancelRow>(conn)
+        let row = conn
+            .transaction::<CancelRow, SchedulerError, _>(async |c| {
+                if top_level {
+                    // At least CANCEL_RETRY: a last try started near the deadline would
+                    // otherwise get a ~1 ms idle timeout, which can end the session between
+                    // statements. The loop's wall time is at most CANCEL_WAIT + CANCEL_RETRY.
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    set_timeouts(c, left.max(CANCEL_RETRY)).await?;
+                }
+                Ok(diesel::sql_query(CANCEL)
+                    .bind::<sql_types::BigInt, _>(id)
+                    .bind::<sql_types::Text, _>(operator)
+                    .bind::<sql_types::Text, _>(reason)
+                    .get_result::<CancelRow>(c)
+                    .await?)
+            })
             .await?;
         if row.cancelled {
             return Ok(CancelOutcome::Cancelled);
@@ -504,12 +605,10 @@ struct ReplayBatch {
 }
 
 // Binds: $1 task_name, $2 queue (NULL = any), $3 max_task_id, $4 action id, $5 batch size.
-// One statement per batch: lock, transition, and record each changed task as the action's
-// membership row together, so the audit never drifts from what was applied. A task the action
-// already changed is skipped (the anti-join), so a replay by another operator mid-sweep is not
-// cancelled again. Same transition as `CANCEL`, including the attempt upsert (only for rows
-// that are running after the lock; a claim may have committed between the snapshot and the
-// lock).
+// Locks up to a batch of candidates only, as `REPLAY_BATCH` does. Its membership check can
+// predate commits made after its snapshot, so `CANCEL_BATCH_APPLY` rechecks it, and the status,
+// in a later statement whose READ COMMITTED snapshot does. A task the action already changed is
+// skipped (the anti-join), so a replay by another operator mid-sweep is not cancelled again.
 // The status test is `status = 'queued' OR status = 'running'`, never `IN (..)`: only the OR
 // form matches the partial indexes on queued and running rows (a BitmapOr over
 // queue_tasks_due_idx and queue_tasks_expired_lease_idx). `IN` plans as a seq scan over every
@@ -520,13 +619,30 @@ struct ReplayBatch {
 #[doc(hidden)]
 pub const CANCEL_BATCH: &str = r#"
     WITH target AS (
-        SELECT id, status, attempts, lock_token, locked_by FROM queue_tasks
+        SELECT id FROM queue_tasks
         WHERE id <= $3 AND task_name = $1 AND ($2::text IS NULL OR queue = $2)
           AND (status = 'queued' OR status = 'running')
           AND NOT EXISTS (SELECT 1 FROM queue_admin_action_tasks m
                           WHERE m.action_id = $4 AND m.task_id = queue_tasks.id)
         LIMIT $5
         FOR UPDATE SKIP LOCKED
+    )
+    SELECT count(*) AS n, coalesce(array_agg(id), '{}'::bigint[]) AS ids FROM target
+"#;
+
+// Binds: $1 locked ids (`CANCEL_BATCH`), $2 action id. Rechecks the status and action membership
+// in this statement's snapshot, then makes the same transition as `CANCEL`, including the
+// attempt upsert (only for rows that are running when this statement reads them; a claim may
+// have committed after the lock statement's snapshot). The cancelled tasks become the action's
+// membership rows, so the audit never drifts from what was applied.
+#[doc(hidden)]
+pub const CANCEL_BATCH_APPLY: &str = r#"
+    WITH target AS (
+        SELECT id, status, attempts, lock_token, locked_by FROM queue_tasks
+        WHERE id = ANY($1)
+          AND status IN ('queued', 'running')
+          AND NOT EXISTS (SELECT 1 FROM queue_admin_action_tasks m
+                          WHERE m.action_id = $2 AND m.task_id = queue_tasks.id)
     ), closed AS (
         INSERT INTO queue_task_attempts
             (task_id, attempt_no, lock_token, worker_id, finished_at, outcome, error)
@@ -545,7 +661,7 @@ pub const CANCEL_BATCH: &str = r#"
         RETURNING t.id
     ), member AS (
         INSERT INTO queue_admin_action_tasks (action_id, action, task_id)
-        SELECT $4, 'cancel', id FROM cancelled
+        SELECT $2, 'cancel', id FROM cancelled
     )
     SELECT count(*) AS n FROM cancelled
 "#;
@@ -638,12 +754,15 @@ fn require_autocommit(conn: &mut AsyncPgConnection) -> Result<(), SchedulerError
 /// reports an open transaction. The check sees only transactions opened through diesel-async's API
 /// (`conn.transaction`, `begin_test_transaction`); a `BEGIN` sent as raw SQL goes undetected, and
 /// the caller must not use one.
+///
+/// The action insert runs in a transaction whose `lock_timeout`, `statement_timeout` and
+/// `idle_in_transaction_session_timeout` are 30 s, keeping a stricter non-zero session value.
 pub async fn start_bulk(
     conn: &mut AsyncPgConnection,
     action: &BulkAction,
     filter: &BulkFilter,
-    operator: &str,
-    reason: &str,
+    operator: &OperatorName,
+    reason: &ActionReason,
 ) -> Result<i64, SchedulerError> {
     require_autocommit(conn)?;
     let (kind, (mode, text)) = match action {
@@ -653,20 +772,23 @@ pub async fn start_bulk(
         }
         BulkAction::Cancel => (AdminActionKind::Cancel, (None, None)),
     };
-    let act = diesel::sql_query(
-        "INSERT INTO queue_admin_actions (action, task_name, queue, error_filter, \
-             last_error_filter, max_task_id, operator, reason) \
-         SELECT $1, $2, $3, $4, $5, coalesce(max(id), 0), $6, $7 FROM queue_tasks \
-         RETURNING id, max_task_id",
-    )
-    .bind::<sql_types::Text, _>(kind.as_str())
-    .bind::<sql_types::Text, _>(&filter.task_name)
-    .bind::<sql_types::Nullable<sql_types::Text>, _>(&filter.queue)
-    .bind::<sql_types::Nullable<sql_types::Text>, _>(mode)
-    .bind::<sql_types::Nullable<sql_types::Text>, _>(text)
-    .bind::<sql_types::Text, _>(operator)
-    .bind::<sql_types::Text, _>(reason)
-    .get_result::<NewAction>(conn)
+    let act = bounded(conn, ACTION_TIMEOUT, async |c| {
+        Ok(diesel::sql_query(
+            "INSERT INTO queue_admin_actions (action, task_name, queue, error_filter, \
+                 last_error_filter, max_task_id, operator, reason) \
+             SELECT $1, $2, $3, $4, $5, coalesce(max(id), 0), $6, $7 FROM queue_tasks \
+             RETURNING id, max_task_id",
+        )
+        .bind::<sql_types::Text, _>(kind.as_str())
+        .bind::<sql_types::Text, _>(&filter.task_name)
+        .bind::<sql_types::Nullable<sql_types::Text>, _>(&filter.queue)
+        .bind::<sql_types::Nullable<sql_types::Text>, _>(mode)
+        .bind::<sql_types::Nullable<sql_types::Text>, _>(text)
+        .bind::<sql_types::Text, _>(operator)
+        .bind::<sql_types::Text, _>(reason)
+        .get_result::<NewAction>(c)
+        .await?)
+    })
     .await?;
     Ok(act.id)
 }
@@ -694,7 +816,7 @@ async fn run_batches(
                 conn.build_transaction()
                     .read_committed()
                     .run::<(i64, i64), SchedulerError, _>(async |conn| {
-                        set_timeouts(conn, REPLAY_TIMEOUT).await?;
+                        set_timeouts(conn, ACTION_TIMEOUT).await?;
                         let locked = diesel::sql_query(REPLAY_BATCH)
                             .bind::<sql_types::Text, _>(&filter.task_name)
                             .bind::<sql_types::Nullable<sql_types::Text>, _>(&filter.queue)
@@ -720,16 +842,30 @@ async fn run_batches(
                     .await?
             }
             BulkAction::Cancel => {
-                let n = diesel::sql_query(CANCEL_BATCH)
-                    .bind::<sql_types::Text, _>(&filter.task_name)
-                    .bind::<sql_types::Nullable<sql_types::Text>, _>(&filter.queue)
-                    .bind::<sql_types::BigInt, _>(act.max_task_id)
-                    .bind::<sql_types::BigInt, _>(act.id)
-                    .bind::<sql_types::BigInt, _>(BULK_BATCH)
-                    .get_result::<N>(conn)
+                // Lock, then recheck in a later snapshot, as replay does.
+                conn.build_transaction()
+                    .read_committed()
+                    .run::<(i64, i64), SchedulerError, _>(async |conn| {
+                        set_timeouts(conn, ACTION_TIMEOUT).await?;
+                        let locked = diesel::sql_query(CANCEL_BATCH)
+                            .bind::<sql_types::Text, _>(&filter.task_name)
+                            .bind::<sql_types::Nullable<sql_types::Text>, _>(&filter.queue)
+                            .bind::<sql_types::BigInt, _>(act.max_task_id)
+                            .bind::<sql_types::BigInt, _>(act.id)
+                            .bind::<sql_types::BigInt, _>(BULK_BATCH)
+                            .get_result::<ReplayBatch>(conn)
+                            .await?;
+                        if locked.ids.is_empty() {
+                            return Ok((0, locked.n));
+                        }
+                        let applied = diesel::sql_query(CANCEL_BATCH_APPLY)
+                            .bind::<sql_types::Array<sql_types::BigInt>, _>(&locked.ids)
+                            .bind::<sql_types::BigInt, _>(act.id)
+                            .get_result::<N>(conn)
+                            .await?;
+                        Ok((applied.n, locked.n))
+                    })
                     .await?
-                    .n;
-                (n, n)
             }
         };
         affected += n;
@@ -762,6 +898,10 @@ async fn run_batches(
 /// reports an open transaction. The check sees only transactions opened through diesel-async's API
 /// (`conn.transaction`, `begin_test_transaction`); a `BEGIN` sent as raw SQL goes undetected, and
 /// the caller must not use one.
+///
+/// The action lookup and each batch run in transactions whose `lock_timeout`,
+/// `statement_timeout` and `idle_in_transaction_session_timeout` are 30 s, keeping a stricter
+/// non-zero session value. `budget` only decides whether another batch starts.
 pub async fn resume_bulk(
     conn: &mut AsyncPgConnection,
     action_id: i64,
@@ -769,6 +909,10 @@ pub async fn resume_bulk(
 ) -> Result<Option<BulkOutcome>, SchedulerError> {
     require_autocommit(conn)?;
     // Only the target is read; a cap of 1 keeps its count to one index probe.
+    let found = bounded(conn, ACTION_TIMEOUT, async |c| {
+        admin_action(c, action_id, NonZeroU32::MIN).await
+    })
+    .await?;
     let Some(AdminAction {
         target:
             AdminActionTarget::Bulk {
@@ -778,7 +922,7 @@ pub async fn resume_bulk(
                 max_task_id,
             },
         ..
-    }) = admin_action(conn, action_id, NonZeroU32::MIN).await?
+    }) = found
     else {
         return Ok(None);
     };
@@ -911,14 +1055,28 @@ struct ChangedRow {
 }
 
 /// Stop every worker claiming from `queue`; running tasks finish. `true` if newly paused.
+///
+/// A top-level call bounds its `lock_timeout`, `statement_timeout` and
+/// `idle_in_transaction_session_timeout` to 30 s, keeping a stricter non-zero session value; a
+/// nested call sets none of them.
+///
+#[doc = isolation_doc!()]
 pub async fn pause_queue(
     conn: &mut AsyncPgConnection,
     queue: &QueueName,
-    operator: &str,
-    reason: &str,
+    operator: &OperatorName,
+    reason: &ActionReason,
 ) -> Result<bool, SchedulerError> {
+    let top_level = AnsiTransactionManager::transaction_manager_status_mut(conn)
+        .transaction_depth()?
+        .is_none();
     let paused = conn
         .transaction::<(), PauseAbort, _>(async |c| {
+            if top_level {
+                set_timeouts(c, ACTION_TIMEOUT)
+                    .await
+                    .map_err(PauseAbort::Failed)?;
+            }
             let action = diesel::sql_query(PAUSE_ACTION)
                 .bind::<sql_types::Text, _>(queue)
                 .bind::<sql_types::Text, _>(operator)
@@ -944,19 +1102,34 @@ pub async fn pause_queue(
 }
 
 /// Let workers claim from `queue` again and wake them. `true` if it was paused.
+///
+/// A top-level call bounds its `lock_timeout`, `statement_timeout` and
+/// `idle_in_transaction_session_timeout` to 30 s, keeping a stricter non-zero session value; a
+/// nested call sets none of them.
+///
+#[doc = isolation_doc!()]
 pub async fn resume_queue(
     conn: &mut AsyncPgConnection,
     queue: &QueueName,
-    operator: &str,
-    reason: &str,
+    operator: &OperatorName,
+    reason: &ActionReason,
 ) -> Result<bool, SchedulerError> {
-    Ok(diesel::sql_query(RESUME)
-        .bind::<sql_types::Text, _>(queue)
-        .bind::<sql_types::Text, _>(operator)
-        .bind::<sql_types::Text, _>(reason)
-        .get_result::<ChangedRow>(conn)
-        .await?
-        .changed)
+    let top_level = AnsiTransactionManager::transaction_manager_status_mut(conn)
+        .transaction_depth()?
+        .is_none();
+    conn.transaction::<bool, SchedulerError, _>(async |c| {
+        if top_level {
+            set_timeouts(c, ACTION_TIMEOUT).await?;
+        }
+        Ok(diesel::sql_query(RESUME)
+            .bind::<sql_types::Text, _>(queue)
+            .bind::<sql_types::Text, _>(operator)
+            .bind::<sql_types::Text, _>(reason)
+            .get_result::<ChangedRow>(c)
+            .await?
+            .changed)
+    })
+    .await
 }
 
 /// Every paused queue, ordered by queue.
@@ -970,4 +1143,125 @@ pub async fn paused_queues(
     )
     .get_results::<QueuePause>(conn)
     .await?)
+}
+
+#[cfg(feature = "cron")]
+#[derive(diesel::QueryableByName)]
+struct ScheduleRow {
+    #[diesel(sql_type = sql_types::Text)]
+    name: ScheduleName,
+}
+
+/// One transaction: lock job `id` (`FOR UPDATE`) and read its name, apply `action` as
+/// `jobs::pause`, `jobs::resume` or `jobs::delete` does, and on `Changed` only insert the
+/// audit row. A top-level call bounds its timeouts at 30 s, as `pause_queue` does.
+#[cfg(feature = "cron")]
+async fn schedule_action(
+    conn: &mut AsyncPgConnection,
+    id: JobId,
+    action: ScheduleAction,
+    operator: &OperatorName,
+    reason: &ActionReason,
+) -> Result<Applied, SchedulerError> {
+    let top_level = AnsiTransactionManager::transaction_manager_status_mut(conn)
+        .transaction_depth()?
+        .is_none();
+    conn.transaction::<Applied, SchedulerError, _>(async |c| {
+        if top_level {
+            set_timeouts(c, ACTION_TIMEOUT).await?;
+        }
+        let Some(job) =
+            diesel::sql_query("SELECT name FROM scheduler_jobs WHERE id = $1 FOR UPDATE")
+                .bind::<sql_types::Uuid, _>(id)
+                .get_result::<ScheduleRow>(c)
+                .await
+                .optional()?
+        else {
+            return Ok(Applied::NotFound);
+        };
+        let (applied, kind) = match action {
+            ScheduleAction::Pause => (
+                crate::jobs::write_pause(c, id, true).await?,
+                AdminActionKind::Pause,
+            ),
+            ScheduleAction::Resume => (
+                crate::jobs::write_pause(c, id, false).await?,
+                AdminActionKind::Resume,
+            ),
+            ScheduleAction::Delete => (crate::jobs::delete(c, id).await?, AdminActionKind::Delete),
+        };
+        if applied == Applied::Changed {
+            diesel::sql_query(
+                "INSERT INTO queue_admin_actions (action, job_id, schedule_name, operator, reason) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind::<sql_types::Text, _>(kind.as_str())
+            .bind::<sql_types::Uuid, _>(id)
+            .bind::<sql_types::Text, _>(&job.name)
+            .bind::<sql_types::Text, _>(operator)
+            .bind::<sql_types::Text, _>(reason)
+            .execute(c)
+            .await?;
+        }
+        Ok(applied)
+    })
+    .await
+}
+
+/// Pause schedule `id` as [`jobs::pause`](crate::jobs::pause) does, and audit it: the job is
+/// locked, its pause row added, and a `queue_admin_actions` row naming the job, the schedule,
+/// the operator and the reason inserted, in one transaction. `Unchanged` (already paused) and
+/// `NotFound` write no audit row. A failed audit insert rolls the pause back.
+///
+/// A top-level call bounds its `lock_timeout`, `statement_timeout` and
+/// `idle_in_transaction_session_timeout` to 30 s, keeping a stricter non-zero session value; a
+/// nested call sets none of them.
+///
+#[doc = isolation_doc!()]
+#[cfg(feature = "cron")]
+pub async fn pause_schedule(
+    conn: &mut AsyncPgConnection,
+    id: JobId,
+    operator: &OperatorName,
+    reason: &ActionReason,
+) -> Result<Applied, SchedulerError> {
+    schedule_action(conn, id, ScheduleAction::Pause, operator, reason).await
+}
+
+/// Resume schedule `id` as [`jobs::resume`](crate::jobs::resume) does (a rejection stays), and
+/// audit it as [`pause_schedule`] does. `Unchanged` (not paused) and `NotFound` write no audit
+/// row.
+///
+/// A top-level call bounds its `lock_timeout`, `statement_timeout` and
+/// `idle_in_transaction_session_timeout` to 30 s, keeping a stricter non-zero session value; a
+/// nested call sets none of them.
+///
+#[doc = isolation_doc!()]
+#[cfg(feature = "cron")]
+pub async fn resume_schedule(
+    conn: &mut AsyncPgConnection,
+    id: JobId,
+    operator: &OperatorName,
+    reason: &ActionReason,
+) -> Result<Applied, SchedulerError> {
+    schedule_action(conn, id, ScheduleAction::Resume, operator, reason).await
+}
+
+/// Delete schedule `id` as [`jobs::delete`](crate::jobs::delete) does, and audit it as
+/// [`pause_schedule`] does. The audit row has no foreign key to the job, so it outlives the
+/// schedule. `NotFound` writes no audit row.
+///
+/// A top-level call bounds its `lock_timeout`, `statement_timeout` and
+/// `idle_in_transaction_session_timeout` to 30 s, keeping a stricter non-zero session value; a
+/// nested call sets none of them.
+///
+#[doc = isolation_doc!()]
+#[cfg(feature = "cron")]
+pub async fn delete_schedule(
+    conn: &mut AsyncPgConnection,
+    id: JobId,
+    operator: &OperatorName,
+    reason: &ActionReason,
+) -> Result<Applied, SchedulerError> {
+    schedule_action(conn, id, ScheduleAction::Delete, operator, reason).await
 }

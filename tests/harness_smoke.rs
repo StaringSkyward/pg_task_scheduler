@@ -38,3 +38,21 @@ async fn cleanup_ends_idle_transactions_left_in_the_pool() {
         .await
         .expect("cleanup hung behind an idle transaction");
 }
+
+/// The connection settings the README cites: libpq-style `keepalives*` and tokio-postgres's
+/// `tcp_user_timeout` (seconds) must be accepted in the URL.
+#[tokio::test]
+async fn connection_url_accepts_tcp_settings() {
+    use diesel_async::AsyncConnection;
+    use diesel_async::AsyncPgConnection;
+    let base = common::database_url();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{sep}tcp_user_timeout=30&keepalives=1&keepalives_idle=30");
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    let one = diesel::sql_query("SELECT 1::bigint AS n")
+        .get_result::<Count>(&mut conn)
+        .await
+        .unwrap()
+        .n;
+    assert_eq!(one, 1);
+}

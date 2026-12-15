@@ -236,8 +236,9 @@ pub(crate) struct OutboxWindow {
     pub next: OutboxCursor,
 }
 
-fn rows(n: i64) -> usize {
-    usize::try_from(n).unwrap_or(0)
+fn rows(n: i64) -> Result<usize, SchedulerError> {
+    usize::try_from(n)
+        .map_err(|_| SchedulerError::Invariant("cleanup deleted more rows than usize holds"))
 }
 
 /// Delete one bounded batch of expired terminal tasks per status (`done`, `dead` and
@@ -305,7 +306,7 @@ pub(crate) async fn cleanup_outbox_window(
                 .await?
         }
     };
-    let scanned = rows(row.scanned);
+    let scanned = rows(row.scanned)?;
     let next = if scanned < usize::try_from(limit.get()).unwrap_or(usize::MAX) {
         None
     } else {
@@ -315,7 +316,7 @@ pub(crate) async fn cleanup_outbox_window(
         }
     };
     Ok(OutboxWindow {
-        deleted: rows(row.deleted),
+        deleted: rows(row.deleted)?,
         scanned,
         next,
     })
@@ -336,7 +337,9 @@ async fn cleanup_outbox(
     loop {
         let remaining = NonZeroU32::new(batch.get() - deleted).expect("deletion budget remains");
         let window = cleanup_outbox_window(conn, retention, cursor, remaining).await?;
-        deleted += u32::try_from(window.deleted).unwrap_or(remaining.get());
+        deleted += u32::try_from(window.deleted).map_err(|_| {
+            SchedulerError::Invariant("an outbox window deleted more rows than u32 holds")
+        })?;
         cursor = window.next;
         let window_size = usize::try_from(remaining.get()).unwrap_or(usize::MAX);
         if window.scanned < window_size || cursor.is_none() || deleted >= batch.get() {

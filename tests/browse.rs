@@ -296,7 +296,14 @@ async fn task_detail_has_attempts_and_actions() {
     store::retry(&mut conn, &claimed.lease, "boom", Duration::from_secs(3600))
         .await
         .unwrap();
-    store::cancel(&mut conn, id, "ops", "why").await.unwrap();
+    store::cancel(
+        &mut conn,
+        id,
+        &"ops".try_into().unwrap(),
+        &"why".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
 
     let cap = nz(10);
     let d = store::task_detail(&mut conn, id, cap)

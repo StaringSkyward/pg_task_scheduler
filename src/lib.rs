@@ -3,6 +3,16 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+// The isolation-level rustdoc line each direct store entry point shares. Defined before the
+// modules so `queue`, `jobs` and `store` all see it.
+macro_rules! isolation_doc {
+    () => {
+        "Requires READ COMMITTED. Under REPEATABLE READ or SERIALIZABLE this can fail with a \
+         serialization error (SQLSTATE 40001) instead of its documented outcome; retry the whole \
+         transaction."
+    };
+}
+
 #[cfg(feature = "cron")]
 mod cron;
 mod error;
@@ -30,14 +40,13 @@ pub use crate::error::DuplicateTaskName;
 pub use crate::error::RegisterError;
 pub use crate::error::SchedulerError;
 pub use crate::error::TaskError;
+pub use crate::ids::ActionReason;
 pub use crate::ids::CommandKey;
-pub use crate::ids::EffectName;
 pub use crate::ids::IdentifierError;
-#[cfg(feature = "cron")]
 pub use crate::ids::JobId;
 pub use crate::ids::LockToken;
+pub use crate::ids::OperatorName;
 pub use crate::ids::QueueName;
-#[cfg(feature = "cron")]
 pub use crate::ids::ScheduleName;
 pub use crate::ids::TaskId;
 pub use crate::ids::TaskKey;
@@ -68,13 +77,14 @@ pub use crate::models::LeaseDurationError;
 pub use crate::models::MaxAttempts;
 pub use crate::models::MaxAttemptsError;
 pub use crate::models::OutboxCommand;
-pub use crate::models::OutboxWrite;
 pub use crate::models::ParseEnumError;
 pub use crate::models::QueueDepth;
 pub use crate::models::QueueStats;
 pub use crate::models::ReapSummary;
 pub use crate::models::Retention;
 pub use crate::models::RetryOutcome;
+#[cfg(feature = "cron")]
+pub use crate::models::StoredCron;
 pub use crate::models::StoredTaskKey;
 pub use crate::models::TaskLease;
 pub use crate::models::TaskPayload;

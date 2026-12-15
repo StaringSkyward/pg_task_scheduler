@@ -49,10 +49,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match std::env::args().nth(1).as_deref() {
         Some("worker") => {
-            // 5 handler slots (default 4, bulk 1) + 6 for the scheduler with `cron` (LISTEN,
-            // claims, maintenance, registry, dead-lettering, materializer) + 4 for `place_order`
+            // 5 handler slots (default 4, bulk 1) + 7 for the scheduler with `cron` (LISTEN,
+            // claims, reaper, retention, registry, dead-lettering, materializer) + 4 for `place_order`
             // handlers, which take their own connection.
-            let scheduler = tasks::scheduler(pool(&required_env("DATABASE_URL"), 15))?;
+            let scheduler = tasks::scheduler(pool(&required_env("DATABASE_URL"), 16))?;
             let token = CancellationToken::new();
             tokio::spawn({
                 let token = token.clone();

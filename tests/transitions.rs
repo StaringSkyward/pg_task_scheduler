@@ -18,10 +18,10 @@ use pg_task_scheduler::EnqueueOptions;
 use pg_task_scheduler::LockToken;
 use pg_task_scheduler::MaxAttempts;
 use pg_task_scheduler::OutboxCommand;
-use pg_task_scheduler::OutboxWrite;
 use pg_task_scheduler::RetryOutcome;
 use pg_task_scheduler::SchedulerError;
 use pg_task_scheduler::Task;
+use pg_task_scheduler::TaskId;
 use pg_task_scheduler::TaskKey;
 use pg_task_scheduler::TaskLease;
 use pg_task_scheduler::TaskState;
@@ -345,9 +345,8 @@ async fn bound_keeps_stricter_host_timeouts() {
     db.cleanup().await;
 }
 
-fn cmd(effect: &str, key: &str) -> OutboxCommand {
+fn cmd(key: &str) -> OutboxCommand {
     OutboxCommand {
-        effect_name: effect.try_into().unwrap(),
         command_key: key.try_into().unwrap(),
         topic: "t".try_into().unwrap(),
         payload: json!({}),
@@ -359,6 +358,89 @@ fn lost(r: Result<impl std::fmt::Debug, SchedulerError>, lease: &TaskLease) {
         Err(SchedulerError::LostOwnership(id)) => assert_eq!(id, lease.task_id()),
         other => panic!("expected LostOwnership, got {other:?}"),
     }
+}
+
+async fn claimed_by(db: &TestDb, worker: &WorkerId) -> ClaimedTask {
+    let mut conn = db.pool.get().await.unwrap();
+    enqueue_key(&mut conn, "k").await;
+    store::claim(
+        &mut conn,
+        worker,
+        &pg_task_scheduler::QueueName::default(),
+        &names(),
+        NonZeroU32::new(1).unwrap(),
+        common::lease(Duration::from_secs(60)),
+    )
+    .await
+    .unwrap()
+    .ready
+    .pop()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_lease_from_another_installation_is_lost_everywhere() {
+    let db1 = TestDb::new().await;
+    let db2 = TestDb::new().await;
+    let worker = WorkerId::generate();
+    let c1 = claimed_by(&db1, &worker).await;
+    let c2 = claimed_by(&db2, &worker).await;
+    let lease1 = c1.lease;
+    let lease2 = c2.lease;
+    assert_eq!(lease1.task_id(), lease2.task_id());
+    assert_eq!(lease1.lock_token(), lease2.lock_token());
+    assert_eq!(lease1.worker_id(), lease2.worker_id());
+
+    let mut conn2 = db2.pool.get().await.unwrap();
+    lost(store::complete(&mut conn2, &lease1).await, &lease1);
+    lost(
+        store::complete_with_outbox(&mut conn2, &lease1, &cmd("x")).await,
+        &lease1,
+    );
+    lost(
+        store::heartbeat(&mut conn2, &lease1, common::lease(Duration::from_secs(60))).await,
+        &lease1,
+    );
+    let locked = conn2
+        .transaction::<_, SchedulerError, _>(async |t| store::lock_owned(t, &lease1).await)
+        .await;
+    lost(locked, &lease1);
+    lost(
+        store::retry(&mut conn2, &lease1, "e", Duration::from_secs(1)).await,
+        &lease1,
+    );
+    lost(
+        store::fail_permanently(&mut conn2, &lease1, "e").await,
+        &lease1,
+    );
+    lost(store::release(&mut conn2, &lease1).await, &lease1);
+    assert!(!store::completed_by(&mut conn2, &lease1).await.unwrap());
+    assert!(matches!(
+        store::lease_status(&mut conn2, &lease1).await,
+        Ok(None)
+    ));
+
+    let task = store::task(&mut conn2, lease1.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(task.state, TaskState::Running { .. }),
+        "{:?}",
+        task.state
+    );
+    let attempts = store::attempts(&mut conn2, lease1.task_id()).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].state, pg_task_scheduler::AttemptState::Open);
+
+    // Complete the task with its own installation's lease, then prove the completion is
+    // visible only to that lease: the other installation's lease still reads false.
+    store::complete(&mut conn2, &lease2).await.unwrap();
+    assert!(store::completed_by(&mut conn2, &lease2).await.unwrap());
+    assert!(!store::completed_by(&mut conn2, &lease1).await.unwrap());
+
+    db1.cleanup().await;
+    db2.cleanup().await;
 }
 
 #[tokio::test]
@@ -852,7 +934,7 @@ async fn stale_worker_cannot_emit_outbox_command() {
     db.expire_lease(c.lease.task_id()).await;
     let mut conn = db.pool.get().await.unwrap();
     lost(
-        store::complete_with_outbox(&mut conn, &c.lease, &cmd("e", "ck")).await,
+        store::complete_with_outbox(&mut conn, &c.lease, &cmd("ck")).await,
         &c.lease,
     );
     assert_eq!(db.scalar("SELECT count(*) AS n FROM queue_outbox").await, 0);
@@ -884,118 +966,68 @@ async fn largest_command_key_is_stored() {
     }
     assert_eq!(key.len(), 2048);
     let mut conn = db.pool.get().await.unwrap();
-    let w = store::complete_with_outbox(&mut conn, &c.lease, &cmd("e", &key))
+    store::complete_with_outbox(&mut conn, &c.lease, &cmd(&key))
         .await
         .unwrap();
-    assert_eq!(w, OutboxWrite::Inserted);
     db.cleanup().await;
 }
 
-async fn preinsert(conn: &mut AsyncPgConnection, command_key: &str, payload: &str) {
-    diesel::sql_query(
-        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload) \
-         VALUES ('k', 'e', $1, 't', $2::jsonb)",
-    )
-    .bind::<diesel::sql_types::Text, _>(command_key)
-    .bind::<diesel::sql_types::Text, _>(payload)
-    .execute(conn)
-    .await
-    .unwrap();
+/// Task A, keyed `r`, completes with command `ns:{A}`. Retention deletes A, then `r` is
+/// enqueued again and claimed as B. Returns A's id and B's claim.
+async fn reuse_key_after_retention(conn: &mut AsyncPgConnection) -> (TaskId, ClaimedTask) {
+    enqueue_key(conn, "r").await;
+    let a = claim_one(conn).await.unwrap();
+    let a_id = a.lease.task_id();
+    store::complete_with_outbox(conn, &a.lease, &cmd(&format!("ns:{}", a_id.0)))
+        .await
+        .unwrap();
+    conn.batch_execute(&format!("DELETE FROM queue_tasks WHERE id = {}", a_id.0))
+        .await
+        .unwrap();
+    enqueue_key(conn, "r").await;
+    (a_id, claim_one(conn).await.unwrap())
 }
 
 #[tokio::test]
-async fn same_effect_and_content_is_already_present() {
+async fn reused_key_after_retention_emits_its_own_command() {
     let db = TestDb::new().await;
-    let c = claimed(&db).await;
     let mut conn = db.pool.get().await.unwrap();
-    preinsert(&mut conn, "ck", "{}").await;
-    diesel::sql_query(
-        "INSERT INTO queue_outbox_pending SELECT id FROM queue_outbox WHERE command_key = 'ck'",
-    )
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    let pending_before = db
-        .scalar("SELECT count(*) AS n FROM queue_outbox_pending")
-        .await;
-    assert_eq!(pending_before, 1);
-    let w = store::complete_with_outbox(&mut conn, &c.lease, &cmd("e", "ck"))
+    let (_, b) = reuse_key_after_retention(&mut conn).await;
+    let key = format!("ns:{}", b.lease.task_id().0);
+    store::complete_with_outbox(&mut conn, &b.lease, &cmd(&key))
         .await
         .unwrap();
-    assert_eq!(w, OutboxWrite::AlreadyPresent);
+    assert_eq!(db.scalar("SELECT count(*) AS n FROM queue_outbox").await, 2);
     assert_eq!(
         db.scalar("SELECT count(*) AS n FROM queue_outbox_pending")
             .await,
-        pending_before
+        2
     );
-    assert_eq!(
-        db.scalar(
-            "SELECT count(*) AS n FROM queue_outbox_pending \
-             WHERE outbox_id = (SELECT id FROM queue_outbox WHERE command_key = 'ck')",
-        )
-        .await,
-        1
-    );
-    let t = store::task(&mut conn, c.lease.task_id())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(t.state.status(), TaskStatus::Done);
     db.cleanup().await;
 }
 
 #[tokio::test]
-async fn same_effect_with_different_content_conflicts_and_rolls_back() {
+async fn reused_key_with_the_old_command_key_conflicts() {
     let db = TestDb::new().await;
-    let c = claimed(&db).await;
     let mut conn = db.pool.get().await.unwrap();
-    preinsert(&mut conn, "older", "{}").await;
-    let r = store::complete_with_outbox(&mut conn, &c.lease, &cmd("e", "ck")).await;
-    assert!(
-        matches!(r, Err(SchedulerError::OutboxConflict { .. })),
-        "{r:?}"
-    );
-    let t = store::task(&mut conn, c.lease.task_id())
+    let (a, b) = reuse_key_after_retention(&mut conn).await;
+    let a_key = format!("ns:{}", a.0);
+    match store::complete_with_outbox(&mut conn, &b.lease, &cmd(&a_key)).await {
+        Err(SchedulerError::OutboxConflict { command_key }) => {
+            assert_eq!(command_key.as_str(), a_key);
+        }
+        other => panic!("expected OutboxConflict, got {other:?}"),
+    }
+    let t = store::task(&mut conn, b.lease.task_id())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(t.state.status(), TaskStatus::Running);
+    assert_eq!(db.scalar("SELECT count(*) AS n FROM queue_outbox").await, 1);
     assert_eq!(
-        db.scalar("SELECT count(*) AS n FROM queue_task_attempts WHERE finished_at IS NULL")
+        db.scalar("SELECT count(*) AS n FROM queue_outbox_pending")
             .await,
         1
-    );
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn outbox_payload_key_order_is_not_a_conflict() {
-    let db = TestDb::new().await;
-    let c = claimed(&db).await;
-    let mut conn = db.pool.get().await.unwrap();
-    preinsert(&mut conn, "ck", r#"{"b": 2,   "a": 1}"#).await;
-    let mut command = cmd("e", "ck");
-    command.payload = serde_json::json!({"a": 1, "b": 2});
-    let w = store::complete_with_outbox(&mut conn, &c.lease, &command)
-        .await
-        .unwrap();
-    assert_eq!(w, OutboxWrite::AlreadyPresent);
-    db.cleanup().await;
-}
-
-/// A receiver decodes `1.0` and `1` differently, so a scale difference is a different command.
-#[tokio::test]
-async fn outbox_payload_scale_difference_is_a_conflict() {
-    let db = TestDb::new().await;
-    let c = claimed(&db).await;
-    let mut conn = db.pool.get().await.unwrap();
-    preinsert(&mut conn, "ck", r#"{"n":1}"#).await;
-    let mut command = cmd("e", "ck");
-    command.payload = serde_json::json!({"n": 1.0});
-    let r = store::complete_with_outbox(&mut conn, &c.lease, &command).await;
-    assert!(
-        matches!(r, Err(SchedulerError::OutboxConflict { .. })),
-        "{r:?}"
     );
     db.cleanup().await;
 }
@@ -1004,17 +1036,127 @@ async fn outbox_payload_scale_difference_is_a_conflict() {
 async fn command_key_collision_across_tasks_fails() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
-    preinsert(&mut conn, "pre", "{}").await;
-    // A fresh task whose command_key collides with another task's row fails loudly.
+    enqueue_key(&mut conn, "k1").await;
+    let c1 = claim_one(&mut conn).await.unwrap();
+    store::complete_with_outbox(&mut conn, &c1.lease, &cmd("k"))
+        .await
+        .unwrap();
     enqueue_key(&mut conn, "k2").await;
     let c2 = claim_one(&mut conn).await.unwrap();
-    let r = store::complete_with_outbox(&mut conn, &c2.lease, &cmd("e", "pre")).await;
-    assert!(matches!(r, Err(SchedulerError::Database(_))), "{r:?}");
+    match store::complete_with_outbox(&mut conn, &c2.lease, &cmd("k")).await {
+        Err(SchedulerError::OutboxConflict { command_key }) => {
+            assert_eq!(command_key.as_str(), "k");
+        }
+        other => panic!("expected OutboxConflict, got {other:?}"),
+    }
     let t = store::task(&mut conn, c2.lease.task_id())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(t.state.status(), TaskStatus::Running);
+    assert_eq!(db.scalar("SELECT count(*) AS n FROM queue_outbox").await, 1);
+    db.cleanup().await;
+}
+
+/// The conflict leaves the host transaction through `?`, so the business write rolls back
+/// with the completion, and the incumbent command is untouched.
+#[tokio::test]
+async fn outbox_conflict_after_a_business_write_rolls_back_the_host_transaction() {
+    let db = TestDb::new().await;
+    db.install("CREATE TABLE biz (id int)").await;
+    let mut conn = db.pool.get().await.unwrap();
+    enqueue_key(&mut conn, "incumbent").await;
+    let incumbent = claim_one(&mut conn).await.unwrap();
+    let mut first = cmd("k");
+    first.payload = json!({"v": 1});
+    store::complete_with_outbox(&mut conn, &incumbent.lease, &first)
+        .await
+        .unwrap();
+    enqueue_key(&mut conn, "host").await;
+    let c = claim_one(&mut conn).await.unwrap();
+    let r = conn
+        .transaction::<(), SchedulerError, _>(async |t| {
+            t.batch_execute("INSERT INTO biz VALUES (1)").await?;
+            store::lock_owned(t, &c.lease).await?;
+            store::complete_with_outbox(t, &c.lease, &cmd("k")).await?;
+            Ok(())
+        })
+        .await;
+    match r {
+        Err(SchedulerError::OutboxConflict { command_key }) => {
+            assert_eq!(command_key.as_str(), "k");
+        }
+        other => panic!("expected OutboxConflict, got {other:?}"),
+    }
+    assert_eq!(db.scalar("SELECT count(*) AS n FROM biz").await, 0);
+    let t = store::task(&mut conn, c.lease.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.state.status(), TaskStatus::Running);
+    assert_eq!(
+        db.scalar(
+            "SELECT count(*) AS n FROM queue_outbox o \
+             JOIN queue_outbox_payloads p ON p.outbox_id = o.id \
+             JOIN queue_outbox_pending q ON q.outbox_id = o.id \
+             WHERE o.command_key = 'k' AND p.payload = '{\"v\": 1}'::jsonb",
+        )
+        .await,
+        1
+    );
+    assert_eq!(db.scalar("SELECT count(*) AS n FROM queue_outbox").await, 1);
+    db.cleanup().await;
+}
+
+/// The second completion's insert waits for the first's transaction, then finds the key
+/// committed and reports the conflict instead of a unique violation.
+#[tokio::test]
+async fn concurrent_completions_with_one_command_key_conflict_after_commit() {
+    let db = TestDb::new().await;
+    let mut setup = db.pool.get().await.unwrap();
+    enqueue_key(&mut setup, "a").await;
+    let a = claim_one(&mut setup).await.unwrap();
+    enqueue_key(&mut setup, "b").await;
+    let b = claim_one(&mut setup).await.unwrap();
+    drop(setup);
+
+    let mut one = db.pool.get().await.unwrap();
+    let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+    let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+    let first = tokio::spawn(async move {
+        one.transaction::<(), SchedulerError, _>(async move |t| {
+            store::complete_with_outbox(t, &a.lease, &cmd("k")).await?;
+            completed_tx.send(()).unwrap();
+            commit_rx.await.unwrap();
+            Ok(())
+        })
+        .await
+    });
+    completed_rx.await.unwrap();
+
+    let mut two = db.pool.get().await.unwrap();
+    let pid = common::backend_pid(&mut two).await;
+    let second =
+        tokio::spawn(
+            async move { store::complete_with_outbox(&mut two, &b.lease, &cmd("k")).await },
+        );
+    db.wait_until_lock_blocked(pid).await;
+    commit_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("the first completion did not commit")
+        .unwrap()
+        .unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("the second completion did not finish")
+        .unwrap();
+    match r {
+        Err(SchedulerError::OutboxConflict { command_key }) => {
+            assert_eq!(command_key.as_str(), "k");
+        }
+        other => panic!("expected OutboxConflict, got {other:?}"),
+    }
     db.cleanup().await;
 }
 
@@ -1023,19 +1165,17 @@ async fn completion_marks_its_outbox_row_pending() {
     let db = TestDb::new().await;
     let c = claimed(&db).await;
     let mut conn = db.pool.get().await.unwrap();
-    assert_eq!(
-        store::complete_with_outbox(&mut conn, &c.lease, &cmd("e", "ck"))
-            .await
-            .unwrap(),
-        OutboxWrite::Inserted
-    );
+    store::complete_with_outbox(&mut conn, &c.lease, &cmd("ck"))
+        .await
+        .unwrap();
     assert_eq!(db.scalar("SELECT count(*) AS n FROM queue_outbox").await, 1);
     assert_eq!(
-        db.scalar(
+        db.scalar(&format!(
             "SELECT count(*) AS n FROM queue_outbox_pending p \
              JOIN queue_outbox o ON o.id = p.outbox_id \
-             WHERE o.task_key = 'k' AND o.effect_name = 'e'",
-        )
+             WHERE o.task_id = {} AND o.command_key = 'ck'",
+            c.lease.task_id().0
+        ))
         .await,
         1
     );
@@ -1391,7 +1531,14 @@ async fn replay_clears_an_error_committed_while_it_waits_for_the_task() {
     let mut setup = db.pool.get().await.unwrap();
     enqueue_key(&mut setup, "replay-race").await;
     let id = pg_task_scheduler::TaskId(db.scalar("SELECT id AS n FROM queue_tasks").await);
-    store::cancel(&mut setup, id, "op", "stop").await.unwrap();
+    store::cancel(
+        &mut setup,
+        id,
+        &"op".try_into().unwrap(),
+        &"stop".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         db.scalar("SELECT count(*) AS n FROM queue_task_errors")
             .await,
@@ -1404,7 +1551,15 @@ async fn replay_clears_an_error_committed_while_it_waits_for_the_task() {
     let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
     let a = tokio::spawn(async move {
         a.transaction::<(), SchedulerError, _>(async move |t| {
-            assert!(pg_task_scheduler::replay(t, id, "op", "again").await?);
+            assert!(
+                pg_task_scheduler::replay(
+                    t,
+                    id,
+                    &"op".try_into().unwrap(),
+                    &"again".try_into().unwrap()
+                )
+                .await?
+            );
             let claimed = claim_one(t).await.unwrap();
             store::fail_permanently(t, &claimed.lease, "boom").await?;
             failed_tx.send(()).unwrap();
@@ -1419,9 +1574,14 @@ async fn replay_clears_an_error_committed_while_it_waits_for_the_task() {
     let b_pid = common::backend_pid(&mut b).await;
     let waiting = tokio::spawn(async move {
         assert!(
-            pg_task_scheduler::replay(&mut b, id, "op", "concurrent")
-                .await
-                .unwrap()
+            pg_task_scheduler::replay(
+                &mut b,
+                id,
+                &"op".try_into().unwrap(),
+                &"concurrent".try_into().unwrap()
+            )
+            .await
+            .unwrap()
         );
     });
     db.wait_until_lock_blocked(b_pid).await;

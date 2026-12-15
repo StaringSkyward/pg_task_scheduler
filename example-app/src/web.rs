@@ -1,6 +1,7 @@
 //! The web role: the demo page, the enqueue buttons, and the embedded admin UI.
 
 use std::error::Error;
+use std::future::IntoFuture;
 use std::time::Duration;
 
 use askama::Template;
@@ -19,6 +20,7 @@ use diesel_async::AsyncConnection;
 use pg_task_scheduler::CreateJob;
 use pg_task_scheduler::CronExpression;
 use pg_task_scheduler::EnqueueOptions;
+use pg_task_scheduler::Enqueued;
 use pg_task_scheduler::JobLifecycle;
 use pg_task_scheduler::MaxAttempts;
 use pg_task_scheduler::ScheduleName;
@@ -120,7 +122,7 @@ pub struct IndexPage {
 }
 
 async fn load_panel(pool: &Pool) -> Result<Panel, BoxError> {
-    Ok(panel::load(&mut *pool.get().await?).await?)
+    panel::load(&mut *pool.get().await?).await
 }
 
 async fn index(State(pool): State<Pool>, flash: Option<Query<Flash>>) -> Response {
@@ -194,8 +196,8 @@ async fn enqueue_bulk_import(pool: &Pool) -> Result<Flash, BoxError> {
         EnqueueOptions::immediate(),
     )
     .await?;
-    let text = format!("Enqueued \"{}\" task #{}.", BulkImport::NAME, task.id.0);
-    Ok(Flash::new(FlashKind::Enqueued, text, Some(task.id.0)))
+    let text = format!("Enqueued \"{}\" task #{}.", BulkImport::NAME, task.id().0);
+    Ok(Flash::new(FlashKind::Enqueued, text, Some(task.id().0)))
 }
 
 async fn enqueue_flaky(pool: &Pool) -> Result<Flash, BoxError> {
@@ -303,18 +305,18 @@ async fn enqueue_receipt(pool: &Pool, form: ReceiptForm) -> Result<Flash, BoxErr
     )
     .await;
     Ok(match result {
-        Ok(task) if task.inserted => Flash::new(
+        Ok(Enqueued::Inserted { id, .. }) => Flash::new(
             FlashKind::Enqueued,
-            format!("Enqueued receipt task #{} for key {key}.", task.id.0),
-            Some(task.id.0),
+            format!("Enqueued receipt task #{} for key {key}.", id.0),
+            Some(id.0),
         ),
-        Ok(task) => Flash::new(
+        Ok(Enqueued::Existing { id, .. }) => Flash::new(
             FlashKind::Existing,
             format!(
-                "Already enqueued: key {key} is task #{}. No duplicate was created (inserted = false).",
-                task.id.0
+                "Already enqueued: key {key} is task #{}. No duplicate was created (existing task).",
+                id.0
             ),
-            Some(task.id.0),
+            Some(id.0),
         ),
         Err(SchedulerError::IdempotencyConflict(_)) => Flash::new(
             FlashKind::Conflict,
@@ -357,7 +359,9 @@ pub async fn run(
     admin_password: String,
 ) -> Result<(), Box<dyn Error>> {
     // The digest job is created at startup. `ensure_job` is safe on every
-    // restart: it never resurrects a job an operator paused.
+    // restart: it never resurrects a job an operator paused. It is
+    // last-writer-wins on the definition, so changing the schedule needs the
+    // rollout order in the README's "Changing a task's arguments".
     let job = CreateJob::for_task::<Digest>(
         ScheduleName::try_from("digest")?,
         CronExpression::parse("*/5 * * * *")?,
@@ -388,10 +392,6 @@ pub async fn run(
         }],
     )?;
 
-    // The relay stops when the shutdown signal fires.
-    let cancel = CancellationToken::new();
-    tokio::spawn(crate::outbox::relay(app_pool.clone(), cancel.clone()));
-
     let app = Router::new()
         .route("/", get(index))
         .route("/enqueue/emails", post(emails))
@@ -399,7 +399,7 @@ pub async fn run(
         .route("/enqueue/flaky", post(flaky))
         .route("/enqueue/orders", post(orders))
         .route("/enqueue/receipt", post(receipt))
-        .with_state(app_pool)
+        .with_state(app_pool.clone())
         // `/admin/` is a 404 under `.nest`, so send it to `/admin`.
         .route("/admin/", get(|| async { Redirect::to("/admin") }))
         .nest("/admin", admin);
@@ -408,20 +408,125 @@ pub async fn run(
     tracing::info!(
         "demo at http://localhost:8080 — admin login is ADMIN_USER / ADMIN_PASSWORD from .env"
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            crate::shutdown_signal().await;
+    serve(listener, app, app_pool, crate::shutdown_signal())
+        .await
+        .map_err(|e| -> Box<dyn Error> { Box::new(e) })
+}
+
+/// An error from [`serve`]: the HTTP server failed, or the outbox relay stopped unexpectedly.
+#[derive(Debug)]
+pub enum ServeError {
+    Http(std::io::Error),
+    RelayExited,
+    RelayPanicked(tokio::task::JoinError),
+}
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(e) => write!(f, "HTTP server failed: {e}"),
+            Self::RelayExited => write!(f, "outbox relay exited unexpectedly"),
+            Self::RelayPanicked(e) => write!(f, "outbox relay panicked: {e}"),
+        }
+    }
+}
+
+impl Error for ServeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Http(e) => Some(e),
+            Self::RelayPanicked(e) => Some(e),
+            Self::RelayExited => None,
+        }
+    }
+}
+
+/// Serves `app` until `shutdown` resolves, with the outbox relay beside it. One cancellation
+/// token stops both accepting HTTP connections and starting new relay batches; in-flight
+/// HTTP requests and relay batches drain before this returns.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    app_pool: Pool,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), ServeError> {
+    serve_with_relay(listener, app, shutdown, move |cancel| {
+        crate::outbox::relay(app_pool, cancel)
+    })
+    .await
+}
+
+async fn serve_with_relay<F>(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    relay: impl FnOnce(CancellationToken) -> F,
+) -> Result<(), ServeError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    enum Exit {
+        Shutdown,
+        Server(std::io::Result<()>),
+        Relay(Result<(), tokio::task::JoinError>),
+    }
+
+    let cancel = CancellationToken::new();
+    // Dropping this future (abort, or a failed sibling in `select!`/`try_join!`) still cancels
+    // the spawned relay instead of detaching it running.
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let mut relay = tokio::spawn(relay(cancel.clone()));
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(cancel.clone().cancelled_owned())
+        .into_future();
+    tokio::pin!(shutdown);
+    tokio::pin!(server);
+    let exit = tokio::select! {
+        _ = shutdown.as_mut() => Exit::Shutdown,
+        result = server.as_mut() => Exit::Server(result),
+        result = &mut relay => Exit::Relay(result),
+    };
+    match exit {
+        Exit::Shutdown => {
             cancel.cancel();
-        })
-        .await?;
-    Ok(())
+            let (served, relayed) = tokio::join!(server.as_mut(), relay);
+            match relayed {
+                Err(e) => Err(ServeError::RelayPanicked(e)),
+                Ok(()) => served.map_err(ServeError::Http),
+            }
+        }
+        Exit::Server(served) => {
+            cancel.cancel();
+            match relay.await {
+                Err(e) => Err(ServeError::RelayPanicked(e)),
+                Ok(()) => served.map_err(ServeError::Http),
+            }
+        }
+        Exit::Relay(relayed) => {
+            cancel.cancel();
+            let _ = server.as_mut().await;
+            match relayed {
+                Err(e) => Err(ServeError::RelayPanicked(e)),
+                Ok(()) => Err(ServeError::RelayExited),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use askama::Template;
+    use diesel_async::RunQueryDsl;
+    use diesel_async::SimpleAsyncConnection;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
+    use crate::outbox::tests::TestDb;
+    use crate::outbox::tests::insert_commands;
+    use crate::outbox::tests::wait_for_count;
 
     #[test]
     fn parse_order_no_accepts_only_1_to_999999() {
@@ -468,6 +573,244 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<script>alert(1)"));
         assert!(!html.contains("Watch in the admin UI"));
+    }
+
+    #[tokio::test]
+    async fn serve_waits_for_an_in_flight_batch_on_shutdown() {
+        let db = TestDb::new().await;
+        let mut conn = db.pool.get().await.unwrap();
+        diesel::sql_query(insert_commands(
+            "(1, 'bad-command', 'orders', '{\"x\":1}'::jsonb)",
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        drop(conn);
+        // Stalls the batch's rejection insert. The relay's lock_timeout is 5 s; this lock
+        // is held for well under a second.
+        let mut locker = db.pool.get().await.unwrap();
+        locker
+            .batch_execute("BEGIN; LOCK TABLE outbox_rejected IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut handle = tokio::spawn(serve(
+            listener,
+            Router::new(),
+            db.pool.clone(),
+            async move {
+                rx.await.ok();
+            },
+        ));
+        wait_for_count(
+            &db,
+            "SELECT count(*) AS n FROM pg_locks WHERE relation = 'outbox_rejected'::regclass AND NOT granted",
+            1,
+        )
+        .await;
+        tx.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut handle)
+                .await
+                .is_err(),
+            "serve returned while its relay batch was still in flight"
+        );
+
+        locker.batch_execute("ROLLBACK").await.unwrap();
+        drop(locker);
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("serve did not return")
+            .expect("serve panicked")
+            .expect("serve failed");
+        assert_eq!(
+            db.scalar("SELECT count(*) AS n FROM outbox_rejected").await,
+            1
+        );
+        assert_eq!(
+            db.scalar("SELECT count(*) AS n FROM queue_outbox_pending")
+                .await,
+            0
+        );
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_relay_before_draining_http() {
+        let db = TestDb::new().await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_handler = entered.clone();
+        let release_handler = release.clone();
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let entered = entered_handler.clone();
+                let release = release_handler.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let relay_stopped = Arc::new(tokio::sync::Notify::new());
+        let relay_stopped_wrapper = relay_stopped.clone();
+        let relay_pool = db.pool.clone();
+        let mut handle = tokio::spawn(serve_with_relay(
+            listener,
+            app,
+            async move {
+                shutdown_rx.await.ok();
+            },
+            move |cancel| {
+                let relay_stopped = relay_stopped_wrapper.clone();
+                async move {
+                    crate::outbox::relay(relay_pool, cancel).await;
+                    relay_stopped.notify_one();
+                }
+            },
+        ));
+
+        let client = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            response
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("request did not reach the handler");
+
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), relay_stopped.notified())
+            .await
+            .expect("relay did not stop after shutdown");
+        let mut conn = db.pool.get().await.unwrap();
+        diesel::sql_query(insert_commands(
+            "(1, 'good-command', 'orders', '{\"order_id\":7,\"amount_cents\":5}'::jsonb)",
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        drop(conn);
+
+        // Past the relay's 2 s tick, while the request is still draining.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut handle)
+                .await
+                .is_err(),
+            "serve returned before the draining request completed"
+        );
+        assert_eq!(
+            db.scalar("SELECT count(*) AS n FROM queue_outbox_pending")
+                .await,
+            1,
+            "relay started a new batch after shutdown"
+        );
+
+        release.notify_one();
+        let response = tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("client did not finish")
+            .expect("client panicked");
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("serve did not return")
+            .expect("serve panicked")
+            .expect("serve failed");
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn serve_reports_relay_panic_without_waiting_for_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_relay(
+                listener,
+                Router::new(),
+                async move {
+                    shutdown_rx.await.ok();
+                },
+                |_cancel| async {
+                    panic!("injected relay panic");
+                },
+            ),
+        )
+        .await
+        .expect("serve waited for shutdown");
+        assert!(matches!(result, Err(ServeError::RelayPanicked(_))));
+    }
+
+    #[tokio::test]
+    async fn serve_reports_relay_exit_without_waiting_for_shutdown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_relay(
+                listener,
+                Router::new(),
+                async move {
+                    shutdown_rx.await.ok();
+                },
+                |_cancel| async {},
+            ),
+        )
+        .await
+        .expect("serve waited for shutdown");
+        assert!(matches!(result, Err(ServeError::RelayExited)));
+    }
+
+    #[tokio::test]
+    async fn dropping_serve_cancels_the_relay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(serve_with_relay(
+            listener,
+            Router::new(),
+            async move {
+                shutdown_rx.await.ok();
+            },
+            move |cancel| async move {
+                started_tx.send(()).ok();
+                cancel.cancelled().await;
+                stopped_tx.send(()).ok();
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("relay did not start")
+            .unwrap();
+
+        handle.abort();
+        let joined = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("serve did not finish after abort");
+        assert!(matches!(joined, Err(ref error) if error.is_cancelled()));
+
+        tokio::time::timeout(Duration::from_secs(5), stopped_rx)
+            .await
+            .expect("relay did not observe cancellation after serve was dropped")
+            .unwrap();
     }
 
     #[test]

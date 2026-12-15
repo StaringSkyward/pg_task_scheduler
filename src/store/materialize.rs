@@ -4,11 +4,9 @@ use chrono::DateTime;
 use chrono::SecondsFormat;
 use chrono::Utc;
 use diesel::sql_types;
-use diesel_async::AnsiTransactionManager;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-use diesel_async::TransactionManager;
 
 use crate::cron::CronExpression;
 use crate::error::SchedulerError;
@@ -19,6 +17,7 @@ use crate::ids::SCHEDULE_KEY_PREFIX;
 use crate::ids::TaskKey;
 use crate::ids::TaskName;
 use crate::models::MaxAttempts;
+use crate::store::bounds::check_nested_read_committed;
 use crate::store::bounds::set_timeouts;
 
 #[derive(diesel::QueryableByName)]
@@ -37,28 +36,24 @@ struct DueJob {
     queue: String,
 }
 
-#[derive(diesel::QueryableByName)]
-struct Isolation {
-    #[diesel(sql_type = sql_types::Text)]
-    isolation: String,
-}
-
-/// A locked job's cursor and pause, as [`RECHECK`] reads them.
+/// A locked job's cursor, pause and rejection, as [`RECHECK`] reads them.
 #[derive(diesel::QueryableByName)]
 struct Current {
     #[diesel(sql_type = sql_types::Timestamptz)]
     next_run_at: DateTime<Utc>,
     #[diesel(sql_type = sql_types::Bool)]
     paused: bool,
+    #[diesel(sql_type = sql_types::Bool)]
+    rejected: bool,
 }
 
-/// Finds the earliest due, unpaused cursor through `scheduler_job_cursors_due_idx` and locks its
-/// job's row, skipping one another pass holds. Every cursor write happens under its job's row lock
-/// (`FOR UPDATE` on `scheduler_jobs`), so the lock order is job → cursor → pause, and the cursor
-/// stays put while we hold the job. This statement's snapshot of it may already be stale, so
-/// `RECHECK` re-reads it. The task columns stay raw so `parse_due` can pause a job with a bad
-/// value instead of a decode error ending the pass. `job_args` is not read at all: `INSERT_TASK`
-/// copies it in SQL.
+/// Finds the earliest due cursor, neither paused nor rejected, through
+/// `scheduler_job_cursors_due_idx` and locks its job's row, skipping one another pass holds. Every
+/// cursor write happens under its job's row lock (`FOR UPDATE` on `scheduler_jobs`), so the lock
+/// order is job → cursor → pause → rejection, and the cursor stays put while we hold the job. This
+/// statement's snapshot of it may already be stale, so `RECHECK` re-reads it. The task columns
+/// stay raw so `parse_due` can reject a job with a bad value instead of a decode error ending the
+/// pass. `job_args` is not read at all: `INSERT_TASK` copies it in SQL.
 #[doc(hidden)]
 pub const SELECT_DUE: &str = "\
     SELECT j.id, j.cron_expression, statement_timestamp() AS db_now, j.task_name, \
@@ -66,18 +61,21 @@ pub const SELECT_DUE: &str = "\
     FROM scheduler_job_cursors c JOIN scheduler_jobs j ON j.id = c.job_id \
     WHERE c.next_run_at <= statement_timestamp() \
       AND NOT EXISTS (SELECT 1 FROM scheduler_job_pauses p WHERE p.job_id = c.job_id) \
+      AND NOT EXISTS (SELECT 1 FROM scheduler_job_rejections r WHERE r.job_id = c.job_id) \
     ORDER BY c.next_run_at ASC FOR UPDATE OF j SKIP LOCKED LIMIT 1";
-/// Re-reads the cursor and the pause once [`SELECT_DUE`] holds the job. `SELECT_DUE` reads both in
-/// its statement snapshot, and neither a cursor write (`jobs::reschedule`, another pass's advance)
-/// nor a pause (`jobs::pause` takes only `FOR KEY SHARE`) changes the job row, so locking it fires
-/// no EvalPlanQual recheck: a reschedule committed between that snapshot and the lock would be
+/// Re-reads the cursor, the pause and the rejection once [`SELECT_DUE`] holds the job.
+/// `SELECT_DUE` reads them in its statement snapshot, and neither a cursor write
+/// (`jobs::reschedule`, another pass's advance), a pause (`jobs::pause` takes only
+/// `FOR KEY SHARE`) nor another pass's rejection changes the job row, so locking it fires no
+/// EvalPlanQual recheck: a reschedule committed between that snapshot and the lock would be
 /// materialized from the stale slot and then overwritten, and a pause would still get one more
 /// occurrence. Under READ COMMITTED, which [`materialize_due_jobs`] enforces, this new statement
-/// sees both; a later one blocks on our `FOR UPDATE` until we commit. `next_run_at` decodes
+/// sees them; a later one blocks on our `FOR UPDATE` until we commit. `next_run_at` decodes
 /// safely: the `queue_timestamptz` domain keeps it in chrono's range.
 const RECHECK: &str = "\
     SELECT c.next_run_at, \
-           EXISTS (SELECT 1 FROM scheduler_job_pauses p WHERE p.job_id = c.job_id) AS paused \
+           EXISTS (SELECT 1 FROM scheduler_job_pauses p WHERE p.job_id = c.job_id) AS paused, \
+           EXISTS (SELECT 1 FROM scheduler_job_rejections r WHERE r.job_id = c.job_id) AS rejected \
     FROM scheduler_job_cursors c WHERE c.job_id = $1";
 const INSERT_TASK: &str = "\
     WITH ins AS (\
@@ -90,9 +88,9 @@ const INSERT_TASK: &str = "\
     ) SELECT id FROM ins";
 const NOTIFY: &str = "SELECT pg_notify('queue_available', '')";
 const ADVANCE: &str = "UPDATE scheduler_job_cursors SET next_run_at = $1 WHERE job_id = $2";
-const PAUSE: &str = "INSERT INTO scheduler_job_pauses (job_id) VALUES ($1) ON CONFLICT DO NOTHING";
-const ISOLATION: &str = "SELECT current_setting('transaction_isolation') AS isolation";
-
+const REJECT: &str = "\
+    INSERT INTO scheduler_job_rejections (job_id, diagnostic) VALUES ($1, $2) \
+    ON CONFLICT DO NOTHING";
 /// The idempotency key of one occurrence of a schedule: re-materializing the same
 /// `(job, scheduled_for)` hits `queue_tasks.task_key` and inserts nothing.
 pub(crate) fn schedule_task_key(
@@ -109,7 +107,7 @@ pub(crate) fn schedule_task_key(
 
 /// Materialize due jobs in one bounded pass of at most 100, one transaction per job.
 /// Returns the number of tasks inserted: an occurrence already present as a task, or a
-/// job paused (by an operator, or below for a job-local defect), counts nothing. Each
+/// job paused by an operator or rejected (below, for a job-local defect), counts nothing. Each
 /// due job the pass reaches uses one of the 100, inserted or not, and a larger backlog
 /// is left for later passes.
 ///
@@ -119,18 +117,22 @@ pub(crate) fn schedule_task_key(
 /// future occurrence — both in the same transaction, so pod death cannot turn
 /// into a missed run (`run_once` misfire).
 ///
-/// A job-local defect pauses its job and logs the error: a stored cron that fails to
+/// A job-local defect rejects its job and logs the error: a stored cron that fails to
 /// parse or has no next occurrence, or an invalid task name, queue or `max_attempts`
 /// (all validated on create, so only direct SQL stores one, and a task name or queue only
-/// once its identifier CHECK is dropped by hand). Such a job is never silently advanced.
-/// Its `job_args` are copied in SQL, never decoded, and only database errors end the pass.
+/// once its identifier CHECK is dropped by hand). The rejection is a `scheduler_job_rejections`
+/// row holding the error, independent of any operator pause; the job's cursor is left alone,
+/// so it is never silently advanced. Later passes skip it until `jobs::ensure_job` rewrites
+/// its definition, which deletes the rejection. Its `job_args` are copied in SQL, never
+/// decoded, and only database errors end the pass.
 ///
-/// It requires, and enforces, READ COMMITTED, which its cursor and pause recheck relies on. Each
-/// job's transaction begins at READ COMMITTED whatever the session default. On a connection already
-/// in a transaction each job runs in a savepoint of it, so that transaction must be READ
-/// COMMITTED (READ UNCOMMITTED also passes, as PostgreSQL runs it as READ COMMITTED) and its
-/// settings are left alone: at any other level this returns [`SchedulerError::Config`] and materializes
-/// nothing. (diesel-async cannot see a transaction opened with raw SQL; don't call this in one.)
+/// It requires, and enforces, READ COMMITTED, which its cursor, pause and rejection recheck
+/// relies on. Each job's transaction begins at READ COMMITTED whatever the session default. On
+/// a connection already in a transaction each job runs in a savepoint of it, so that transaction
+/// must be READ COMMITTED (READ UNCOMMITTED also passes, as PostgreSQL runs it as READ
+/// COMMITTED) and its settings are left alone: at any other level this returns
+/// [`SchedulerError::Config`] and materializes nothing. (diesel-async cannot see a transaction
+/// opened with raw SQL; don't call this in one.)
 ///
 /// Otherwise each job's transaction sets `lock_timeout`, `statement_timeout` and
 /// `idle_in_transaction_session_timeout` to 30 s, keeping a stricter non-zero session value, so a
@@ -146,20 +148,7 @@ pub(crate) async fn materialize_due_jobs_within(
     stall: Duration,
 ) -> Result<usize, SchedulerError> {
     // diesel-async cannot begin a READ COMMITTED transaction inside another one.
-    let nested = AnsiTransactionManager::transaction_manager_status_mut(conn)
-        .transaction_depth()?
-        .is_some();
-    if nested {
-        let isolation = diesel::sql_query(ISOLATION)
-            .get_result::<Isolation>(conn)
-            .await?
-            .isolation;
-        if isolation != "read committed" && isolation != "read uncommitted" {
-            return Err(SchedulerError::Config(format!(
-                "materialize_due_jobs needs READ COMMITTED; the caller's transaction is {isolation}"
-            )));
-        }
-    }
+    let nested = check_nested_read_committed(conn, "materialize_due_jobs").await?;
     let mut inserted = 0;
     for _ in 0..100 {
         let one = if nested {
@@ -232,17 +221,18 @@ async fn materialize_one(
     else {
         return Ok(Some(0)); // the cursor is gone: nothing to materialize
     };
-    // Paused, or the cursor moved past `db_now`, since SELECT_DUE's snapshot.
-    if current.paused || current.next_run_at > job.db_now {
+    // Paused, rejected, or the cursor moved past `db_now`, since SELECT_DUE's snapshot.
+    if current.paused || current.rejected || current.next_run_at > job.db_now {
         return Ok(Some(0));
     }
 
     let occurrence = match parse_due(&job) {
         Ok(occurrence) => occurrence,
         Err(e) => {
-            tracing::error!(job_id = %job.id, error = %e, "unschedulable job; pausing it");
-            diesel::sql_query(PAUSE)
+            tracing::error!(job_id = %job.id, error = %e, "unschedulable job; rejecting it");
+            diesel::sql_query(REJECT)
                 .bind::<sql_types::Uuid, _>(job.id)
+                .bind::<sql_types::Text, _>(&e)
                 .execute(c)
                 .await?;
             return Ok(Some(0));

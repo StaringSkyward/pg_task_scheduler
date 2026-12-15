@@ -21,13 +21,14 @@ use crate::models::text_enum;
 /// A registered worker's state, from its health.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerStatus {
-    /// Running, with no claim cycle finished yet.
+    /// Running; not every health input has reported yet
+    /// ([`HealthStatus::Starting`](crate::HealthStatus::Starting)).
     Starting,
-    /// Its last claim cycle succeeded.
+    /// Its health is [`Healthy`](crate::HealthStatus::Healthy).
     Healthy,
-    /// Its last claim cycle failed.
+    /// Its health is [`Degraded`](crate::HealthStatus::Degraded).
     Degraded,
-    /// Shutting down; it claims nothing more.
+    /// Shutting down; it claims nothing more, so it serves no queue.
     Stopping,
 }
 
@@ -233,7 +234,7 @@ pub async fn prune_workers(conn: &mut AsyncPgConnection) -> Result<usize, Schedu
 }
 
 /// One queue a worker serves.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerQueueView {
     /// The queue.
     pub name: QueueName,
@@ -245,6 +246,37 @@ pub struct WorkerQueueView {
     pub paused: bool,
     /// When one of the worker's dispatches for the queue last ended.
     pub last_finished_at: Option<DateTime<Utc>>,
+}
+
+/// A queue as the workers query renders it. The finish time travels as epoch microseconds
+/// because PostgreSQL's text form of a BC timestamp does not decode as an RFC 3339 string.
+#[derive(serde::Deserialize)]
+struct RawQueue {
+    name: QueueName,
+    limit: i64,
+    in_use: i64,
+    paused: bool,
+    last_finished_us: Option<i64>,
+}
+
+impl TryFrom<RawQueue> for WorkerQueueView {
+    type Error = SchedulerError;
+
+    fn try_from(r: RawQueue) -> Result<Self, SchedulerError> {
+        Ok(Self {
+            name: r.name,
+            limit: r.limit,
+            in_use: r.in_use,
+            paused: r.paused,
+            last_finished_at: r
+                .last_finished_us
+                .map(|us| {
+                    DateTime::from_timestamp_micros(us)
+                        .ok_or(SchedulerError::Invariant("worker finish time out of range"))
+                })
+                .transpose()?,
+        })
+    }
 }
 
 /// A `queue_workers` row.
@@ -268,6 +300,13 @@ pub struct WorkerView {
     pub task_names: Vec<TaskName>,
     /// Not written within 3 × its `registry_interval`: it never counts as serving a queue.
     pub lost: bool,
+}
+
+impl WorkerView {
+    /// Whether it counts as serving its queues: neither lost nor stopping.
+    pub fn serves(&self) -> bool {
+        !self.lost && self.status != WorkerStatus::Stopping
+    }
 }
 
 #[derive(diesel::QueryableByName)]
@@ -303,7 +342,8 @@ pub async fn workers(conn: &mut AsyncPgConnection) -> Result<Vec<WorkerView>, Sc
                 coalesce((SELECT json_agg(json_build_object('name', q.queue, \
                         'limit', q.slot_limit, 'in_use', q.in_use, \
                         'paused', EXISTS (SELECT 1 FROM queue_pauses p WHERE p.queue = q.queue), \
-                        'last_finished_at', f.last_finished_at) ORDER BY q.queue) \
+                        'last_finished_us', \
+                        (extract(epoch FROM f.last_finished_at) * 1000000)::bigint) ORDER BY q.queue) \
                     FROM queue_worker_queues q \
                     LEFT JOIN queue_worker_queue_finishes f \
                         ON f.worker_id = q.worker_id AND f.queue = q.queue \
@@ -322,8 +362,11 @@ pub async fn workers(conn: &mut AsyncPgConnection) -> Result<Vec<WorkerView>, Sc
     rows.into_iter()
         .map(|r| {
             Ok(WorkerView {
-                queues: serde_json::from_value(r.queues)
-                    .map_err(|_| SchedulerError::Invariant("malformed worker queue json"))?,
+                queues: serde_json::from_value::<Vec<RawQueue>>(r.queues)
+                    .map_err(|_| SchedulerError::Invariant("malformed worker queue json"))?
+                    .into_iter()
+                    .map(WorkerQueueView::try_from)
+                    .collect::<Result<_, _>>()?,
                 task_names: r.task_names,
                 worker_id: r.worker_id,
                 label: r.label,

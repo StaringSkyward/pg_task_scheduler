@@ -1,11 +1,21 @@
 mod common;
 
+use std::num::NonZeroU32;
+use std::time::Duration;
+
 use common::TestDb;
 use diesel::result::DatabaseErrorKind;
 use diesel::result::Error as DieselError;
 use diesel_async::RunQueryDsl;
 use pg_task_scheduler::AttemptClose;
+use pg_task_scheduler::CommandKey;
+use pg_task_scheduler::OutboxCommand;
+use pg_task_scheduler::QueueName;
+use pg_task_scheduler::TaskName;
 use pg_task_scheduler::TaskStatus;
+use pg_task_scheduler::Topic;
+use pg_task_scheduler::WorkerId;
+use pg_task_scheduler::store;
 use pg_task_scheduler::store::AdminActionKind;
 use pg_task_scheduler::store::ErrorFilter;
 use pg_task_scheduler::store::WorkerStatus;
@@ -39,6 +49,39 @@ async fn exec(db: &TestDb, sql: &str) -> Result<usize, DieselError> {
 }
 
 #[tokio::test]
+async fn queue_installation_is_a_singleton() {
+    let db = TestDb::new().await;
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_installation")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_installation WHERE id IS NOT NULL")
+            .await,
+        1
+    );
+    let e = exec(&db, "INSERT INTO queue_installation DEFAULT VALUES")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, _)
+        ),
+        "{e:?}"
+    );
+    let e = exec(
+        &db,
+        "INSERT INTO queue_installation (singleton) VALUES (false)",
+    )
+    .await
+    .unwrap_err();
+    assert!(is_check_violation(&e), "{e:?}");
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn a_task_without_a_payload_is_rejected() {
     let db = TestDb::new().await;
     let e = exec(
@@ -64,6 +107,79 @@ async fn deleting_a_payload_alone_is_rejected() {
         .await
         .unwrap_err();
     assert!(is_foreign_key_violation(&e), "{e:?}");
+    db.cleanup().await;
+}
+
+/// One task, completed through the crate with an outbox command.
+async fn complete_with_outbox(db: &TestDb) {
+    insert_task(db).await;
+    let mut conn = db.pool.get().await.unwrap();
+    let claimed = store::claim(
+        &mut conn,
+        &WorkerId::generate(),
+        &QueueName::default(),
+        &[TaskName::try_from("n").unwrap()],
+        NonZeroU32::MIN,
+        common::lease(Duration::from_secs(60)),
+    )
+    .await
+    .unwrap()
+    .ready
+    .pop()
+    .unwrap();
+    let command = OutboxCommand {
+        command_key: CommandKey::try_from("x").unwrap(),
+        topic: Topic::try_from("t").unwrap(),
+        payload: serde_json::json!({}),
+    };
+    store::complete_with_outbox(&mut conn, &claimed.lease, &command)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_outbox_row_needs_its_topic_and_payload() {
+    let db = TestDb::new().await;
+    let e = exec(
+        &db,
+        "INSERT INTO queue_outbox (task_id, command_key) VALUES (1, 'x')",
+    )
+    .await
+    .unwrap_err();
+    assert!(is_foreign_key_violation(&e), "{e:?}");
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn outbox_topic_or_payload_cannot_be_deleted_alone() {
+    let db = TestDb::new().await;
+    complete_with_outbox(&db).await;
+    for table in ["queue_outbox_topics", "queue_outbox_payloads"] {
+        let e = exec(&db, &format!("DELETE FROM {table}"))
+            .await
+            .unwrap_err();
+        assert!(is_foreign_key_violation(&e), "{table}: {e:?}");
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn deleting_an_outbox_row_deletes_its_children() {
+    let db = TestDb::new().await;
+    complete_with_outbox(&db).await;
+    exec(&db, "DELETE FROM queue_outbox").await.unwrap();
+    for table in [
+        "queue_outbox_topics",
+        "queue_outbox_payloads",
+        "queue_outbox_pending",
+    ] {
+        assert_eq!(
+            db.scalar(&format!("SELECT count(*) AS n FROM {table}"))
+                .await,
+            0,
+            "{table}"
+        );
+    }
     db.cleanup().await;
 }
 
@@ -129,6 +245,42 @@ async fn admin_action_shape_is_checked() {
         )
         .await
         .unwrap_err();
+        assert!(violates(&e, "queue_admin_actions_shape"), "{bad}: {e:?}");
+    }
+    db.cleanup().await;
+}
+
+/// A schedule action names its job and schedule and no queue or task; a queue action names
+/// no job.
+#[tokio::test]
+async fn schedule_action_shape_is_enforced() {
+    let db = TestDb::new().await;
+    for ok in ["pause", "resume", "delete"] {
+        exec(
+            &db,
+            &format!(
+                "INSERT INTO queue_admin_actions (action, job_id, schedule_name, operator, reason) \
+                 VALUES ('{ok}', gen_random_uuid(), 'nightly', 'op', 'r')"
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    for bad in [
+        // A schedule action with a queue.
+        "INSERT INTO queue_admin_actions (action, job_id, schedule_name, queue, operator, reason) \
+         VALUES ('pause', gen_random_uuid(), 'nightly', 'q', 'op', 'r')",
+        // A queue pause with a job.
+        "INSERT INTO queue_admin_actions (action, queue, job_id, operator, reason) \
+         VALUES ('pause', 'q', gen_random_uuid(), 'op', 'r')",
+        // A schedule action without its schedule's name.
+        "INSERT INTO queue_admin_actions (action, job_id, operator, reason) \
+         VALUES ('delete', gen_random_uuid(), 'op', 'r')",
+        // Delete is for schedules only.
+        "INSERT INTO queue_admin_actions (action, queue, operator, reason) \
+         VALUES ('delete', 'q', 'op', 'r')",
+    ] {
+        let e = exec(&db, bad).await.unwrap_err();
         assert!(violates(&e, "queue_admin_actions_shape"), "{bad}: {e:?}");
     }
     db.cleanup().await;

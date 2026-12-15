@@ -29,13 +29,28 @@ workers and the admin UI.
    diesel-async = { version = "0.9", features = ["postgres", "deadpool"] }
    tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
    serde = { version = "1", features = ["derive"] }
+   serde_json = "1"
    uuid = { version = "1", features = ["serde"] }
    ```
 
-2. Apply the packaged `migrations/` in order (see [Database Schema](#database-schema))
-   to the schema your pool's `search_path` uses.
-3. Run connections at `READ COMMITTED` (see [Enqueue](#enqueue)).
-4. Size the pool as described in [Sizing workers](#sizing-workers).
+   Producers and workers need Diesel 2.3, diesel-async 0.9 and Tokio.
+
+2. Apply the packaged `migrations/` in order, as the role that owns the schema.
+   The [Database Schema](#database-schema) section has the Diesel CLI recipe.
+3. Run producers and workers as that owning role. This is the supported setup in
+   0.1.0; a restricted runtime role is untested. The admin crate has its own
+   grant recipe (see [admin/README.md](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/admin/README.md)).
+4. Run connections at `READ COMMITTED` (see [Enqueue](#enqueue)).
+5. Set `search_path` to the schema the migrations were applied to, for example
+   with `options=-c%20search_path%3Dapp` in the connection URL.
+6. Set `tcp_user_timeout` and keepalives on every connection, for example
+   `postgres://user:password@host/app?options=-c%20search_path%3Dapp&tcp_user_timeout=30&keepalives=1&keepalives_idle=30`.
+   `tcp_user_timeout` is in seconds and applies on Linux only. libpq-based tools
+   (`psql`, the Diesel CLI) read it in milliseconds, so give them a URL without
+   it, or use `30000` there. Without it, a
+   connection whose server or network goes silent is bounded by nothing but the
+   OS (see the [Timeout contract](#timeout-contract)).
+7. Size the pool as described in [Sizing workers](#sizing-workers).
 
 ## Guarantees
 
@@ -56,8 +71,12 @@ workers and the admin UI.
   longer heartbeat, complete, retry, or fail the task, even if the reaper has
   not run: an expired lease is `LostOwnership` before any lock, and a lock wait
   that crosses expiry ends in a lock or statement timeout.
-- **Exactly-once PostgreSQL-contained effects:** business writes and the `done`
-  transition can share one transaction.
+- **Atomic completion with database writes:** the lease-guarded `done`
+  transition and the handler's own checked writes (affected rows, or `RETURNING`)
+  can share one transaction, and commit together or not at all. That holds once
+  per task row. Replaying a dead or cancelled task, or reusing a key after
+  retention, runs the handler again, so a write must check what it changed
+  instead of assuming it happens once.
 - **At-least-once external effects:** a worker can perform a remote effect and
   crash before recording completion, and the retry performs it again. A
   non-idempotent effect needs deduplication on the receiving side, keyed to the
@@ -88,12 +107,30 @@ version:
 
 | File | Contents |
 | --- | --- |
-| `migrations/0001_create_queue_tables/up.sql` | the UTF8 check; `queue_is_identifier`, the identifier rule that every identifier column's CHECK calls; `queue_tasks` (with the `cancelled` status), `queue_task_attempts`, `queue_outbox` |
-| `migrations/0002_create_schedule_tables/up.sql` | `scheduler_jobs`, `scheduler_job_cursors` and `scheduler_job_pauses` (only with the `cron` feature) |
+| `migrations/0001_create_queue_tables/up.sql` | the UTF8 check; `queue_is_identifier`, the identifier rule that every identifier column's CHECK calls; `queue_installation` (one row, the installation's identity); `queue_tasks` (with the `cancelled` status), `queue_task_attempts`, `queue_outbox` |
+| `migrations/0002_create_schedule_tables/up.sql` | `scheduler_jobs`, `scheduler_job_cursors`, `scheduler_job_pauses` and `scheduler_job_rejections` (only with the `cron` feature) |
 | `migrations/0003_admin/up.sql` | `queue_admin_actions` and `queue_admin_action_tasks` (the tasks each replay or cancel changed); `queue_pauses`; `queue_workers`, `queue_worker_queues`, `queue_worker_task_names`; partial indexes on dead/cancelled tasks (none on `queue_task_attempts`, so closing an attempt can stay a HOT update) |
 
 Every user needs `0003`, whether or not they run the admin UI: cancel, pause and
 the worker registry are part of the core crate and always on.
+
+A clone of a schema or database — a logical copy via `pg_dump`/`pg_restore`, or a
+physical copy such as a file-level copy of the data directory — copies
+`queue_installation.id`, so leases from one copy would match transitions in the
+other. Rotate it before any worker or lease-bearing caller uses the copy:
+`UPDATE queue_installation SET id = gen_random_uuid();`. A restore to an earlier
+point needs the same rotation, even when it is the only copy: rewinding rows can
+reissue task ids and `lock_token` fences under the same UUID, so rotate the UUID
+before a pre-restore lease can reach the restored database.
+
+The crate's API is the only supported writer of these tables. The one exception
+is the relay statements in [Transactional outbox](#transactional-outbox): the
+poll, and the delete of pending rows. The DDL enforces each row's shape; the
+crate's statements keep the lifecycle across rows (one open attempt for a running
+task, and a command's topic, payload and pending rows). Direct SQL may read. It
+must not insert or transition tasks, attempts or outbox rows. Producers in other
+languages are unsupported in 0.1.0, and the crate does not validate rows written
+behind its back.
 
 Roles that write the queue tables need EXECUTE on `queue_is_identifier(text)`,
 which PUBLIC has by default.
@@ -128,7 +165,7 @@ diesel migration run
 Define a task once so producers and handlers share the name and payload type:
 
 ```rust,no_run
-use pg_task_scheduler::{EnqueueOptions, Task, TaskKey, enqueue};
+use pg_task_scheduler::{EnqueueOptions, Enqueued, Task, TaskKey, enqueue};
 
 struct SendEmail;
 
@@ -146,7 +183,7 @@ struct SendEmailArgs {
 // A retry of the same logical request MUST reuse the same key.
 let key = TaskKey::try_from(format!("user:{user_id}:welcome-email"))?;
 let task = enqueue::<SendEmail>(conn, key, SendEmailArgs { user_id }, EnqueueOptions::immediate()).await?;
-if !task.inserted {
+if matches!(task, Enqueued::Existing { .. }) {
     // A duplicate request: `task` describes the existing logical task.
 }
 # Ok(())
@@ -164,6 +201,34 @@ Every direct store caller needs `READ COMMITTED`: the transitions' recheck after
 a lock wait, `ensure_job`'s recreate-on-delete and claim rely on it, and under
 `REPEATABLE READ` they fail with a `40001` serialization error rather than their
 documented outcome. The materializer enforces it itself.
+
+To enqueue inside your own transaction, open it at `READ COMMITTED` and retry the
+whole transaction on SQLSTATE `40001`:
+
+```rust,no_run
+use diesel_async::AsyncConnection;
+use pg_task_scheduler::{EnqueueOptions, SchedulerError, Task, TaskKey, enqueue};
+
+struct Ping;
+
+impl Task for Ping {
+    const NAME: &'static str = "ping";
+    type Args = serde_json::Value;
+}
+
+# pub async fn example(conn: &mut diesel_async::AsyncPgConnection) -> Result<(), SchedulerError> {
+conn.build_transaction()
+    .read_committed()
+    .run(async |conn| {
+        // ... your own writes ...
+        let key = TaskKey::try_from("ping:1")?;
+        enqueue::<Ping>(conn, key, serde_json::json!({}), EnqueueOptions::immediate()).await?;
+        Ok::<_, SchedulerError>(())
+    })
+    .await
+// On a serialization failure (SQLSTATE 40001), run the whole transaction again.
+# }
+```
 
 **Arguments:** `Task::Args` must be `PartialEq`. A typed producer stores
 arguments only if they decode back equal to the caller's value, both from the
@@ -184,7 +249,8 @@ one extra round trip per `enqueue`.
 **Idempotency horizon:** a `task_key` stays reserved while its row exists, which
 is `Retention::done` after completion for done tasks and `Retention::dead` for
 dead and cancelled ones (30 days by default). Producers must not reuse a key
-within that time for a different logical task.
+within that time for a different logical task. A key reused after that is a new
+task row, and its completion emits its own outbox command.
 
 ## Changing a task's arguments
 
@@ -196,8 +262,24 @@ To change a task's argument type, give the new type a new versioned name
 3. Retire the `charge.v1` handler once no `charge.v1` task is queued or
    running, and none that is retained will be replayed.
 
-In step 2, also update or recreate any recurring schedule that names the old
-task.
+A recurring schedule that names the old task follows its own order, because
+`jobs::ensure_job` is last-writer-wins on the definition (it keeps the cursor and
+the pause), and an old process can write the old definition back at any point
+while it runs, including just before it exits:
+
+1. Deploy workers with both the old and the new handler.
+2. Roll out the new definition (`ensure_job` with the new task name).
+3. Once the last process that writes the old definition has stopped, apply the new
+   definition again: a deploy step that runs `ensure_job`, or a restart of any
+   new-version process.
+4. Retire the old handler only after old queued and replayable tasks are
+   resolved, as for any versioned name.
+
+An occurrence takes the definition stored when the materializer locks its
+schedule. A cursor that is already due when the new definition commits
+materializes under the new one. Occurrences materialized earlier keep the old
+task name, and the old handler runs them. Startup reconciliation is safe when
+every running version registers the same definition.
 
 The stored row carries only the task name, so one name must keep one codec. A
 Serde default on the old name would run old rows with a new meaning.
@@ -366,8 +448,9 @@ transaction, marks its row `stopping` when shutdown begins, and deletes it once
 the drain ends. Each shutdown write is bounded by 0.5 s, so a stalled
 database adds at most 1 s to shutdown. `store::workers` lists the rows, live
 workers first. A row not written for 3 × `registry_interval` reads as `lost`
-(for example, the process was killed), and each periodic write also deletes
-rows not written for 24 h. A failed registry write is logged and counted in
+(for example, the process was killed). Neither a lost nor a `stopping` worker
+counts as serving its queues (`WorkerView::serves`). Each periodic write also
+deletes rows not written for 24 h. A failed registry write is logged and counted in
 `pg_task_scheduler_registry_failures_total`; it never affects claiming or
 health.
 
@@ -387,11 +470,28 @@ until it reads as lost and is pruned. See
 ### PostgreSQL-contained work
 
 When a task's whole effect is database writes, do the writes and the completion
-in one transaction. Either both commit or neither does:
+in one transaction. Either both commit or neither does. Check what each write
+changed: here exactly one order must be updated, and a missing order is a permanent
+failure:
 
 ```rust,no_run
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use pg_task_scheduler::{SchedulerError, TaskContext, TaskError, store};
+
+enum ShipError {
+    MissingOrder,
+    Scheduler(SchedulerError),
+}
+impl From<SchedulerError> for ShipError {
+    fn from(e: SchedulerError) -> Self {
+        Self::Scheduler(e)
+    }
+}
+impl From<diesel::result::Error> for ShipError {
+    fn from(e: diesel::result::Error) -> Self {
+        Self::Scheduler(e.into())
+    }
+}
 
 async fn ship_order(
     pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
@@ -399,18 +499,25 @@ async fn ship_order(
     order_id: i64,
 ) -> Result<(), TaskError> {
     let mut conn = pool.get().await.map_err(TaskError::retry)?;
-    conn.transaction::<_, SchedulerError, _>(async |c| {
+    conn.transaction::<_, ShipError, _>(async |c| {
         // Lock and validate ownership first; the reaper skips a locked row.
         store::lock_owned(c, &ctx.lease).await?;
-        diesel::sql_query("UPDATE orders SET shipped = true WHERE id = $1")
+        let shipped = diesel::sql_query("UPDATE orders SET shipped = true WHERE id = $1")
             .bind::<diesel::sql_types::BigInt, _>(order_id)
             .execute(c)
             .await?;
-        // Zero rows (lease lost or expired) is an error, so the transaction rolls back.
-        store::complete(c, &ctx.lease).await
+        if shipped != 1 {
+            return Err(ShipError::MissingOrder);
+        }
+        // A lost or expired lease is an error, so the transaction rolls back.
+        store::complete(c, &ctx.lease).await?;
+        Ok(())
     })
     .await
-    .map_err(TaskError::retry)
+    .map_err(|e| match e {
+        ShipError::MissingOrder => TaskError::permanent("order not found"),
+        ShipError::Scheduler(e) => TaskError::retry(e),
+    })
 }
 ```
 
@@ -435,41 +542,65 @@ statement, and of a transition dropped mid-flight, even while it waits for a loc
 within two to three times that. Either releases the row. Don't cancel a transition
 mid-flight (`select!`, `timeout`) in code of your own; spawn it, as the worker does.
 
+Return a transition's error out of the transaction with `?`, as the sample does.
+Inside a host transaction a transition runs in a savepoint, and its error rolls back
+only that savepoint. A handler that catches the error and commits would commit its
+writes without the completion.
+
 ### Transactional outbox
 
 To emit a command for later delivery, complete with
 `store::complete_with_outbox`. The outbox row is inserted only if the
-ownership-guarded completion succeeds:
+ownership-guarded completion succeeds, and each task row emits at most one command:
 
 ```rust,no_run
-# use pg_task_scheduler::{CommandKey, EffectName, OutboxCommand, OutboxWrite, SchedulerError, TaskContext, Topic, store};
+# use pg_task_scheduler::{CommandKey, OutboxCommand, SchedulerError, TaskContext, Topic, store};
 # async fn example(conn: &mut diesel_async::AsyncPgConnection, ctx: &TaskContext) -> Result<(), SchedulerError> {
+// A stable name you choose for this queue schema (configuration, not derived).
+const INSTALLATION: &str = "billing-eu-1";
 let command = OutboxCommand {
-    effect_name: EffectName::try_from("order-shipped")?,
-    // Any unambiguous, stable encoding of (task_key, effect_name), at most 2048 bytes;
-    // hash it (for example a hex SHA-256) if very long keys could exceed that.
-    command_key: CommandKey::try_from(serde_json::to_string(&(ctx.task_key.as_str(), "order-shipped"))?)?,
+    command_key: CommandKey::try_from(format!("{INSTALLATION}:{}", ctx.lease.task_id().0))?,
     topic: Topic::try_from("orders")?,
     payload: serde_json::json!({ "order": 12345 }),
 };
-match store::complete_with_outbox(conn, &ctx.lease, &command).await? {
-    OutboxWrite::Inserted => {}        // a new outbox row was written
-    OutboxWrite::AlreadyPresent => {}  // an earlier attempt wrote the same command
-}
+store::complete_with_outbox(conn, &ctx.lease, &command).await?;
 # Ok(())
 # }
 ```
 
-If the task already has a row for the same `effect_name` but with a different
-command key, topic or payload, `complete_with_outbox` returns
-`SchedulerError::OutboxConflict` and the completion rolls back. A retry cannot
-fix it, so classify it with `TaskError::permanent`.
+If another command already uses the `command_key`, `complete_with_outbox` returns
+`SchedulerError::OutboxConflict` and the completion rolls back; the existing command
+is untouched. A retry cannot fix it, so classify it with `TaskError::permanent`.
+Return the error out of the host transaction with `?`: it rolls back only the
+savepoint, so a handler that catches it and commits would commit its writes without
+the completion.
+
+Derive the `command_key` from what receivers should deduplicate on:
+
+- **A namespace plus the task id**, as in the sample, when every task row is its
+  own effect. The namespace names one queue schema. Without it, two schemas feeding
+  one receiver both emit a command for task `1`, and the receiver drops the second.
+- **A domain identity** (such as `order-placed:{order_id}`) when receivers must see
+  one command per domain fact. A second task for the same fact then fails with
+  `OutboxConflict` while the first command is kept. After outbox retention deletes
+  it, only the receiver's own deduplication guards the fact.
+
+Change the namespace whenever ids may repeat: after a restore to an earlier point or
+a recreation of the schema, new task ids (and domain ids drawn from sequences) can
+match commands already delivered, and receivers would treat the new commands as
+duplicates. A copy that carries its sequences forward, such as a replica promotion
+or a dump and restore of the latest state, does not reissue ids and needs no new
+namespace. A restore to an earlier point can also reissue task ids and
+`lock_token` fences under the same installation UUID, so rotate
+`queue_installation.id` after such a restore too, before any lease issued before
+the restore can reach the restored database
+([Database Schema](#database-schema)).
 
 Publishing `queue_outbox` rows is the application's job. Completion also inserts
 a `queue_outbox_pending` row. In one transaction, poll and lock pending commands:
 
 ```sql
-SELECT o.id, o.command_key, o.topic, o.payload FROM queue_outbox_pending p JOIN queue_outbox o ON o.id = p.outbox_id ORDER BY p.outbox_id LIMIT $1 FOR UPDATE OF p SKIP LOCKED
+SELECT o.id, o.command_key, t.topic, p.payload FROM queue_outbox_pending q JOIN queue_outbox o ON o.id = q.outbox_id JOIN queue_outbox_topics t ON t.outbox_id = o.id JOIN queue_outbox_payloads p ON p.outbox_id = o.id ORDER BY q.outbox_id LIMIT $1 FOR UPDATE OF q SKIP LOCKED
 ```
 
 Deliver them, then publish by deleting their pending rows before committing:
@@ -535,11 +666,15 @@ no tasks, only a valid name. `store::paused_queues` lists the pauses.
   and retries.
 - Run separate deployments for queues that scale differently. Each process
   configures only its own queues.
-- Size the pool at the sum of the queue limits + 5 per scheduler, or + 6 with
+- Size the pool at the sum of the queue limits + 6 per scheduler, or + 7 with
   `cron`, plus whatever handlers take (see Connections under
   [Operations](#operations)). Keep (instances × pool size) under PostgreSQL's
   `max_connections`, with room to spare.
 - A `claim_batch_size` above a queue's limit gains nothing.
+- A claim whose worker registers few names, among a deep backlog of due tasks
+  with other names, scans past those tasks, and `next_due_in` pays the same.
+  Give handler sets that do not overlap their own queues (see
+  [Organising tasks into queues](#organising-tasks-into-queues)).
 
 ### Keeping queues healthy
 
@@ -620,11 +755,14 @@ scanning retained rows (see
   resets `attempts`, clears `last_error`, bumps `lock_token`, and wakes workers.
   Each replay is recorded in `queue_admin_actions`, naming the task it changed
   in `task_id` (single actions write no `queue_admin_action_tasks` row;
-  membership rows are bulk-only). A top-level `queue::replay` (and each bulk
-  replay batch) runs in a transaction bounded to 30 s (`lock_timeout`,
-  `statement_timeout` and `idle_in_transaction_session_timeout`, keeping a
-  stricter non-zero host value), so a dropped replay's session ends and
-  releases its row locks; a nested call leaves its caller's timeouts alone.
+  membership rows are bulk-only). A top-level `queue::replay`,
+  `store::pause_queue` or `store::resume_queue`, `store::start_bulk`'s insert,
+  `store::resume_bulk`'s action lookup, the audited schedule actions
+  (`store::pause_schedule`, `resume_schedule`, `delete_schedule`), and every
+  bulk cancel and replay batch run in a transaction bounded to 30 s (`lock_timeout`, `statement_timeout`
+  and `idle_in_transaction_session_timeout`, keeping a stricter non-zero host
+  value), so a dropped action's session ends and releases its row locks; a
+  nested call leaves its caller's timeouts alone.
   Enqueue a new `task_key` instead if you want a new external effect.
 - **Cancel:** `store::cancel(conn, task_id, operator, reason)` moves a `queued`
   or `running` task to `cancelled`, recorded in `queue_admin_actions`. A running
@@ -636,9 +774,13 @@ scanning retained rows (see
   cancellation too. The call never waits on a row lock: it returns
   `NotCancellable` for a terminal or missing task, and `Busy` when another
   transaction (for example a handler inside `lock_owned`) still holds the row
-  after 2 s of retries every 100 ms. A cancelled task keeps its `task_key` until
-  retention deletes it (after `Retention.dead`), so enqueueing that key again
-  returns the cancelled task and does not run it; replay does.
+  after 2 s of retries every 100 ms. Each try is bounded by the time left on
+  those 2 s (at least 100 ms); a lock or statement timeout there, for example
+  on a relation lock held elsewhere, is an error, not `Busy`. Each try's bound
+  applies to a top-level call; a nested call sets nothing. A cancelled task
+  keeps its `task_key` until retention deletes it (after `Retention.dead`), so
+  enqueueing that key again returns the cancelled task and does not run it;
+  replay does.
 - **Bulk:** `store::start_bulk(conn, action, filter, operator, reason)` records
   one `queue_admin_actions` row and returns its id without running a batch.
   `BulkAction::Cancel` covers queued and running tasks;
@@ -647,7 +789,7 @@ scanning retained rows (see
   `Exact(text)`, where `Exact("")` matches only an empty error, never a missing
   one. `BulkFilter` selects a task name and optionally one queue.
   `store::resume_bulk(conn, action_id, budget)` runs batches of `BULK_BATCH`
-  (500), each one statement and transaction, until a batch comes back short or
+  (500), each one transaction, until a batch comes back short or
   the budget (`BULK_BUDGET`, 10 s) has run out after a full batch.
   `BulkOutcome::stopped` says which: `BudgetSpent` or `ShortBatch`; `affected`
   is this call's exact count. `None` means no bulk action has that id.
@@ -687,18 +829,26 @@ scanning retained rows (see
   outbox backlog). The admin UI's read APIs (`store::overview`,
   `store::queued_page`, `store::running_page`, `store::done_page`,
   `store::failed_page`, `store::task_detail`, `store::workers`,
-  `store::admin_actions`) are bounded by page size, a count cap or the number of
-  queues and workers, so unlike `queue_stats` they are cheap to poll.
+  `store::admin_actions`) return at most a page, a count cap or one row per
+  queue or worker, and read through indexes rather than scanning retained rows
+  as `queue_stats` does. A sparse filter, such as an exact error, can still scan
+  many index entries to fill a page.
 - **Health:** `Scheduler::health()` reports starting, healthy, degraded, or
-  stopped. Claim errors, reap errors (and, with `cron`, materialize errors) set
-  degraded; a reap error persists until a reap succeeds, however many claims
-  succeed meanwhile. Heartbeat and cleanup failures do not affect health. A worker with no free
-  handler slot in any queue runs no claim cycle, so it keeps its last claim
-  result; a materializer run or a reap pass still reports as soon as it ends.
-  `consecutive_failures` counts failed cycles; a materialize or reap failure
-  counts once per failed run, however many claim cycles run meanwhile.
+  stopped. It stays starting until the first claim cycle, the first reap pass
+  and (with `cron`) the first materializer run have each succeeded. Claim
+  errors, reap errors (and, with `cron`, materialize errors) set degraded at
+  once, even before the others have reported; a reap error persists until a
+  reap succeeds, however many claims succeed meanwhile. Heartbeat and cleanup
+  failures do not affect health. A worker with no free handler slot in any
+  queue runs no claim cycle, so it keeps its last claim result; a materializer
+  run or a reap pass still reports as soon as it ends. `consecutive_failures`
+  counts each failed claim cycle, reap pass and materializer run once, however
+  many claim cycles run meanwhile, and resets to 0 only when no failure stands:
+  `Failed -> Succeeded -> Failed` on one loop leaves 1, not 2. A reap or
+  materialize loop that exits unexpectedly (panics or returns early) degrades
+  health with its error at once, without waiting for shutdown.
   Status becomes stopped when `run_until_shutdown` returns or its future is
-  dropped.
+  dropped; once stopped, a late loop exit cannot overwrite the status.
 - **Timeouts:** set `statement_timeout` and `lock_timeout` on pool connections.
   Queue statements are short. The worker's heartbeat bounds its own
   transaction by the time left on its lease, but never raises a stricter
@@ -728,7 +878,8 @@ scanning retained rows (see
 
 #### Timeout contract
 
-Every wait the worker runtime makes has one of the bounds below. **No operation
+Every wait the worker runtime makes has one of the bounds below, while PostgreSQL
+answers (see Scope after the table). **No operation
 has a whole-operation deadline.** A bound applies to each wait: one pool acquire,
 one lock wait, one statement, one idle gap inside a transaction. So an operation
 of several statements can wait several multiples of its bound.
@@ -750,6 +901,21 @@ the host set.
 | The listener's acquire | `stall_timeout` | Client, as for every acquire | The listener ends; the claim loop re-listens next cycle. `LISTEN` itself takes no relation lock. |
 | Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is treated as broken and discarded by the pool. |
 | Direct calls to public `store` functions | The session's own `lock_timeout` and `statement_timeout`, which transition calls then tighten from their first lease-reading statement on | PostgreSQL | **With zero (the default) session timeouts, a call's first statement, including a transition's initial lease read, can wait indefinitely.** Each rustdoc says so. |
+
+**Scope: every bound holds while PostgreSQL answers.** A connection whose server or
+network goes silent is bounded only by TCP. Set `tcp_user_timeout` and keepalives
+in the connection URL, for example
+`postgres://user:password@host/app?tcp_user_timeout=30&keepalives=1&keepalives_idle=30`
+(tokio-postgres reads `tcp_user_timeout` in seconds and applies it on Linux TCP
+sockets only; libpq-based tools read it in milliseconds, so use `30000` there). The listener's `UNLISTEN` has the same TCP bound. Until the OS
+reports the connection dead, an awaited claim cycle stays pending and health keeps
+its last value. A write whose commit got no answer is ambiguous: ownership and the
+reaper recover it.
+
+**Limit: a stalled backend whose socket stays alive.** If the backend process stops
+making progress while the kernel still acknowledges packets, neither TCP setting
+fires, and a statement timeout fires only while the backend runs. A query or
+`UNLISTEN` can then wait indefinitely. No client-side deadline is added.
 
 ### Observability
 
@@ -852,10 +1018,16 @@ materialization of an occurrence defines its content, for as long as its task
 row is retained: re-pointing a schedule at a slot it already ran creates nothing
 new.
 
+`ensure_job` is last-writer-wins on a schedule's definition: whichever process
+registers last sets it. Roll out a changed definition in the order given in
+[Changing a task's arguments](#changing-a-tasks-arguments).
+
 A paused schedule has a row in `scheduler_job_pauses`; `jobs::pause` adds it and
 `jobs::resume` removes it. `ensure_job` reconciles a schedule's configuration but
 never its pause state or `next_run_at`, so a redeploy cannot resume a schedule an
-operator paused. Deleting a schedule deletes its pause, so a schedule recreated
+operator paused. `jobs::pause`, `resume` and `delete` are unaudited; the audited
+`store::pause_schedule`, `resume_schedule` and `delete_schedule` take an
+operator and reason, record them in `queue_admin_actions` and run bounded to 30 s. Deleting a schedule deletes its pause, so a schedule recreated
 under the same name does not inherit it. Where a schedule's defect shows
 depends on what is wrong:
 
@@ -864,8 +1036,15 @@ depends on what is wrong:
   direct SQL, or from `CreateJob::new` with the wrong type for the handler.
 - **Cron or routing:** a bad cron expression, task name, queue or `max_attempts`
   (only possible through direct SQL, and for a task name or queue only once its
-  CHECK is dropped) pauses the schedule, with an error logged, rather than
-  stopping other schedules.
+  CHECK is dropped) rejects the schedule, with an error logged, rather than
+  stopping other schedules. The rejection is a `scheduler_job_rejections` row
+  holding the error, read back as `Job::rejection`, and it is not a pause: the
+  cursor stays where it was, and later passes skip the schedule until
+  `ensure_job` rewrites its definition, which deletes the rejection. `resume`
+  does not clear it. `Job::materializes()` derives from the stored state
+  whether the materializer creates the schedule's tasks: not paused, not
+  rejected, and a cron that parses. `jobs::get` and `jobs::list` still return
+  a schedule whose cron does not parse, as `StoredCron::Invalid`.
 
 ## Feature Flags
 

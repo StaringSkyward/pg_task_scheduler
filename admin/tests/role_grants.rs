@@ -739,26 +739,26 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
         let r = get(app.clone(), "/api/jobs").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         assert!(r.body.contains("smoke-job"), "{}", r.body);
-        for (method, uri, want) in [
-            (
+        // Each locks the job, changes it and writes its audit row.
+        for action in ["pause", "resume", "delete"] {
+            let uri = format!("/api/jobs/{job}/{action}");
+            let r = request(
+                app.clone(),
                 Method::POST,
-                format!("/api/jobs/{job}/pause"),
-                StatusCode::NO_CONTENT,
-            ),
-            (
-                Method::POST,
-                format!("/api/jobs/{job}/resume"),
-                StatusCode::NO_CONTENT,
-            ),
-            (
-                Method::DELETE,
-                format!("/api/jobs/{job}"),
-                StatusCode::NO_CONTENT,
-            ),
-        ] {
-            let r = request(app.clone(), method, &uri, None, String::new()).await;
-            assert_eq!(r.status, want, "{uri}: {}", r.body);
+                &uri,
+                Some("application/json"),
+                serde_json::json!({ "reason": "smoke" }).to_string(),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{uri}: {}", r.body);
         }
+        assert_eq!(
+            db.scalar(&format!(
+                "SELECT count(*) AS n FROM queue_admin_actions WHERE job_id = '{job}'"
+            ))
+            .await,
+            3
+        );
     }
 
     h.cleanup().await.expect("cleanup");

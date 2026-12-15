@@ -129,10 +129,12 @@ attempt of each order crashes right after writing its row, which rolls the row
 back, and the task retries. ("Simulated crash" is only the demo's label: the
 probe returns a transaction error after the insert.) In the admin UI each order shows 2 attempts. In
 the "In the database" panel (press "reload"), the summary reads
-`demo_orders: 5 rows from 5 completed place-order tasks (10 attempts)`: one row
-per order. The table has no unique key on the task key, so only the transaction
-keeps it to one row. The order ids have gaps, because the rolled-back inserts
-use up identity values. That is visible proof of the rollback.
+`demo_orders: 5 rows; 5 with their completed task still retained (10 attempts)`: one row
+per order. Each order names its task row by `task_id`, and the table has no unique key or foreign
+key on it, so only the transaction keeps it to one row per task row. The guarantee is once per
+task row: a replay (which runs the handler again) or a key reused after retention pruned the old
+row runs the handler again, and the retained count drops as retention prunes completed tasks.
+The order ids have gaps, because the rolled-back inserts use up identity values. That is visible proof of the rollback.
 
 **Transactional outbox.** Completing an order also writes an `order-placed`
 message to `queue_outbox` in the same transaction, so a message exists only if
@@ -148,8 +150,18 @@ tables:
 docker compose exec db psql -U postgres demo -c \
   "select status, count(*) from queue_tasks group by 1"
 docker compose exec db psql -U postgres demo -c \
-  "select * from queue_outbox order by id desc limit 5"
+  "select o.id, o.command_key, t.topic, p.payload,
+          exists (select 1 from queue_outbox_pending q where q.outbox_id = o.id) as pending
+   from queue_outbox o
+   join queue_outbox_topics t on t.outbox_id = o.id
+   join queue_outbox_payloads p on p.outbox_id = o.id
+   order by o.id desc limit 5"
 ```
+
+Stopping `web` (`docker compose stop web`, or `down`) first stops the server,
+then lets the relay finish the batch in flight before the process exits. The
+`web` container's 30 s grace period covers one batch, whose steps are each
+bounded by 5 s.
 
 ## Where to look in the source
 

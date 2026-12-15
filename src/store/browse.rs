@@ -1,5 +1,6 @@
-//! Bounded, keyset-paged task lists and task detail for the admin pages. Every list reads at
-//! most `limit + 1` rows through an index, however large `queue_tasks` grows.
+//! Bounded, keyset-paged task lists and task detail for the admin pages. Every list returns at
+//! most `limit` rows through an index. A filter that matches few rows, such as an exact error, or
+//! a missing one, can scan many index entries to fill a page.
 
 use std::num::NonZeroU32;
 

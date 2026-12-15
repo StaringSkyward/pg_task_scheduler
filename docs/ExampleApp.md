@@ -154,10 +154,15 @@ entry in [Review decisions](ReviewDecisions.md) that says what changed and why.
 
 - **Source:** spec "Worker role" (call).
 - **Decision:** `run_until_shutdown` with a `CancellationToken` fired on SIGTERM
-  or Ctrl-C. The `web` role's server and the relay stop on the same signal.
+  or Ctrl-C. The `web` role's server stops on the same signal. Then, on every
+  server exit, clean or not, the outbox relay is cancelled and joined before the
+  process exits, so the batch in flight finishes (§5.3): it commits, or rolls back if one of its 5 s bounds fires. `web` has
+  `stop_grace_period: 30s`, which covers one batch: its acquire, poll,
+  rejections, publish and commit are each bounded by 5 s.
 - **Why:** The binary is PID 1 in the container and gets no default signal
   handling.
 - **Expected behaviour:** Stops are prompt and clean, not a 10 s SIGKILL.
+  `docker compose stop web` waits for at most the relay batch in flight.
 
 ### 2.5 The Dockerfile builds from the repository root
 
@@ -284,7 +289,7 @@ entry in [Review decisions](ReviewDecisions.md) that says what changed and why.
   batch would show the red banner while the tasks already written still ran,
   and pressing again would break the walkthrough's counts (PR review 001).
 - **Expected behaviour:** Green banner after an enqueue; blue for an existing
-  key (`inserted = false`); amber for an idempotency conflict; red for bad input
+  key (`Enqueued::Existing`); amber for an idempotency conflict; red for bad input
   or an error; after a red banner from a batch button, none of that batch was
   enqueued. A malformed query shows no banner, not a 400. Banner text is
   escaped (`web::tests::index_page_escapes_flash_text`), and only an enqueued or
@@ -314,11 +319,14 @@ entry in [Review decisions](ReviewDecisions.md) that says what changed and why.
 
 - **Source:** spec "Web role" (call).
 - **Decision:** The panel runs SQL on `demo_orders` (joined to `queue_tasks` on
-  `task_key`) and `queue_outbox`. If the read fails the panel says
+  `task_id`) and `queue_outbox`. If the read fails the panel says
   "database unavailable" and the rest of the page still renders.
 - **Why:** The admin UI never shows these tables, and this is only a demo page.
+  The outbox payload is read as text and decoded as `OrderPlaced` in Rust, and
+  delivery is one SQL `CASE` text column parsed into `Delivery`.
 - **Expected behaviour:** The summary reads
-  `demo_orders: N rows from M completed place-order tasks (A attempts)`.
+  `demo_orders: N rows; M with their completed task still retained (A attempts)`.
+  A pruned task leaves its order row, with no task link.
 
 ### 4.5 A generic look that follows the computer's theme
 
@@ -351,23 +359,26 @@ entry in [Review decisions](ReviewDecisions.md) that says what changed and why.
   the same task id. The other button is amber, and the original task is
   unchanged.
 
-### 5.2 Exactly-once work, kept by the transaction alone
+### 5.2 Exactly-once work per task row, kept by the transaction alone
 
 - **Source:** spec anti-goals (user); spec "Tasks" (call).
 - **Decision:** `place-order` runs `store::lock_owned`, an `INSERT` into
   `demo_orders` and `store::complete_with_outbox` in one transaction. On
   attempt 1 it fails right after the `INSERT`, which rolls the transaction back.
-  `demo_orders` has no unique key on `task_key`.
+  `demo_orders` names its task row by `task_id` and has no unique key or
+  foreign key on it.
 - **Why:** If a constraint kept it to one row, the demo would only look
-  exactly-once. Without one, the transaction is the only thing that does.
-- **Expected behaviour:** After "Place 5 orders" the panel shows 5 rows from 5
-  tasks with 10 attempts. A replayed order crashes once again, because a replay
+  exactly-once. Without one, the transaction is the only thing that does. The
+  guarantee is once per task row: a replay, or a key reused after retention
+  pruned the old row, runs the handler again (a key reused after retention is a
+  new task row).
+- **Expected behaviour:** After "Place 5 orders" the panel shows 5 rows, 5
+  retained tasks with 10 attempts. A replayed order crashes once again, because a replay
   resets `attempt_no`. When the handler has already completed the task, the
   runtime's own completion finds it done and logs at debug, which is the
-  documented path. The handler ignores the `OutboxWrite` that
-  `complete_with_outbox` returns: `Inserted` and `AlreadyPresent` both mean
-  the command is recorded. An `OutboxConflict` (the same effect with different
-  content) would roll the transaction back, and the handler fails the task
+  documented path. The command key is `order-placed:{order_id}` (`OrderId` is a positive `i64`). An
+  `OutboxConflict` (another task row's command already holds that key) leaves
+  the transaction with `?` and rolls it back, and the handler fails the task
   permanently, because every retry would conflict the same way. Identifier and
   JSON errors are permanent for the same reason; database and other scheduler
   errors are retried.
@@ -386,19 +397,26 @@ entry in [Review decisions](ReviewDecisions.md) that says what changed and why.
 - **Source:** spec "Web role" (call); delivery order by Ledger ruling (final
   review).
 - **Decision:** A loop every 2 s runs one transaction: it joins
-  `queue_outbox_pending` to `queue_outbox`, locks pending rows oldest first (up
-  to 100) with `FOR UPDATE OF p SKIP LOCKED`, and "delivers" each by logging
+  `queue_outbox_pending` to `queue_outbox` and its topic and payload, locks
+  pending `orders` rows oldest first (up to 100) with
+  `FOR UPDATE OF q SKIP LOCKED`, and "delivers" each by logging
   `delivered order-placed for order <id> (command_key …)`. It publishes by
-  deleting the pending rows. A row that does not decode as `OrderPlaced` is
-  logged at `warn`, inserted into `outbox_rejected` (with the error text), and
-  has its pending row deleted in the same transaction. The page shows *rejected*
-  for that row, *pending* while its pending row exists, and *published*
-  otherwise. The command's `command_key` is the JSON of
-  `(task_key, "order-placed")`.
+  deleting the pending rows. A row whose payload does not decode as
+  `OrderPlaced` is logged at `warn` and recorded in `outbox_rejected` (with the
+  error text). A batch's rejections are one insert, and their pending rows are
+  deleted in the same transaction. Each step is bounded by 5 s: the connection
+  acquire, and `SET LOCAL` statement, lock and idle-in-transaction timeouts.
+  Cancellation is checked between batches and wins over a ready tick. The page
+  shows *rejected* for that row, *pending* while its pending row exists, and
+  *published* otherwise. The command's `command_key` is
+  `order-placed:{order_id}`.
 - **Why:** `web` runs as one instance. Delivering before deleting, in the same
   transaction, is the at-least-once order a real relay needs: a crash before the
   commit leaves the rows pending, so they are delivered again, and consumers
-  deduplicate by `command_key`. A comment in `outbox.rs` says so.
+  deduplicate by `command_key`. A comment in `outbox.rs` says so, and that a real
+  broker call, made while the rows are locked, needs its own deadline. The
+  bounds and the cancellation priority keep a stop to the one batch in flight
+  (§2.4).
 - **Expected behaviour:** A message changes from *pending* to *published*, or to
   *rejected* when it cannot be decoded. The crashed first attempts leave no
   messages.
@@ -414,7 +432,7 @@ entry in [Review decisions](ReviewDecisions.md) that says what changed and why.
 - **Why:** They guard the page's only trust boundaries (reflected banner text,
   the order input) at almost no cost. If wrong, delete two small tests.
 - **Expected behaviour:** `cargo test --manifest-path example-app/Cargo.toml`
-  runs 3 tests.
+  runs the unit tests and, with `DATABASE_URL` set, the database tests.
 
 ### 6.2 Checks that count rows start from a fresh volume
 

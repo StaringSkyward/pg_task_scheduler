@@ -31,6 +31,8 @@ services:
     <<: *app
     command: ["web"]
     ports: ["127.0.0.1:8080:8080"]
+    # Covers one relay batch: acquire, poll, rejections, publish and commit, each up to 5 s.
+    stop_grace_period: 30s
     environment:
       <<: *app-env
       ADMIN_USER: ${ADMIN_USER:?set ADMIN_USER in example-app/.env (see README)}

@@ -537,3 +537,35 @@ async fn failed_attempts_header_shows_covered_span() {
     assert!(body.contains("<th>Failed attempts (last 2m"), "{body}");
     db.cleanup().await;
 }
+
+/// A schedule action is listed in recent actions by the schedule's name; it changed no task.
+#[cfg(feature = "cron")]
+#[tokio::test]
+async fn overview_lists_a_schedule_action() {
+    let db = TestDb::new().await;
+    let id = db
+        .insert_job(
+            "nightly",
+            "0 3 * * *",
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await;
+    let mut conn = db.pool.get().await.unwrap();
+    let applied = pg_task_scheduler::store::pause_schedule(
+        &mut conn,
+        pg_task_scheduler::JobId(id),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied, pg_task_scheduler::jobs::Applied::Changed);
+    drop(conn);
+    let (status, _, body) = get(app(&db), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("<td>pause schedule nightly</td><td>0</td><td>why</td>"),
+        "{body}"
+    );
+    db.cleanup().await;
+}

@@ -1,7 +1,5 @@
 //! Transactional, idempotent task enqueueing.
 
-use std::time::Duration;
-
 use chrono::DateTime;
 use chrono::Utc;
 use diesel::sql_types;
@@ -13,6 +11,8 @@ use diesel_async::TransactionManager;
 use serde::de::DeserializeOwned;
 
 use crate::error::SchedulerError;
+use crate::ids::ActionReason;
+use crate::ids::OperatorName;
 use crate::ids::QueueName;
 use crate::ids::SCHEDULE_KEY_PREFIX;
 use crate::ids::TaskId;
@@ -20,6 +20,8 @@ use crate::ids::TaskKey;
 use crate::ids::TaskName;
 use crate::models::MaxAttempts;
 use crate::models::TaskStatus;
+use crate::store::bounds::ACTION_TIMEOUT;
+use crate::store::bounds::set_timeouts;
 
 /// Connects a stable queue name to its serialized argument type. The same type is
 /// used for enqueueing and handler registration, preventing name/payload drift in
@@ -116,18 +118,42 @@ impl EnqueueOptions {
     }
 }
 
-/// Result of [`enqueue`]. `inserted` is false when the key already existed with
-/// the same task name and equal arguments (the existing task is returned).
+/// Result of [`enqueue`]: this call created the task, or the key already existed with the
+/// same task name and equal arguments (the existing task is returned).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Enqueued {
-    /// The task's id.
-    pub id: TaskId,
-    /// Its status now; for an existing task this may be any status.
-    pub status: TaskStatus,
-    /// When it is due.
-    pub due_at: DateTime<Utc>,
-    /// `true` if this call created the task.
-    pub inserted: bool,
+pub enum Enqueued {
+    /// This call created the task.
+    Inserted {
+        /// The task's id.
+        id: TaskId,
+        /// When it is due.
+        due_at: DateTime<Utc>,
+    },
+    /// The key already existed with the same task name and equal arguments.
+    Existing {
+        /// The existing task's id.
+        id: TaskId,
+        /// Its status now; it may be any status.
+        status: TaskStatus,
+        /// When it is due.
+        due_at: DateTime<Utc>,
+    },
+}
+
+impl Enqueued {
+    /// The task's id, whether this call created it or not.
+    pub fn id(&self) -> TaskId {
+        match *self {
+            Self::Inserted { id, .. } | Self::Existing { id, .. } => id,
+        }
+    }
+
+    /// When the task is due.
+    pub fn due_at(&self) -> DateTime<Utc> {
+        match *self {
+            Self::Inserted { due_at, .. } | Self::Existing { due_at, .. } => due_at,
+        }
+    }
 }
 
 #[derive(diesel::QueryableByName)]
@@ -156,14 +182,19 @@ struct ExistingRow {
 
 impl EnqueuedRow {
     fn into_enqueued(self, inserted: bool) -> Result<Enqueued, SchedulerError> {
-        Ok(Enqueued {
+        if inserted {
+            return Ok(Enqueued::Inserted {
+                id: self.id,
+                due_at: self.due_at,
+            });
+        }
+        Ok(Enqueued::Existing {
             id: self.id,
             status: self
                 .status
                 .parse()
                 .map_err(|_| SchedulerError::Invariant("unknown task status"))?,
             due_at: self.due_at,
-            inserted,
         })
     }
 }
@@ -216,6 +247,8 @@ const EXISTING: &str = r#"
 /// A key starting with `schedule:` is reserved for the scheduler and returns
 /// [`SchedulerError::ReservedTaskKey`]. If concurrent cleanup keeps deleting the conflicting
 /// task before it can be read, three passes later it returns [`SchedulerError::Contention`].
+///
+#[doc = isolation_doc!()]
 pub async fn enqueue<T: Task>(
     conn: &mut AsyncPgConnection,
     key: TaskKey,
@@ -305,9 +338,6 @@ pub const REPLAY: &str = r#"
     SELECT pg_notify('queue_available', '') FROM replayed
 "#;
 
-/// Bound on a top-level [`replay`] transaction, so a dropped replay cannot hold its row locks.
-pub(crate) const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Requeue a dead or cancelled task with a fresh attempt budget and audit it. `false` if the task
 /// is missing or neither. Keeps the same `task_key`; use a new key for a genuinely new effect.
 ///
@@ -315,18 +345,20 @@ pub(crate) const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
 /// `idle_in_transaction_session_timeout` to 30 s, keeping a stricter non-zero session value, so a
 /// dropped replay's server session ends and releases its locks. A nested call sets none of them,
 /// so it does not shorten the caller's outer transaction timeouts.
+///
+#[doc = isolation_doc!()]
 pub async fn replay(
     conn: &mut AsyncPgConnection,
     id: TaskId,
-    operator: &str,
-    reason: &str,
+    operator: &OperatorName,
+    reason: &ActionReason,
 ) -> Result<bool, SchedulerError> {
     let top_level = AnsiTransactionManager::transaction_manager_status_mut(conn)
         .transaction_depth()?
         .is_none();
     conn.transaction::<bool, SchedulerError, _>(async |conn| {
         if top_level {
-            crate::store::bounds::set_timeouts(conn, REPLAY_TIMEOUT).await?;
+            set_timeouts(conn, ACTION_TIMEOUT).await?;
         }
         let n = diesel::sql_query(REPLAY)
             .bind::<sql_types::BigInt, _>(id)
