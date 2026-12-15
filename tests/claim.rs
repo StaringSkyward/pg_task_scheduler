@@ -80,11 +80,11 @@ async fn claim_marks_running_and_records_attempt() {
     .ready;
     assert_eq!(claimed.len(), 1);
     let c = &claimed[0];
-    assert_eq!(c.lease.task_id(), e.id);
+    assert_eq!(c.lease.task_id(), e.id());
     assert_eq!(c.lease.attempt_no(), AttemptNo::FIRST);
     assert_eq!(c.lease.lock_token(), LockToken(1));
 
-    let t = store::task(&mut conn, e.id).await.unwrap().unwrap();
+    let t = store::task(&mut conn, e.id()).await.unwrap().unwrap();
     assert_eq!(t.attempts, 1);
     assert_eq!(t.lock_token, LockToken(1));
     let TaskState::Running {
@@ -97,7 +97,7 @@ async fn claim_marks_running_and_records_attempt() {
     assert_eq!(locked_by, &worker);
     assert!(*locked_until > c.claimed_at);
 
-    let attempts = store::attempts(&mut conn, e.id).await.unwrap();
+    let attempts = store::attempts(&mut conn, e.id()).await.unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].attempt_no, AttemptNo::FIRST);
     assert_eq!(attempts[0].lock_token, LockToken(1));
@@ -215,8 +215,8 @@ async fn higher_priority_due_task_is_claimed_first() {
     .await
     .unwrap()
     .ready;
-    assert_eq!(claimed[0].lease.task_id(), high.id);
-    for id in [low.id, delayed.id] {
+    assert_eq!(claimed[0].lease.task_id(), high.id());
+    for id in [low.id(), delayed.id()] {
         let t = store::task(&mut conn, id).await.unwrap().unwrap();
         assert_eq!(t.state.status(), TaskStatus::Queued);
     }
@@ -241,7 +241,7 @@ async fn unregistered_task_name_is_never_claimed() {
     .await
     .unwrap();
     assert!(claimed.ready.is_empty() && claimed.poisoned.is_empty());
-    let t = store::task(&mut conn, e.id).await.unwrap().unwrap();
+    let t = store::task(&mut conn, e.id()).await.unwrap().unwrap();
     assert_eq!(t.state.status(), TaskStatus::Queued);
     assert_eq!(t.attempts, 0);
     db.cleanup().await;
@@ -450,8 +450,8 @@ async fn claim_poisons_a_row_with_an_invalid_task_key_and_returns_the_rest() {
     .await
     .unwrap();
     assert_eq!(batch.ready.len(), 1);
-    assert_eq!(batch.ready[0].lease.task_id(), good.id);
-    let t = store::task(&mut conn, good.id).await.unwrap().unwrap();
+    assert_eq!(batch.ready[0].lease.task_id(), good.id());
+    let t = store::task(&mut conn, good.id()).await.unwrap().unwrap();
     assert_eq!(t.state.status(), TaskStatus::Running);
     assert_eq!(batch.poisoned.len(), 1);
     assert_eq!(batch.poisoned[0].task_id(), bad);

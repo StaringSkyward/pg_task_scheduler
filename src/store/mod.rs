@@ -44,6 +44,8 @@ pub use admin::BulkStop;
 #[doc(hidden)]
 pub use admin::CANCEL_BATCH;
 #[doc(hidden)]
+pub use admin::CANCEL_BATCH_APPLY;
+#[doc(hidden)]
 pub use admin::COUNT_CANCELLABLE;
 #[doc(hidden)]
 pub use admin::COUNT_REPLAYABLE;
@@ -55,18 +57,27 @@ pub use admin::QueuePause;
 pub use admin::REPLAY_BATCH;
 #[doc(hidden)]
 pub use admin::REPLAY_BATCH_APPLY;
+pub use admin::ScheduleAction;
 pub use admin::TaskAction;
 pub use admin::admin_action;
 pub use admin::admin_actions;
 pub use admin::cancel;
 pub use admin::count_cancellable;
 pub use admin::count_replayable;
+#[cfg(feature = "cron")]
+pub use admin::delete_schedule;
 pub use admin::pause_queue;
+#[cfg(feature = "cron")]
+pub use admin::pause_schedule;
 pub use admin::paused_queues;
 pub use admin::resume_bulk;
 pub use admin::resume_queue;
+#[cfg(feature = "cron")]
+pub use admin::resume_schedule;
 pub use admin::start_bulk;
 pub use admin::task_actions;
+#[doc(hidden)]
+pub use bounds::set_timeouts;
 #[doc(hidden)]
 pub use browse::DONE;
 #[doc(hidden)]

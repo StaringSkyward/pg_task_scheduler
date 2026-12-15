@@ -25,6 +25,14 @@ Producers are:
 - the optional `cron` materializer, which turns recurring schedules into queue
   tasks.
 
+The crate's API is the only supported writer of the scheduler's tables. The one
+exception is the documented relay statements: the outbox poll and the delete of
+pending rows. The DDL enforces each row's shape; the crate's statements keep the
+lifecycle across rows (one open attempt for a running task, and a command's
+topic, payload and pending rows). Direct SQL may read, but must not insert or
+transition tasks, attempts or outbox rows. Producers in other languages are
+unsupported in 0.1.0, and there is no import validation.
+
 ## Invariants
 
 Everything below rests on these rules:
@@ -140,21 +148,32 @@ repair a missing one. `worker_id` has the identifier CHECK
 
 ### `queue_outbox`
 
-Commands emitted by a successful completion. `(task_key, effect_name)` is unique,
-so a retry cannot emit the same effect twice. `command_key` is globally unique, so
-a cross-task key collision fails instead of silently deduplicating. `CommandKey`
+Commands emitted by a successful completion: `(id, task_id, command_key,
+created_at)`. `task_id` is the task row that emitted the command and is unique, so
+a task row emits at most one command. It has no foreign key: task retention is
+independent of the outbox's, and identity values never repeat, so the column
+stays unique after the task is deleted. A key reused after retention is a new task
+row and emits its own command. `command_key` is globally unique; completion
+inserts with `ON CONFLICT (command_key) DO NOTHING`, and a key already present is
+`SchedulerError::OutboxConflict` rather than a silent deduplication. `CommandKey`
 allows at most 2048 bytes, a margin below PostgreSQL's B-tree entry limit of
 about 2704 bytes, so the unique index can hold every key the type accepts, and
-`queue_outbox_command_key_length` holds the column to 1 to 2048 bytes too.
-`task_key`, `effect_name` and `topic` have identifier CHECKs. The command and its
-`created_at` are written once; no publication time is recorded.
+`queue_outbox_command_key_length` holds the column to 1 to 2048 bytes too. The
+command and its `created_at` are written once; no publication time is recorded.
+
+`queue_outbox_topics (outbox_id, topic)` and `queue_outbox_payloads (outbox_id,
+payload)` are key-and-fact relations: every command has exactly one of each.
+Completion writes the command, its topic, payload and pending rows in one
+statement, and the `NOT DEFERRABLE` reverse keys `queue_outbox_topic_fk` and
+`queue_outbox_payload_fk` reject a command without them. Both cascade from
+`queue_outbox`. `topic` has the identifier CHECK
+`queue_outbox_topics_topic_identifier`.
 
 `queue_outbox_pending (outbox_id)` is an optional key-and-fact relation: a row
-exists exactly while the command awaits a relay. Completion inserts the command
-and pending row in one statement. The relay polls through
-`queue_outbox_pending_pkey`, delivers, and publishes by deleting the pending row
-in the same transaction. Outbox stats count and age the pending rows through
-their join to `queue_outbox`.
+exists exactly while the command awaits a relay. The relay polls through
+`queue_outbox_pending_pkey`, joins the topic and payload, delivers, and publishes
+by deleting the pending row in the same transaction. Outbox stats count and age
+the pending rows through their join to `queue_outbox`.
 
 `queue_outbox_created_idx (created_at, id)` serves retention. Published rows are
 kept this long after creation, once published; cleanup deletes only expired rows
@@ -162,11 +181,12 @@ with no pending row, so a pending command survives however old it is.
 
 ### `queue_admin_actions`
 
-The audit trail for administrative actions: one row per replay, cancel, pause or
-resume, however many tasks it changed. It holds the action, the filter of a bulk
-action (`task_name`, `queue`, `error_filter`, `last_error_filter`), `max_task_id` (the bulk id
-bound), `operator`, `reason` and `at`. A row never changes after its insert, and
-nothing deletes one. A single replay or cancel names its task in `task_id`
+The audit trail for administrative actions: one row per replay, cancel, pause,
+resume or schedule delete, however many tasks it changed. It holds the action,
+the filter of a bulk action (`task_name`, `queue`, `error_filter`,
+`last_error_filter`), `max_task_id` (the bulk id bound), a schedule action's
+`job_id` and `schedule_name`, `operator`, `reason` and `at`. A row never changes
+after its insert, and nothing deletes one. A single replay or cancel names its task in `task_id`
 (`affected = 1`) and has no membership rows; `UNIQUE (id, action, bulk)` is the
 target of `queue_admin_action_tasks`' foreign key.
 
@@ -174,11 +194,12 @@ A CHECK fixes the shape of each action:
 
 | Action | Carries |
 | --- | --- |
-| pause, resume | `queue` only |
+| queue pause, resume | `queue` only |
+| schedule pause, resume, delete | `job_id` and `schedule_name` only, with no foreign key, so a deleted schedule keeps its record |
 | single replay or cancel | `task_id`, `task_name` and `queue`; `task_id` names its task, and it has no `queue_admin_action_tasks` row |
 | bulk replay or cancel | `task_name` and `max_task_id`, optionally `queue`; a bulk replay always has `error_filter` (`any`, `missing` or `exact`), and `last_error_filter` exactly when it is `exact`; a bulk cancel has neither |
 
-`task_name` and `queue` have identifier CHECKs, which a NULL passes.
+`task_name`, `queue` and `schedule_name` have identifier CHECKs, which a NULL passes.
 
 ### `queue_admin_action_tasks`
 
@@ -262,8 +283,12 @@ imported by SQL needs its `scheduler_job_cursors` row, or it is invisible to
 `jobs::get` and `jobs::list` and never materialized.
 
 `scheduler_job_pauses (job_id, paused_at)` holds one row per paused schedule.
-Both cascade from `scheduler_jobs`, so deleting a schedule deletes its cursor
-and its pause.
+`scheduler_job_rejections (job_id, diagnostic)` holds one row per schedule the
+materializer cannot run, with the error as its nonblank `diagnostic`. A pause is
+an operator's; a rejection is the materializer's, and the two are independent.
+There is no rejection time: nothing reads one, and the error log carries it. All
+three cascade from `scheduler_jobs`, so deleting a schedule deletes its cursor,
+its pause and its rejection.
 
 None of these tables is part of the queue protocol. A schedule only produces
 `queue_tasks` rows (see [Recurring Schedules](#recurring-schedules)).
@@ -302,6 +327,9 @@ Readers use primary-key joins and error probes; `Missing` is `NOT EXISTS`, while
 write narrower `queue_tasks` tuple versions, and retention cascades to both
 relations.
 
+JSONB documents (task payloads, job arguments, outbox payloads) are opaque values
+at the scheduler boundary; the normal form claims nothing about their internals.
+
 | Grouping | Kind | Reason |
 | --- | --- | --- |
 | `queue_tasks.queue`, `priority`, `due_at` (the claim index) and `task_name` (the claim predicate and the failed-task indexes) beside the state | **Exception (user): the claim's access path** | An index or a per-row predicate cannot span relations. The claim would join on every candidate. |
@@ -315,7 +343,10 @@ relations.
 | `queue_tasks.lock_token` with `locked_by` and `status` | Rule: guard | The ownership guard reads them under the row lock |
 | `queue_tasks.task_key` | Rule: key | Candidate key, and enqueue's `ON CONFLICT` target |
 | `queue_task_attempts` `finished_at`, `outcome`, `error` | Rule: CHECK | Written by the close's one statement (#9) |
-| `queue_outbox` command columns | Rule: key, CHECK-like comparison | Two unique keys. Completion's idempotency compares the whole command. |
+| `queue_outbox.task_id`, `command_key` | Rule: key | Candidate keys: one command per task row, and completion's `ON CONFLICT` target |
+| `queue_outbox_topics`, `queue_outbox_payloads` | key-and-fact | One topic and one payload per command, required by reverse keys |
+| `scheduler_job_rejections` | key-and-fact | A rejected schedule and its diagnostic |
+| `queue_installation` | key-and-fact | The singleton key holds exactly one row; its one fact is the installation's UUID that every lease carries |
 | `queue_admin_actions` target columns, `task_id` and `bulk` | Rule: CHECK, key | The shape CHECK, and the membership key's discriminator |
 | `queue_worker_queues.slot_limit`, `in_use` | Rule: CHECK | `in_use <= slot_limit`, written in one statement |
 | `queue_workers.last_seen_at`, `lost_after` | Rule: CHECK | Written in one statement |
@@ -325,7 +356,7 @@ running count are relations of their own or derived. Every cursor write happens
 under its job's row lock (`FOR UPDATE` on `scheduler_jobs`), from the
 materializer, `jobs::reschedule`, or the statement in `jobs::create` and
 `jobs::ensure_job` that inserts the job, so the lock order is job → cursor →
-pause.
+pause → rejection.
 
 Every timestamp column is `queue_timestamptz`, a `TIMESTAMPTZ` domain that is
 finite and below 262143-01-01, where chrono's range ends. PostgreSQL accepts
@@ -397,14 +428,14 @@ transaction (nested transactions become savepoints).
 | Heartbeat | `store::heartbeat(conn, lease, duration)` | In one transaction, locks the row, then extends `locked_until` from `clock_timestamp()`. |
 | Lock for DB work | `store::lock_owned(conn, lease)` | `SELECT … FOR UPDATE` with the ownership predicate. |
 | Complete | `store::complete(conn, lease)` | Task → `done`, attempt → `done`. |
-| Complete + outbox | `store::complete_with_outbox(conn, lease, cmd)` | Completion and the outbox insert in one guarded statement. Returns `OutboxWrite::Inserted`, or `AlreadyPresent` when the task already has this `effect_name` with the same `command_key`, `topic` and payload (canonical JSONB text: key order does not matter, numeric scale does). The same effect with different content is `SchedulerError::OutboxConflict`, and the completion rolls back. |
+| Complete + outbox | `store::complete_with_outbox(conn, lease, cmd)` | Completion and the outbox insert in one guarded statement: the command keyed by the task row, with its topic, payload and pending rows. A `command_key` already in the outbox is `SchedulerError::OutboxConflict`, and the completion rolls back; the existing command is untouched. |
 | Retry | `store::retry(conn, lease, error, delay)` | `queued` at `statement_timestamp() + delay`, or `dead` if `attempts >= max_attempts`. |
 | Permanent failure | `store::fail_permanently(conn, lease, error)` | Task and attempt → `dead`. |
 | Release | `store::release(conn, lease)` | Worker shutdown only. `running → queued`, `attempts − 1`; `due_at` and `last_error` unchanged, so the task is due at once and keeps its place. Attempt → `released`. |
 | Reap | `store::reap_expired(conn, batch, crash_retry_delay)` | Bounded `SKIP LOCKED` batch of expired leases, back to `queued` at `statement_timestamp() + crash_retry_delay` or to `dead`. Closes the attempt as `lease_expired` in the same statement. |
 | Replay | `queue::replay(conn, id, operator, reason)` | `dead` or `cancelled` → `queued`, due now, with the same `task_key`: `attempts = 0`, `lock_token + 1` (which fences a very late worker), `last_error` cleared, with an audit row and its membership row. One transaction containing the transition/audit/notification statement, followed by the error deletion statement. A genuinely new effect needs a new `task_key`, not a replay. |
 | Cancel | `store::cancel(conn, id, operator, reason)` | `queued` or `running` → `cancelled`: lock fields cleared, `completed_at` set, open attempt closed as `cancelled`, audit row and membership row. One statement that locks the row `SKIP LOCKED`; a row held elsewhere is retried every 100 ms for 2 s, then `Busy`. Terminal or missing: `NotCancellable`. |
-| Bulk cancel / replay | `store::start_bulk`, then `store::resume_bulk` | By task name (and optionally queue; replay by an `ErrorFilter`: any `last_error`, none, or exactly a text, where `''` is not none). One audit row with `max_task_id = max(id)` at the start; then batches of 500 `SKIP LOCKED` rows with `id ≤ max_task_id` that the action has not changed yet. Each cancel batch is one statement that also inserts a membership row per changed task; each replay batch is one transaction containing the transition/audit/notification statement, which inserts a membership row per changed task and sends one `NOTIFY`, followed by the error deletion statement. So an action changes each task at most once. `BulkOutcome::stopped` says why it stopped: `ShortBatch` (a batch came back short, so the matches ran out or locked rows were skipped) or `BudgetSpent` (a full batch ended after the 10 s budget). |
+| Bulk cancel / replay | `store::start_bulk`, then `store::resume_bulk` | By task name (and optionally queue; replay by an `ErrorFilter`: any `last_error`, none, or exactly a text, where `''` is not none). One audit row with `max_task_id = max(id)` at the start; then batches of 500 `SKIP LOCKED` rows with `id ≤ max_task_id` that the action has not changed yet. Each batch, cancel or replay, is one READ COMMITTED transaction: a lock statement, then an apply statement that rechecks eligibility and membership in a later snapshot, makes the transition, inserts a membership row per changed task and, for replay, clears the errors (its `cleared` CTE) and sends one `NOTIFY`. So an action changes each task at most once. `BulkOutcome::stopped` says why it stopped: `ShortBatch` (a batch came back short, so the matches ran out or locked rows were skipped) or `BudgetSpent` (a full batch ended after the 10 s budget). |
 | Resume a bulk action | `store::resume_bulk(conn, action_id, budget)` | More batches of that bulk replay or cancel, with its filter, bound, operator and reason, and no new audit row. `None` if no bulk action has that id. |
 | Pause / resume | `store::pause_queue`, `store::resume_queue` | Pause inserts the audit action and then the `queue_pauses` row in one transaction, and rolls back when the queue is already paused, so an audit row exists only when the state changed. Resume deletes the row and writes its audit row. Resume sends `NOTIFY queue_available`. |
 | Cleanup | `store::cleanup(conn, &retention)` | One bounded delete per terminal status (so `completed_at` is an index condition): `done`, then `dead`, then `cancelled` (kept for `Retention.dead`), each up to its own `batch_size`, so a backlog in one status never starves the others; then one of published outbox rows. `CleanupSummary` reports each count. A retention over 5 years is `SchedulerError::Config` before any delete. The deletes commit separately, so a database error mid-call leaves the earlier ones committed. |
@@ -418,6 +449,15 @@ WHERE id = $task_id
   AND lock_token = $lock_token
   AND locked_until > clock_timestamp()
 ```
+
+The predicate also names the installation that issued the lease: every
+guarded statement, and the lock statement that precedes it, also requires
+`EXISTS (SELECT 1 FROM queue_installation WHERE id = $installation_id)`. A
+lease therefore belongs to one installation: a claim in one schema cannot
+complete, heartbeat, retry, fail, release or dead-letter the same-keyed task
+in another, even when `(task_id, worker_id, lock_token)` match, and
+`completed_by` and `lease_status` answer `false` and `None` for a foreign
+lease.
 
 Each transition first locks the row in a statement of its own:
 
@@ -456,7 +496,8 @@ return `SchedulerError::PayloadNotPreserved` without writing if it decodes to
 different values.
 
 - `ensure_job` inserts by name, or on conflict updates the task name, cron,
-  arguments, `max_attempts` and queue. It never changes the pause state or the
+  arguments, `max_attempts` and queue, and deletes the schedule's rejection
+  under the row lock its update holds. It never changes the pause state or the
   `next_run_at` cursor, so a redeploy cannot resume a schedule an operator
   paused. If a concurrent `jobs::delete` removes the row while the update waits
   on its lock, the update finds nothing and `ensure_job` inserts again, for at
@@ -464,23 +505,41 @@ different values.
   returns `SchedulerError::Contention`.
 - `jobs::pause` and `jobs::resume` lock the job row `FOR KEY SHARE`, so it
   cannot be deleted under them, then add or delete its `scheduler_job_pauses`
-  row. They do not change `updated_at`.
+  row. They do not change `updated_at`, and `resume` does not clear a
+  rejection.
 - `jobs::reschedule` locks the job row `FOR UPDATE`, then moves its cursor. It
   does not change `updated_at`.
-- `jobs::delete` deletes the schedule and, by cascade, its cursor and pause.
+- `jobs::delete` deletes the schedule and, by cascade, its cursor, pause and
+  rejection.
+- `store::pause_schedule`, `resume_schedule` and `delete_schedule`, the
+  admin's audited forms of the three calls above, lock the job row
+  `FOR UPDATE`, read its name, make the same change and, only when it changed
+  something, insert their `queue_admin_actions` row, all in one transaction.
+- `jobs::get` and `jobs::list` read the cron as `StoredCron`, so a schedule
+  whose stored cron does not parse is returned as `StoredCron::Invalid`, with
+  the parser's message; other columns still decode strictly. `Job::lifecycle`
+  is the operator's pause only, `Job::rejection` the diagnostic, and
+  `Job::materializes()` is true when the schedule is active, not rejected, and
+  its cron parses. `jobs::reschedule` with `SetNextRunAt` works on any stored
+  cron; `ResetFromNow` on one that does not parse is
+  `SchedulerError::CorruptJob`.
 
 Every scheduler materializes due schedules at most once per
 `max_poll_interval`, one schedule per transaction, on a task and connection of
 its own. Each transaction runs at READ COMMITTED, sets
 `idle_in_transaction_session_timeout`, `lock_timeout` and `statement_timeout` to
 30 s (keeping a stricter host lock or statement timeout), finds the oldest due
-unpaused cursor through `scheduler_job_cursors_due_idx`, locks its schedule's
-row `FOR UPDATE SKIP LOCKED`, re-reads its cursor and pause in a new
+cursor that is neither paused nor rejected through
+`scheduler_job_cursors_due_idx`, locks its schedule's row
+`FOR UPDATE SKIP LOCKED`, re-reads its cursor, pause and rejection in a new
 statement, and parses its cron expression, the next occurrence after the
-database's `statement_timestamp()`, its task name, queue and `max_attempts`. If any of them is
-invalid, which only direct SQL can cause (for the task name or queue, only once
-its CHECK is dropped), the schedule is paused and the error logged, and the
-pass goes on. Otherwise the occurrence for the current `next_run_at` is
+database's `statement_timestamp()`, its task name, queue and `max_attempts`. If
+any of them is invalid, which only direct SQL can cause (for the task name or
+queue, only once its CHECK is dropped), the schedule is rejected: a
+`scheduler_job_rejections` row holds the error (`ON CONFLICT DO NOTHING`), the
+error is logged, the cursor is left alone, and the pass goes on. Later passes
+skip the schedule until `ensure_job` rewrites it; if the new definition still
+cannot run, the next pass rejects it again. Otherwise the occurrence for the current `next_run_at` is
 inserted with `task_key = "schedule:{id}:{next_run_at}"` (microsecond RFC 3339)
 and `ON CONFLICT DO NOTHING`, and `next_run_at` moves to the next future
 occurrence, in the same transaction. The insert copies `job_args` from the
@@ -488,8 +547,9 @@ schedule row in SQL (`INSERT … SELECT`), so the materializer never decodes the
 and the `queue_timestamptz` domain keeps `next_run_at` decodable. After
 downtime, one occurrence is created for the missed slot.
 
-The re-read needs READ COMMITTED. Neither a cursor write nor a pause changes the
-job row, so locking the row rechecks neither and raises no serialization error.
+The re-read needs READ COMMITTED. Neither a cursor write, a pause nor a
+rejection changes the job row, so locking the row rechecks none of them and
+raises no serialization error.
 Without the re-read, a reschedule committed between the scan's snapshot and its
 lock would be materialized from the stale slot and then overwritten, and a pause
 would get one more occurrence; under REPEATABLE READ the re-read would see the
@@ -534,8 +594,10 @@ loop:     if the receiver has finished (never started, no connection, a failed L
           that still have a free permit (clamped to 10 ms..max_poll_interval;
           max_poll_interval if none has, or if a due task could not be claimed
           because another transaction locks it), a dispatch or dead-letter task
-          finishing, shutdown; [cron] while waiting, each materializer run
-          reports health at once, with the last claim cycle's result
+          finishing, shutdown; each loop publishes health the moment its pass
+          ends — a failed reap pass or materializer run counts at once, even
+          while a claim is in flight, and a loop that exits unexpectedly
+          degrades health without waiting for shutdown
 maintain: every reaper_interval, rounds of one reap batch then one cleanup batch
           until both run short
 dispatch: if the local deadline has already passed (a slow claim response),
@@ -652,7 +714,7 @@ recovers it after the lease expires.
   identifier rule (possible only once its CHECK is dropped by hand). Either way
   its dead letter can still be read.
 - Text identifiers are validated newtypes: `TaskKey`, `TaskName`, `QueueName`,
-  `WorkerId`, `ScheduleName` (`cron`), `EffectName` and `Topic` (1 to 255
+  `WorkerId`, `ScheduleName` and `Topic` (1 to 255
   characters, no leading or trailing whitespace, no NUL), and `CommandKey`
   (non-empty, no NUL, at most 2048 bytes). They are validated when constructed,
   by the CHECKs when stored, and again when decoded from the database. The
@@ -707,8 +769,12 @@ recovers it after the lease expires.
   backlog never stalls claiming. A reap batch runs before every cleanup batch, so
   a cleanup backlog never delays lease recovery.
 - `store::queue_stats` scans retained rows for its status counts. Poll it at a
-  modest interval. The admin read APIs are bounded instead, and each statement
-  has an EXPLAIN test in `tests/performance.rs`.
+  modest interval. The admin read APIs bound the rows they return, not the
+  work: a sparse filter, such as an exact error, can scan many index entries to
+  fill a page. Each statement has an EXPLAIN test in `tests/performance.rs`.
+- A claim whose worker registers few task names, among a deep backlog of due
+  tasks with other names, scans past those tasks, and `next_due_in` pays the same.
+  Separate queues are the control for disjoint handler sets.
 - A pause adds one primary-key probe of `queue_pauses` to every claim. The
   registry adds one transaction of five statements per worker every
   `registry_interval`: upsert the worker row, delete and upsert its queue rows,
@@ -717,14 +783,15 @@ recovers it after the lease expires.
   their partial indexes (its status test is written as `OR`, which matches
   them; `IN` would scan every retained row) and filters by name, because an
   index on `task_name` there would tax every enqueue.
-- With `cron`, `scheduler_job_cursors_due_idx` is not partial: a pause is a row
-  of `scheduler_job_pauses`, so a paused schedule that is due stays at the
-  front of the index. Each materializer statement that finds the next due
-  schedule walks past every such schedule and probes the pause table for each.
-  That is O(paused-and-due) per statement, which is cheap at realistic counts.
-  The due cursor reaches its schedule by primary key. A schedule the
-  materializer locks gets one more probe of its cursor and pause, which closes
-  the race with a concurrent reschedule or pause.
+- With `cron`, `scheduler_job_cursors_due_idx` is not partial: a pause or a
+  rejection is a row of its own relation, so a paused or rejected schedule that
+  is due stays at the front of the index. Each materializer statement that
+  finds the next due schedule walks past every such schedule and probes the
+  pause and rejection tables for each. That is O(paused-or-rejected-and-due)
+  per statement, which is cheap at realistic counts. The due cursor reaches its
+  schedule by primary key. A schedule the materializer locks gets one more
+  probe of its cursor, pause and rejection, which closes the race with a
+  concurrent reschedule or pause.
 - The claim index is a starting point, not an optimum. Benchmark it against
   realistic scheduled-task and priority distributions before tuning: very many
   future tasks or unusual priority mixes may justify bounded priority classes

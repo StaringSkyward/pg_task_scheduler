@@ -48,7 +48,7 @@ async fn enqueue_job(conn: &mut AsyncPgConnection, key: &str) -> TaskId {
     )
     .await
     .unwrap()
-    .id
+    .id()
 }
 
 async fn claim_one(conn: &mut AsyncPgConnection) -> ClaimedTask {
@@ -90,9 +90,14 @@ async fn cancel_queued_task() {
     let mut conn = db.pool.get().await.unwrap();
     let id = enqueue_job(&mut conn, "k").await;
 
-    let outcome = store::cancel(&mut conn, id, "ops", "not needed")
-        .await
-        .unwrap();
+    let outcome = store::cancel(
+        &mut conn,
+        id,
+        &"ops".try_into().unwrap(),
+        &"not needed".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, CancelOutcome::Cancelled);
 
     let t = store::task(&mut conn, id).await.unwrap().unwrap();
@@ -139,9 +144,14 @@ async fn cancel_running_task_closes_attempt_and_fences_worker() {
     let id = enqueue_job(&mut conn, "k").await;
     let claimed = claim_one(&mut conn).await;
 
-    let outcome = store::cancel(&mut conn, id, "ops", "stop it")
-        .await
-        .unwrap();
+    let outcome = store::cancel(
+        &mut conn,
+        id,
+        &"ops".try_into().unwrap(),
+        &"stop it".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, CancelOutcome::Cancelled);
 
     let t = store::task(&mut conn, id).await.unwrap().unwrap();
@@ -202,7 +212,14 @@ async fn cancel_terminal_or_missing_is_not_cancellable() {
     let mut conn = db.pool.get().await.unwrap();
     let started = Instant::now();
     for id in ids {
-        let outcome = store::cancel(&mut conn, id, "ops", "r").await.unwrap();
+        let outcome = store::cancel(
+            &mut conn,
+            id,
+            &"ops".try_into().unwrap(),
+            &"r".try_into().unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome, CancelOutcome::NotCancellable, "{id:?}");
     }
     assert!(
@@ -233,7 +250,14 @@ async fn cancel_locked_row_is_busy() {
         .unwrap();
 
     let started = Instant::now();
-    let outcome = store::cancel(&mut conn, id, "ops", "r").await.unwrap();
+    let outcome = store::cancel(
+        &mut conn,
+        id,
+        &"ops".try_into().unwrap(),
+        &"r".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     let waited = started.elapsed();
     assert_eq!(outcome, CancelOutcome::Busy);
     assert!(waited < Duration::from_secs(3), "waited {waited:?}");
@@ -252,6 +276,35 @@ async fn cancel_locked_row_is_busy() {
     );
     locker.batch_execute("ROLLBACK").await.unwrap();
     drop((conn, locker));
+    db.cleanup().await;
+}
+
+/// A relation lock held elsewhere ends the cancel try at its lock timeout: a database error,
+/// not `Busy`, which stays the `SKIP LOCKED` retry's outcome.
+#[tokio::test]
+async fn cancel_under_a_relation_lock_is_a_database_error_not_busy() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let id = enqueue_job(&mut conn, "k").await;
+    let mut lock = db.lock_table("queue_tasks").await;
+
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        store::cancel(&mut conn, id, &common::op(), &common::why()),
+    )
+    .await
+    .expect("cancel waited on the relation lock for 3 s");
+    assert!(
+        matches!(outcome, Err(SchedulerError::Database(_))),
+        "{outcome:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    lock.batch_execute("COMMIT").await.unwrap();
+    let t = store::task(&mut conn, id).await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Queued);
+    drop((conn, lock));
     db.cleanup().await;
 }
 
@@ -350,7 +403,14 @@ async fn worker_drops_cancelled_handler_and_counts_cancellation() {
         .expect("handler should start within 10 s");
 
     let mut conn = db.pool.get().await.unwrap();
-    let outcome = store::cancel(&mut conn, id, "ops", "r").await.unwrap();
+    let outcome = store::cancel(
+        &mut conn,
+        id,
+        &"ops".try_into().unwrap(),
+        &"r".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, CancelOutcome::Cancelled);
     drop(conn);
     tokio::time::timeout(Duration::from_secs(3), cancelled.notified())
@@ -398,7 +458,14 @@ async fn completion_after_cancel_counts_cancellation() {
         .expect("handler should start within 10 s");
 
     let mut conn = db.pool.get().await.unwrap();
-    let outcome = store::cancel(&mut conn, id, "ops", "r").await.unwrap();
+    let outcome = store::cancel(
+        &mut conn,
+        id,
+        &"ops".try_into().unwrap(),
+        &"r".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome, CancelOutcome::Cancelled);
     go.notify_one();
     // Shutdown drains the dispatch, so its completion has been attempted and counted.

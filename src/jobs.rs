@@ -4,7 +4,10 @@
 //!
 //! A schedule has its own unique name ([`ScheduleName`]) and runs a task
 //! ([`TaskName`]); many schedules may run one task. A job is paused while it has a
-//! row in `scheduler_job_pauses`; deleting the job deletes its pause.
+//! row in `scheduler_job_pauses`, and rejected while it has a row in
+//! `scheduler_job_rejections`, which the materializer writes for a job it cannot run.
+//! The two are independent: [`resume`] removes only the pause, and [`ensure_job`]'s
+//! rewrite of an existing job removes only the rejection. Deleting the job deletes both.
 //!
 //! The cron is already validated (`CreateJob` holds a
 //! `CronExpression`). Every cursor (`next_run_at`) is computed from the database
@@ -19,7 +22,8 @@
 //! The cursor is a relation of its own, `scheduler_job_cursors`. Every write to it happens
 //! under its job's row lock (`FOR UPDATE` on `scheduler_jobs`): the materializer's and
 //! [`reschedule`]'s lock the job first, and [`create`] and [`ensure_job`] write a new job's
-//! cursor in the statement that inserts the job. So the lock order is job → cursor → pause.
+//! cursor in the statement that inserts the job. So the lock order is job → cursor → pause →
+//! rejection.
 //! A job's `updated_at` is changed by [`ensure_job`] (on every call, even one that changes
 //! nothing) and definition updates, never by the materializer or [`reschedule`].
 
@@ -45,7 +49,9 @@ use crate::models::SchedulerJob;
 use crate::queue::Task;
 use crate::schema::scheduler_job_cursors::dsl as cur;
 use crate::schema::scheduler_job_pauses::dsl as p;
+use crate::schema::scheduler_job_rejections::dsl as r;
 use crate::schema::scheduler_jobs::dsl as j;
+use crate::store::bounds::check_nested_read_committed;
 
 /// A schedule to insert with [`create`] or [`ensure_job`].
 #[derive(Debug, Clone)]
@@ -230,27 +236,34 @@ async fn insert_job(
     Ok(row.map(|r| r.id))
 }
 
-/// A row with its cursor and pause state: `paused_at` is set iff a pause row exists.
+/// A row with its cursor, pause state and rejection: `paused_at` is set iff a pause row exists.
 fn project(
-    (row, next_run_at, paused_at): (SchedulerJob, DateTime<Utc>, Option<DateTime<Utc>>),
+    (row, next_run_at, paused_at, rejection): (
+        SchedulerJob,
+        DateTime<Utc>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+    ),
 ) -> Result<Job, SchedulerError> {
     let lifecycle = match paused_at {
         Some(_) => JobLifecycle::Paused,
         None => JobLifecycle::Active,
     };
-    Job::from_row(row, next_run_at, lifecycle)
+    Job::from_row(row, next_run_at, lifecycle, rejection)
 }
 
-/// The job with this id, its cursor and its pause state, if any.
+/// The job with this id, its cursor, its pause state and its rejection, if any.
 async fn load(conn: &mut AsyncPgConnection, id: JobId) -> Result<Option<Job>, SchedulerError> {
     j::scheduler_jobs
         .inner_join(cur::scheduler_job_cursors)
         .left_join(p::scheduler_job_pauses)
+        .left_join(r::scheduler_job_rejections)
         .filter(j::id.eq(id))
         .select((
             SchedulerJob::as_select(),
             cur::next_run_at,
             p::paused_at.nullable(),
+            r::diagnostic.nullable(),
         ))
         .first(conn)
         .await
@@ -281,6 +294,8 @@ async fn insert_pause(conn: &mut AsyncPgConnection, id: JobId) -> Result<usize, 
 /// A spec from [`CreateJob::for_task`] first has its arguments checked as `enqueue` checks
 /// them, at one extra round trip: arguments that decode as different values once stored as
 /// JSONB are [`SchedulerError::PayloadNotPreserved`], and nothing is written.
+///
+#[doc = isolation_doc!()]
 pub async fn create(conn: &mut AsyncPgConnection, spec: CreateJob) -> Result<Job, SchedulerError> {
     if let Some(check) = spec.stored_check {
         check(conn, &spec.args).await?;
@@ -304,31 +319,57 @@ pub async fn create(conn: &mut AsyncPgConnection, spec: CreateJob) -> Result<Job
 /// PRESERVES the existing `next_run_at` and pause state. Because the cursor is never
 /// advanced here, ensure-on-startup can never skip a due occurrence, and a redeploy
 /// can never resurrect a job an operator paused (or pause one they resumed). Use
-/// [`reschedule`] to move the cursor explicitly. If concurrent deletes of the job keep
-/// invalidating the operation, three passes later it returns [`SchedulerError::Contention`].
+/// [`reschedule`] to move the cursor explicitly. Rewriting an existing job deletes its
+/// rejection, so the materializer tries the new definition, and rejects it again if it still
+/// cannot run. If concurrent deletes of the job keep invalidating the
+/// operation, three passes later it returns [`SchedulerError::Contention`].
 /// A spec from [`CreateJob::for_task`] first has its arguments checked as [`create`] does, at
 /// one extra round trip; on [`SchedulerError::PayloadNotPreserved`] nothing is written.
+///
+/// It requires, and enforces, READ COMMITTED, which its rejection recheck relies on: at top
+/// level it opens a READ COMMITTED transaction whatever the session default, and inside a
+/// caller's transaction that transaction must be READ COMMITTED (READ UNCOMMITTED also passes,
+/// as PostgreSQL runs it as READ COMMITTED). At any other level it returns
+/// [`SchedulerError::Config`] before checking or writing anything. (diesel-async cannot see a
+/// transaction opened with raw SQL; don't call this in one.)
 pub async fn ensure_job(
     conn: &mut AsyncPgConnection,
     spec: CreateJob,
 ) -> Result<Job, SchedulerError> {
+    let nested = check_nested_read_committed(conn, "ensure_job").await?;
     if let Some(check) = spec.stored_check {
         check(conn, &spec.args).await?;
     }
-    conn.transaction::<Job, SchedulerError, _>(async |c| {
-        let db_now = fetch_db_now(c).await?;
-        for _ in 0..3 {
-            // A concurrent insert of the same name waits for the other transaction, then
-            // does nothing; the UPDATE below then sees the committed row.
-            let id = match insert_job(c, &spec, db_now, true).await? {
-                Some(id) => {
-                    if spec.lifecycle == JobLifecycle::Paused {
-                        insert_pause(c, id).await?;
-                    }
-                    Some(id)
+    if nested {
+        conn.transaction::<Job, SchedulerError, _>(async |c| ensure_job_within(c, &spec).await)
+            .await
+    } else {
+        conn.build_transaction()
+            .read_committed()
+            .run(async |c| ensure_job_within(c, &spec).await)
+            .await
+    }
+}
+
+async fn ensure_job_within(
+    conn: &mut AsyncPgConnection,
+    spec: &CreateJob,
+) -> Result<Job, SchedulerError> {
+    let db_now = fetch_db_now(conn).await?;
+    for _ in 0..3 {
+        // A concurrent insert of the same name waits for the other transaction, then
+        // does nothing; the UPDATE below then sees the committed row.
+        let id = match insert_job(conn, spec, db_now, true).await? {
+            Some(id) => {
+                if spec.lifecycle == JobLifecycle::Paused {
+                    insert_pause(conn, id).await?;
                 }
-                // The cursor and the pause state are deliberately left alone.
-                None => diesel::update(j::scheduler_jobs.filter(j::name.eq(&spec.name)))
+                Some(id)
+            }
+            // The cursor and the pause state are deliberately left alone; the rewritten
+            // definition clears a rejection, under the job's row lock the UPDATE holds.
+            None => {
+                let id = diesel::update(j::scheduler_jobs.filter(j::name.eq(&spec.name)))
                     .set((
                         j::task_name.eq(&spec.task_name),
                         j::cron_expression.eq(spec.cron.as_str()),
@@ -338,28 +379,36 @@ pub async fn ensure_job(
                         j::updated_at.eq(db_now),
                     ))
                     .returning(j::id)
-                    .get_result(c)
+                    .get_result(conn)
                     .await
-                    .optional()?,
-            };
-            // None: a concurrent delete removed the row while the UPDATE waited on its
-            // lock; the next pass re-inserts it.
-            if let Some(id) = id {
-                return reload(c, id).await;
+                    .optional()?;
+                if let Some(id) = id {
+                    diesel::delete(r::scheduler_job_rejections.find(id))
+                        .execute(conn)
+                        .await?;
+                }
+                id
             }
+        };
+        // None: a concurrent delete removed the row while the UPDATE waited on its
+        // lock; the next pass re-inserts it.
+        if let Some(id) = id {
+            return reload(conn, id).await;
         }
-        Err(SchedulerError::Contention(
-            "schedule deleted during ensure_job",
-        ))
-    })
-    .await
+    }
+    Err(SchedulerError::Contention(
+        "schedule deleted during ensure_job",
+    ))
 }
 
 /// Explicitly move a job's `next_run_at` — the only non-materializer operation
 /// permitted to advance the cursor past a due occurrence. Runs in one
 /// transaction, which locks the job row (`FOR UPDATE`) before it writes the cursor, as
-/// every cursor write does. The definition and `updated_at` are unchanged. Returns
-/// `Ok(None)` if no job has the given id.
+/// every cursor write does. The definition, `updated_at`, the pause and any rejection are
+/// unchanged. Returns `Ok(None)` if no job has the given id.
+/// [`ScheduleUpdate::SetNextRunAt`] works whatever the stored cron;
+/// [`ScheduleUpdate::ResetFromNow`] on a cron that does not parse is
+/// [`SchedulerError::CorruptJob`].
 pub async fn reschedule(
     conn: &mut AsyncPgConnection,
     id: JobId,
@@ -409,11 +458,13 @@ pub async fn list(conn: &mut AsyncPgConnection) -> Result<Vec<Job>, SchedulerErr
     j::scheduler_jobs
         .inner_join(cur::scheduler_job_cursors)
         .left_join(p::scheduler_job_pauses)
+        .left_join(r::scheduler_job_rejections)
         .order(j::name.asc())
         .select((
             SchedulerJob::as_select(),
             cur::next_run_at,
             p::paused_at.nullable(),
+            r::diagnostic.nullable(),
         ))
         .load(conn)
         .await?
@@ -424,18 +475,24 @@ pub async fn list(conn: &mut AsyncPgConnection) -> Result<Vec<Job>, SchedulerErr
 
 /// Stops a schedule creating tasks. Tasks it already created are unaffected.
 /// Pausing a paused job changes nothing and is `Unchanged`.
+///
+/// Unaudited; the admin uses [`store::pause_schedule`](crate::store::pause_schedule), which
+/// records the operator and reason in the same transaction.
 pub async fn pause(conn: &mut AsyncPgConnection, id: JobId) -> Result<Applied, SchedulerError> {
     set_paused(conn, id, true).await
 }
 
 /// Lets a paused schedule create tasks again. Resuming an active job changes
-/// nothing and is `Unchanged`.
+/// nothing and is `Unchanged`. It does not clear a rejection: a rejected schedule
+/// creates no tasks until [`ensure_job`] rewrites it.
+///
+/// Unaudited; the admin uses [`store::resume_schedule`](crate::store::resume_schedule), which
+/// records the operator and reason in the same transaction.
 pub async fn resume(conn: &mut AsyncPgConnection, id: JobId) -> Result<Applied, SchedulerError> {
     set_paused(conn, id, false).await
 }
 
-/// Add or remove the pause row. `NotFound` if the job is missing, `Unchanged` if the row count
-/// was zero.
+/// Add or remove the pause row. `NotFound` if the job is missing, otherwise as [`write_pause`].
 async fn set_paused(
     conn: &mut AsyncPgConnection,
     id: JobId,
@@ -453,23 +510,37 @@ async fn set_paused(
         if found.is_none() {
             return Ok(Applied::NotFound);
         }
-        let rows = if paused {
-            insert_pause(c, id).await?
-        } else {
-            diesel::delete(p::scheduler_job_pauses.find(id))
-                .execute(c)
-                .await?
-        };
-        Ok(if rows > 0 {
-            Applied::Changed
-        } else {
-            Applied::Unchanged
-        })
+        write_pause(c, id, paused).await
     })
     .await
 }
 
-/// Deletes a schedule, its cursor and its pause. Tasks it already created are unaffected.
+/// Add (`paused`) or remove job `id`'s pause row, in a transaction that has locked the job:
+/// `Changed`, or `Unchanged` when there was nothing to add or remove.
+pub(crate) async fn write_pause(
+    conn: &mut AsyncPgConnection,
+    id: JobId,
+    paused: bool,
+) -> Result<Applied, SchedulerError> {
+    let rows = if paused {
+        insert_pause(conn, id).await?
+    } else {
+        diesel::delete(p::scheduler_job_pauses.find(id))
+            .execute(conn)
+            .await?
+    };
+    Ok(if rows > 0 {
+        Applied::Changed
+    } else {
+        Applied::Unchanged
+    })
+}
+
+/// Deletes a schedule, its cursor, its pause and its rejection. Tasks it already created are
+/// unaffected.
+///
+/// Unaudited; the admin uses [`store::delete_schedule`](crate::store::delete_schedule), which
+/// records the operator and reason in the same transaction.
 pub async fn delete(conn: &mut AsyncPgConnection, id: JobId) -> Result<Applied, SchedulerError> {
     let affected = diesel::delete(j::scheduler_jobs.find(id))
         .execute(conn)

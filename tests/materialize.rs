@@ -6,6 +6,7 @@ use chrono::SecondsFormat;
 use chrono::SubsecRound;
 use chrono::Utc;
 use common::TestDb;
+use common::YEARLY;
 use pg_task_scheduler::CronExpression;
 use pg_task_scheduler::JobId;
 use pg_task_scheduler::JobLifecycle;
@@ -32,7 +33,7 @@ fn occurrence_key(job: impl std::fmt::Display, at: DateTime<Utc>) -> String {
 async fn materializes_missed_slot_and_advances() {
     let db = TestDb::new().await;
     let past = Utc::now() - Duration::minutes(5);
-    let job = db.insert_job("j", "*/1 * * * *", past).await;
+    let job = db.insert_job("j", YEARLY, past).await;
     let mut conn = db.pool.get().await.unwrap();
 
     let old_next_run_at = db.job_next_run_at(job).await;
@@ -59,7 +60,7 @@ async fn materializes_missed_slot_and_advances() {
 async fn advancing_the_cursor_leaves_the_definition_unchanged() {
     let db = TestDb::new().await;
     let id = JobId(
-        db.insert_job("j", "*/1 * * * *", Utc::now() - Duration::minutes(5))
+        db.insert_job("j", YEARLY, Utc::now() - Duration::minutes(5))
             .await,
     );
     let mut conn = db.pool.get().await.unwrap();
@@ -126,12 +127,12 @@ async fn a_cursor_moved_during_the_due_scan_is_kept() {
 async fn skips_not_due_and_paused() {
     let db = TestDb::new().await;
     let future = Utc::now() + Duration::hours(1);
-    db.insert_job("future", "*/1 * * * *", future).await;
+    db.insert_job("future", YEARLY, future).await;
     let paused = db
         .insert_job_full(
             "paused",
             "paused",
-            "*/1 * * * *",
+            YEARLY,
             Utc::now() - Duration::minutes(1),
             3,
             true,
@@ -144,25 +145,54 @@ async fn skips_not_due_and_paused() {
 }
 
 #[tokio::test]
-async fn pauses_job_with_uncorrupted_cron_left_intact() {
-    // Corrupt the stored cron directly, then materialize: the job is paused, not advanced.
+async fn rejects_job_with_unparseable_cron() {
+    // Corrupt the stored cron directly, then materialize: the job is rejected, not advanced.
     let db = TestDb::new().await;
     let job = db
-        .insert_job("bad", "*/1 * * * *", Utc::now() - Duration::minutes(1))
+        .insert_job("bad", YEARLY, Utc::now() - Duration::minutes(1))
         .await;
-    {
-        use diesel_async::RunQueryDsl;
-        let mut conn = db.pool.get().await.unwrap();
-        diesel::sql_query("UPDATE scheduler_jobs SET cron_expression = 'garbage' WHERE id = $1")
-            .bind::<diesel::sql_types::Uuid, _>(job)
-            .execute(&mut conn)
-            .await
-            .unwrap();
-    }
+    db.set_cron(job, "garbage").await;
+    let before = db.job_next_run_at(job).await;
     let mut conn = db.pool.get().await.unwrap();
-    // A paused job inserts no task.
     assert_eq!(store::materialize_due_jobs(&mut conn).await.unwrap(), 0);
-    assert!(db.is_paused(job).await, "bad cron pauses the job");
+    assert!(!db.is_paused(job).await, "a rejection is not a pause");
+    let diagnostic = db.rejection(job).await.expect("bad cron rejects the job");
+    assert!(!diagnostic.trim().is_empty());
+    assert_eq!(db.job_next_run_at(job).await, before);
+    assert!(db.task_ids(job).await.is_empty());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_rejected_job_is_skipped_until_ensure_job_rewrites_it() {
+    let db = TestDb::new().await;
+    let job = db
+        .insert_job("fix", YEARLY, Utc::now() - Duration::minutes(1))
+        .await;
+    db.set_cron(job, "garbage").await;
+    let mut conn = db.pool.get().await.unwrap();
+    assert_eq!(store::materialize_due_jobs(&mut conn).await.unwrap(), 0);
+    assert!(db.rejection(job).await.is_some());
+    // Still due, but rejected: skipped, and the rejection stays.
+    assert_eq!(store::materialize_due_jobs(&mut conn).await.unwrap(), 0);
+    assert!(db.rejection(job).await.is_some());
+
+    let spec = CreateJob::new(
+        ScheduleName::try_from("fix").unwrap(),
+        TaskName::try_from("fix").unwrap(),
+        CronExpression::parse(YEARLY).unwrap(),
+        MaxAttempts::try_from(3).unwrap(),
+        JobLifecycle::Active,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    let fixed = jobs::ensure_job(&mut conn, spec).await.unwrap();
+    assert_eq!(fixed.rejection, None);
+    assert!(fixed.materializes());
+    // ensure_job left the cursor alone, so the missed slot is still due.
+    assert!(fixed.next_run_at <= Utc::now());
+    assert_eq!(store::materialize_due_jobs(&mut conn).await.unwrap(), 1);
+    assert_eq!(db.task_ids(job).await.len(), 1);
     db.cleanup().await;
 }
 
@@ -174,7 +204,7 @@ async fn materialized_task_keeps_payload_and_survives_schedule_deletion() {
         CreateJob::new(
             ScheduleName::try_from("snapshot").unwrap(),
             TaskName::try_from("snapshot").unwrap(),
-            CronExpression::parse("*/5 * * * *").unwrap(),
+            CronExpression::parse(YEARLY).unwrap(),
             MaxAttempts::try_from(3).unwrap(),
             JobLifecycle::Active,
             serde_json::json!({ "version": version }),
@@ -220,7 +250,7 @@ async fn rematerializing_same_occurrence_creates_one_task() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
     let job = db
-        .insert_job("again", "*/5 * * * *", Utc::now() + Duration::hours(1))
+        .insert_job("again", YEARLY, Utc::now() + Duration::hours(1))
         .await;
     let t = (Utc::now() - Duration::minutes(2)).trunc_subsecs(6);
     // The second pass finds the occurrence already present and inserts nothing.
@@ -256,7 +286,7 @@ async fn materialized_task_uses_the_job_queue() {
         CreateJob::new(
             ScheduleName::try_from("bulk-job").unwrap(),
             TaskName::try_from("bulk-job").unwrap(),
-            CronExpression::parse("*/1 * * * *").unwrap(),
+            CronExpression::parse(YEARLY).unwrap(),
             MaxAttempts::try_from(3u32).unwrap(),
             JobLifecycle::Active,
             serde_json::json!({}),
@@ -301,7 +331,7 @@ async fn materializer_transaction_ends_itself_when_left_idle() {
     use diesel_async::RunQueryDsl;
     use diesel_async::SimpleAsyncConnection;
     let db = TestDb::new().await;
-    db.insert_job("j", "*/1 * * * *", Utc::now() - Duration::minutes(5))
+    db.insert_job("j", YEARLY, Utc::now() - Duration::minutes(5))
         .await;
     let mut conn = db.pool.get().await.unwrap();
     conn.batch_execute(
@@ -338,7 +368,7 @@ async fn nested_materialization_leaves_the_callers_idle_timeout_alone() {
     use diesel_async::AsyncConnection;
     use diesel_async::RunQueryDsl;
     let db = TestDb::new().await;
-    db.insert_job("j", "*/1 * * * *", Utc::now() - Duration::minutes(5))
+    db.insert_job("j", YEARLY, Utc::now() - Duration::minutes(5))
         .await;
     let mut conn = db.pool.get().await.unwrap();
     let after = conn
@@ -358,17 +388,18 @@ async fn nested_materialization_leaves_the_callers_idle_timeout_alone() {
 }
 
 #[tokio::test]
-async fn unsatisfiable_cron_pauses_its_job_and_later_jobs_still_materialize() {
+async fn unsatisfiable_cron_rejects_its_job_and_later_jobs_still_materialize() {
     let db = TestDb::new().await;
     let past = Utc::now() - Duration::minutes(2);
     // Parses, but 31 February never occurs; only direct SQL can store it.
     let bad = db.insert_job("feb-31", "0 0 31 2 *", past).await;
     let good = db
-        .insert_job("good", "*/1 * * * *", past + Duration::minutes(1))
+        .insert_job("good", YEARLY, past + Duration::minutes(1))
         .await;
     let mut conn = db.pool.get().await.unwrap();
     assert_eq!(store::materialize_due_jobs(&mut conn).await.unwrap(), 1);
-    assert!(db.is_paused(bad).await);
+    assert!(db.rejection(bad).await.is_some());
+    assert!(!db.is_paused(bad).await);
     assert!(db.task_ids(bad).await.is_empty());
     assert_eq!(db.task_ids(good).await.len(), 1);
     db.cleanup().await;
@@ -381,7 +412,7 @@ async fn occurrence_runs_the_task_name_not_the_schedule_name() {
         .insert_job_full(
             "nightly",
             "report",
-            "*/1 * * * *",
+            YEARLY,
             Utc::now() - Duration::minutes(1),
             3,
             false,
@@ -396,13 +427,13 @@ async fn occurrence_runs_the_task_name_not_the_schedule_name() {
 }
 
 #[tokio::test]
-async fn invalid_stored_queue_pauses_its_job_and_the_pass_continues() {
+async fn invalid_stored_queue_rejects_its_job_and_the_pass_continues() {
     use diesel_async::RunQueryDsl;
     let db = TestDb::new().await;
     let past = Utc::now() - Duration::minutes(2);
-    let bad = db.insert_job("bad-queue", "*/1 * * * *", past).await;
+    let bad = db.insert_job("bad-queue", YEARLY, past).await;
     let good = db
-        .insert_job("good", "*/1 * * * *", past + Duration::minutes(1))
+        .insert_job("good", YEARLY, past + Duration::minutes(1))
         .await;
     let mut conn = db.pool.get().await.unwrap();
     // Simulates a database whose CHECK was dropped by hand, which `parse_due` still covers.
@@ -414,7 +445,8 @@ async fn invalid_stored_queue_pauses_its_job_and_the_pass_continues() {
         .await
         .unwrap();
     assert_eq!(store::materialize_due_jobs(&mut conn).await.unwrap(), 1);
-    assert!(db.is_paused(bad).await);
+    assert!(db.rejection(bad).await.is_some());
+    assert!(!db.is_paused(bad).await);
     assert_eq!(db.task_ids(good).await.len(), 1);
     db.cleanup().await;
 }
@@ -424,7 +456,7 @@ async fn job_args_that_serde_cannot_parse_are_copied_into_the_task() {
     use diesel_async::RunQueryDsl;
     let db = TestDb::new().await;
     let job = db
-        .insert_job("huge", "*/1 * * * *", Utc::now() - Duration::minutes(1))
+        .insert_job("huge", YEARLY, Utc::now() - Duration::minutes(1))
         .await;
     let mut conn = db.pool.get().await.unwrap();
     // Valid JSONB, but outside f64: serde_json cannot parse it.
@@ -468,7 +500,7 @@ async fn materialize_runs_read_committed_under_a_repeatable_read_session() {
     use diesel_async::RunQueryDsl;
     use diesel_async::SimpleAsyncConnection;
     let db = TestDb::new().await;
-    db.insert_job("j", "*/1 * * * *", Utc::now() - Duration::minutes(1))
+    db.insert_job("j", YEARLY, Utc::now() - Duration::minutes(1))
         .await;
     let mut conn = db.pool.get().await.unwrap();
     conn.batch_execute(
@@ -507,7 +539,7 @@ async fn materialize_inside_a_repeatable_read_transaction_is_a_config_error() {
     use diesel_async::TransactionManager;
     let db = TestDb::new().await;
     let job = db
-        .insert_job("j", "*/1 * * * *", Utc::now() - Duration::minutes(1))
+        .insert_job("j", YEARLY, Utc::now() - Duration::minutes(1))
         .await;
     let mut conn = db.pool.get().await.unwrap();
     AnsiTransactionManager::begin_transaction_sql(
@@ -529,7 +561,7 @@ async fn materialize_inside_a_repeatable_read_transaction_is_a_config_error() {
 #[tokio::test]
 async fn materialize_inside_a_read_committed_transaction_runs() {
     let db = TestDb::new().await;
-    db.insert_job("j", "*/1 * * * *", Utc::now() - Duration::minutes(1))
+    db.insert_job("j", YEARLY, Utc::now() - Duration::minutes(1))
         .await;
     let mut conn = db.pool.get().await.unwrap();
     let n = conn

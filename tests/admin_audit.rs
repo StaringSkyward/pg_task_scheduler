@@ -89,9 +89,14 @@ async fn replay_of_cancelled_task_requeues_it() {
     let id = insert_task(&db, "cancelled").await;
     let mut conn = db.pool.get().await.unwrap();
     assert!(
-        replay(&mut conn, pg_task_scheduler::TaskId(id), "ops", "again")
-            .await
-            .unwrap()
+        replay(
+            &mut conn,
+            pg_task_scheduler::TaskId(id),
+            &"ops".try_into().unwrap(),
+            &"again".try_into().unwrap()
+        )
+        .await
+        .unwrap()
     );
     let t = store::task(&mut conn, pg_task_scheduler::TaskId(id))
         .await
@@ -130,15 +135,30 @@ async fn the_task_page_lists_single_and_bulk_actions() {
         task_name: pg_task_scheduler::TaskName::try_from("email").unwrap(),
         queue: None,
     };
-    let id = store::start_bulk(&mut conn, &BulkAction::Cancel, &filter, "ops", "bulk")
-        .await
-        .unwrap();
+    let id = store::start_bulk(
+        &mut conn,
+        &BulkAction::Cancel,
+        &filter,
+        &"ops".try_into().unwrap(),
+        &"bulk".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     let bulk = store::resume_bulk(&mut conn, id, store::BULK_BUDGET)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(bulk.affected, 2);
-    assert!(replay(&mut conn, t1, "ops", "again").await.unwrap());
+    assert!(
+        replay(
+            &mut conn,
+            t1,
+            &"ops".try_into().unwrap(),
+            &"again".try_into().unwrap()
+        )
+        .await
+        .unwrap()
+    );
     let single_id = db
         .scalar("SELECT id AS n FROM queue_admin_actions WHERE reason = 'again'")
         .await;
@@ -222,9 +242,15 @@ async fn bulk_replay_with_error_filter_records_it() {
     let action = BulkAction::Replay {
         error: ErrorFilter::Exact("x".into()),
     };
-    let id = store::start_bulk(&mut conn, &action, &filter, "ops", "why")
-        .await
-        .unwrap();
+    let id = store::start_bulk(
+        &mut conn,
+        &action,
+        &filter,
+        &"ops".try_into().unwrap(),
+        &"why".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     let out = store::resume_bulk(&mut conn, id, store::BULK_BUDGET)
         .await
         .unwrap()
@@ -353,23 +379,28 @@ async fn recent_actions_read_every_valid_imported_shape() {
 #[tokio::test]
 async fn dropped_replay_releases_task_lock_within_timeout() {
     let db = TestDb::new().await;
-    db.capture_replay_settings().await;
+    db.capture_settings("queue_tasks", "UPDATE").await;
 
     // With no host timeouts, the replay itself installs the 30 s transaction bounds. This fails
     // if queue::replay stops calling set_timeouts.
     let id = insert_keyed_task(&db, "install").await;
     let mut conn = db.pool.get().await.unwrap();
     assert!(
-        replay(&mut conn, TaskId(id), "ops", "install")
-            .await
-            .unwrap()
+        replay(
+            &mut conn,
+            TaskId(id),
+            &"ops".try_into().unwrap(),
+            &"install".try_into().unwrap()
+        )
+        .await
+        .unwrap()
     );
-    db.assert_replay_settings("30s", "30s", "30s").await;
+    db.assert_captured_settings("30s", "30s", "30s").await;
 
     // A second replay is dropped while its error delete waits on another session. The stricter
     // host statement/idle bounds end the abandoned session; the row-lock probe proves the lock
     // was held before the abort and is released, and pg_stat_activity proves the backend ended.
-    exec(&db, "TRUNCATE replay_settings").await;
+    exec(&db, "TRUNCATE captured_settings").await;
     let id = insert_keyed_task(&db, "dropped").await;
     let mut blocker = db.pool.get().await.unwrap();
     blocker
@@ -386,7 +417,15 @@ async fn dropped_replay_releases_task_lock_within_timeout() {
     );
     let mut conn = strict.get().await.unwrap();
     let pid = common::backend_pid(&mut conn).await;
-    let task = tokio::spawn(async move { replay(&mut conn, TaskId(id), "ops", "dropped").await });
+    let task = tokio::spawn(async move {
+        replay(
+            &mut conn,
+            TaskId(id),
+            &"ops".try_into().unwrap(),
+            &"dropped".try_into().unwrap(),
+        )
+        .await
+    });
     db.wait_until_task_lock_held(id).await;
     task.abort();
     let joined = task.await;
@@ -409,7 +448,7 @@ async fn dropped_replay_releases_task_lock_within_timeout() {
 #[tokio::test]
 async fn replay_keeps_stricter_host_timeouts_and_restores_session() {
     let db = TestDb::new().await;
-    db.capture_replay_settings().await;
+    db.capture_settings("queue_tasks", "UPDATE").await;
 
     // Strict host: every host bound is smaller than 30 s and is kept.
     let id = insert_keyed_task(&db, "strict").await;
@@ -420,11 +459,16 @@ async fn replay_keeps_stricter_host_timeouts_and_restores_session() {
     );
     let mut conn = strict.get().await.unwrap();
     assert!(
-        replay(&mut conn, TaskId(id), "ops", "strict")
-            .await
-            .unwrap()
+        replay(
+            &mut conn,
+            TaskId(id),
+            &"ops".try_into().unwrap(),
+            &"strict".try_into().unwrap()
+        )
+        .await
+        .unwrap()
     );
-    db.assert_replay_settings("250ms", "300ms", "350ms").await;
+    db.assert_captured_settings("250ms", "300ms", "350ms").await;
     assert!(
         flag(
             &mut conn,
@@ -439,7 +483,7 @@ async fn replay_keeps_stricter_host_timeouts_and_restores_session() {
 
     // Mixed host: only the stricter lock bound is kept; the looser statement bound and the
     // disabled idle bound both compose to the replay's 30 s.
-    exec(&db, "TRUNCATE replay_settings").await;
+    exec(&db, "TRUNCATE captured_settings").await;
     let id = insert_keyed_task(&db, "mixed").await;
     let mixed = db.pool_with_options(
         1,
@@ -447,8 +491,17 @@ async fn replay_keeps_stricter_host_timeouts_and_restores_session() {
          -c idle_in_transaction_session_timeout=0",
     );
     let mut conn = mixed.get().await.unwrap();
-    assert!(replay(&mut conn, TaskId(id), "ops", "mixed").await.unwrap());
-    db.assert_replay_settings("250ms", "30s", "30s").await;
+    assert!(
+        replay(
+            &mut conn,
+            TaskId(id),
+            &"ops".try_into().unwrap(),
+            &"mixed".try_into().unwrap()
+        )
+        .await
+        .unwrap()
+    );
+    db.assert_captured_settings("250ms", "30s", "30s").await;
     assert!(
         flag(
             &mut conn,
@@ -462,7 +515,7 @@ async fn replay_keeps_stricter_host_timeouts_and_restores_session() {
     mixed.close();
 
     // Nested: the outer transaction's longer local bounds survive the inner replay untouched.
-    exec(&db, "TRUNCATE replay_settings").await;
+    exec(&db, "TRUNCATE captured_settings").await;
     let id = insert_keyed_task(&db, "nested").await;
     let mut conn = db.pool.get().await.unwrap();
     conn.transaction::<bool, SchedulerError, _>(async |conn| {
@@ -472,11 +525,17 @@ async fn replay_keeps_stricter_host_timeouts_and_restores_session() {
              SET LOCAL idle_in_transaction_session_timeout = '45s'",
         )
         .await?;
-        replay(conn, TaskId(id), "ops", "nested").await
+        replay(
+            conn,
+            TaskId(id),
+            &"ops".try_into().unwrap(),
+            &"nested".try_into().unwrap(),
+        )
+        .await
     })
     .await
     .unwrap();
-    db.assert_replay_settings("45s", "45s", "45s").await;
+    db.assert_captured_settings("45s", "45s", "45s").await;
     assert!(
         flag(
             &mut conn,
@@ -489,14 +548,19 @@ async fn replay_keeps_stricter_host_timeouts_and_restores_session() {
     );
 
     // Top level with no host timeout installs 30 s and leaks none after commit.
-    exec(&db, "TRUNCATE replay_settings").await;
+    exec(&db, "TRUNCATE captured_settings").await;
     let id = insert_keyed_task(&db, "default").await;
     assert!(
-        replay(&mut conn, TaskId(id), "ops", "default")
-            .await
-            .unwrap()
+        replay(
+            &mut conn,
+            TaskId(id),
+            &"ops".try_into().unwrap(),
+            &"default".try_into().unwrap()
+        )
+        .await
+        .unwrap()
     );
-    db.assert_replay_settings("30s", "30s", "30s").await;
+    db.assert_captured_settings("30s", "30s", "30s").await;
     assert!(
         flag(
             &mut conn,
@@ -508,6 +572,170 @@ async fn replay_keeps_stricter_host_timeouts_and_restores_session() {
         .await
     );
 
+    drop(conn);
+    db.cleanup().await;
+}
+
+/// A schedule action writes its audit row only when it changed the schedule; the row names the
+/// job and the schedule, and survives the schedule's deletion.
+#[cfg(feature = "cron")]
+#[tokio::test]
+async fn schedule_actions_are_audited_only_when_they_change_something() {
+    use pg_task_scheduler::JobId;
+    use pg_task_scheduler::ScheduleName;
+    use pg_task_scheduler::jobs::Applied;
+    use pg_task_scheduler::store::ScheduleAction;
+
+    let db = TestDb::new().await;
+    let id = JobId(
+        db.insert_job(
+            "nightly",
+            "0 3 * * *",
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await,
+    );
+    let (op, why) = (common::op(), common::why());
+    let mut conn = db.pool.get().await.unwrap();
+    for (outcome, want) in [
+        (
+            store::pause_schedule(&mut conn, id, &op, &why).await,
+            Applied::Changed,
+        ),
+        (
+            store::pause_schedule(&mut conn, id, &op, &why).await,
+            Applied::Unchanged,
+        ),
+        (
+            store::resume_schedule(&mut conn, id, &op, &why).await,
+            Applied::Changed,
+        ),
+        (
+            store::delete_schedule(&mut conn, id, &op, &why).await,
+            Applied::Changed,
+        ),
+        (
+            store::delete_schedule(&mut conn, id, &op, &why).await,
+            Applied::NotFound,
+        ),
+    ] {
+        assert_eq!(outcome.unwrap(), want);
+    }
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) AS n FROM queue_admin_actions WHERE job_id = '{}' \
+             AND schedule_name = 'nightly' AND operator = 'op' AND reason = 'why'",
+            id.0
+        ))
+        .await,
+        3
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_admin_actions")
+            .await,
+        3
+    );
+
+    let actions = store::admin_actions(&mut conn, None, nz(10), nz(10))
+        .await
+        .unwrap();
+    let name = ScheduleName::try_from("nightly").unwrap();
+    let targets: Vec<AdminActionTarget> = actions.iter().rev().map(|a| a.target.clone()).collect();
+    assert_eq!(
+        targets,
+        [
+            ScheduleAction::Pause,
+            ScheduleAction::Resume,
+            ScheduleAction::Delete
+        ]
+        .map(|action| {
+            AdminActionTarget::Schedule {
+                action,
+                job_id: id,
+                name: name.clone(),
+            }
+        })
+    );
+    assert_eq!(
+        actions.iter().rev().map(|a| a.kind()).collect::<Vec<_>>(),
+        [
+            AdminActionKind::Pause,
+            AdminActionKind::Resume,
+            AdminActionKind::Delete
+        ]
+    );
+    for a in &actions {
+        assert_eq!(
+            a.affected,
+            Count {
+                value: 0,
+                capped: false
+            }
+        );
+    }
+    drop(conn);
+    db.cleanup().await;
+}
+
+/// The audit insert shares the schedule change's transaction: when it fails, the delete is
+/// rolled back.
+#[cfg(feature = "cron")]
+#[tokio::test]
+async fn a_failed_audit_insert_rolls_back_the_schedule_delete() {
+    use pg_task_scheduler::JobId;
+    use pg_task_scheduler::jobs;
+
+    let db = TestDb::new().await;
+    let id = JobId(
+        db.insert_job(
+            "nightly",
+            "0 3 * * *",
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await,
+    );
+    db.install(
+        "CREATE FUNCTION refuse_schedule_audit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'schedule audit refused'; END $$; \
+         CREATE TRIGGER refuse_schedule_audit BEFORE INSERT ON queue_admin_actions \
+         FOR EACH ROW WHEN (NEW.job_id IS NOT NULL) EXECUTE FUNCTION refuse_schedule_audit()",
+    )
+    .await;
+    let mut conn = db.pool.get().await.unwrap();
+    let err = store::delete_schedule(&mut conn, id, &common::op(), &common::why())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SchedulerError::Database(_)), "{err:?}");
+    assert!(jobs::get(&mut conn, id).await.unwrap().is_some());
+    drop(conn);
+    db.cleanup().await;
+}
+
+/// A top-level schedule action installs the 30 s transaction bounds.
+#[cfg(feature = "cron")]
+#[tokio::test]
+async fn schedule_actions_bound_their_transactions() {
+    use pg_task_scheduler::JobId;
+    use pg_task_scheduler::jobs::Applied;
+
+    let db = TestDb::new().await;
+    let id = JobId(
+        db.insert_job(
+            "nightly",
+            "0 3 * * *",
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await,
+    );
+    db.capture_settings("scheduler_job_pauses", "INSERT").await;
+    let mut conn = db.pool.get().await.unwrap();
+    assert_eq!(
+        store::pause_schedule(&mut conn, id, &common::op(), &common::why())
+            .await
+            .unwrap(),
+        Applied::Changed
+    );
+    db.assert_captured_settings("30s", "30s", "30s").await;
     drop(conn);
     db.cleanup().await;
 }

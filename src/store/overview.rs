@@ -108,7 +108,7 @@ pub struct FailureGroup {
     pub failed_attempts: Count,
 }
 
-/// Due task names in `queue` that no live worker serving it handles.
+/// Due task names in `queue` that no worker serving it handles.
 #[derive(Debug, Clone)]
 pub struct NoHandler {
     /// The queue.
@@ -132,7 +132,7 @@ pub struct Overview {
     /// How far back the failure groups' failed-attempt counts reach: `window`, or less when
     /// the newest `count_cap` attempts started within a shorter span.
     pub attempts_covered: Duration,
-    /// Each queue with queued or running tasks, a live worker serving it, or a pause.
+    /// Each queue with queued or running tasks, a worker serving it, or a pause.
     pub queues: Vec<QueueOverview>,
     /// Registered workers, live ones first.
     pub workers: Vec<WorkerView>,
@@ -140,7 +140,7 @@ pub struct Overview {
     pub paused: Vec<QueuePause>,
     /// The largest failure groups, most failures first.
     pub failure_groups: Vec<FailureGroup>,
-    /// Queues whose oldest due tasks include names no live worker handles.
+    /// Queues whose oldest due tasks include names no worker serving them handles.
     pub no_handler: Vec<NoHandler>,
     /// The newest admin actions.
     pub recent_actions: Vec<AdminAction>,
@@ -420,7 +420,7 @@ async fn failure_groups(
     Ok((groups, attempts_covered))
 }
 
-/// Due names no live worker of the queue lists. Queues nobody serves are skipped: the health
+/// Due names no serving worker of the queue lists. Queues nobody serves are skipped: the health
 /// rule reports those.
 async fn no_handler(
     conn: &mut AsyncPgConnection,
@@ -433,7 +433,7 @@ async fn no_handler(
         .filter(|q| {
             workers
                 .iter()
-                .any(|w| !w.lost && w.queues.iter().any(|wq| wq.name.as_str() == q.as_str()))
+                .any(|w| w.serves() && w.queues.iter().any(|wq| wq.name.as_str() == q.as_str()))
         })
         .cloned()
         .collect();
@@ -449,7 +449,7 @@ async fn no_handler(
     for queue in &served {
         let handled: BTreeSet<&str> = workers
             .iter()
-            .filter(|w| !w.lost && w.queues.iter().any(|wq| wq.name.as_str() == queue))
+            .filter(|w| w.serves() && w.queues.iter().any(|wq| wq.name.as_str() == queue))
             .flat_map(|w| w.task_names.iter().map(TaskName::as_str))
             .collect();
         let mut task_names: Vec<TaskName> = rows
@@ -480,7 +480,7 @@ pub async fn overview(
     let workers = workers(conn).await?;
     let paused = paused_queues(conn).await?;
 
-    // Queue set: queued rows (skip-scan), running rows, live workers, paused queues.
+    // Queue set: queued rows (skip-scan), running rows, serving workers, paused queues.
     let mut set = BTreeSet::new();
     let queued = diesel::sql_query(OVERVIEW_QUEUES)
         .get_results::<QueueRow>(conn)
@@ -490,7 +490,7 @@ pub async fn overview(
         .await?;
     set.extend(queued.into_iter().map(|r| r.queue.as_str().to_owned()));
     set.extend(running.iter().map(|r| r.queue.as_str().to_owned()));
-    for w in workers.iter().filter(|w| !w.lost) {
+    for w in workers.iter().filter(|w| w.serves()) {
         set.extend(w.queues.iter().map(|q| q.name.as_str().to_owned()));
     }
     set.extend(paused.iter().map(|q| q.queue.as_str().to_owned()));

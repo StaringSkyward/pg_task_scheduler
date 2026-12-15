@@ -1,5 +1,7 @@
 #[path = "../../tests/common/mod.rs"]
 mod common;
+use std::time::Duration;
+
 use axum::Extension;
 use axum::Router;
 use axum::body::Body;
@@ -53,9 +55,27 @@ async fn list_jobs_returns_view() {
             chrono::Utc::now() + chrono::Duration::hours(1),
         )
         .await;
+    // A due job whose stored cron no longer parses, which the materializer rejects.
+    let bad = db
+        .insert_job(
+            "k",
+            "*/5 * * * *",
+            chrono::Utc::now() - chrono::Duration::minutes(1),
+        )
+        .await;
+    db.set_cron(bad, "garbage").await;
+    let mut conn = db.pool.get().await.unwrap();
+    pg_task_scheduler::store::materialize_due_jobs(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+    let diagnostic = db.rejection(bad).await.expect("rejected");
+
     let (status, body) = send(app(&db), Method::GET, "/api/jobs".into(), None).await;
     assert_eq!(status, StatusCode::OK);
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let cron_error = v[1]["cron_error"].as_str().expect("cron_error").to_owned();
+    assert!(cron_error.contains("garbage"), "{cron_error}");
     assert_eq!(
         v,
         serde_json::json!([{
@@ -64,6 +84,18 @@ async fn list_jobs_returns_view() {
             "task_name": "j",
             "cron_expression": "*/5 * * * *",
             "is_paused": false,
+            "cron_error": null,
+            "rejection": null,
+            "materializes": true,
+        }, {
+            "id": bad.to_string(),
+            "name": "k",
+            "task_name": "k",
+            "cron_expression": "garbage",
+            "is_paused": false,
+            "cron_error": cron_error,
+            "rejection": diagnostic,
+            "materializes": false,
         }])
     );
     db.cleanup().await;
@@ -88,6 +120,23 @@ async fn list_jobs_survives_unreadable_args() {
     db.cleanup().await;
 }
 
+/// A schedule route's audit rows: `action` on job `id` by the authenticated operator, with
+/// reason `r`.
+#[cfg(feature = "cron")]
+async fn job_audits(db: &TestDb, action: &str, id: uuid::Uuid) -> i64 {
+    db.scalar(&format!(
+        "SELECT count(*) AS n FROM queue_admin_actions WHERE action = '{action}' \
+         AND job_id = '{id}' AND schedule_name = 'j' AND operator = 'ops@example' \
+         AND reason = 'r'"
+    ))
+    .await
+}
+
+#[cfg(feature = "cron")]
+fn reason_r() -> Option<serde_json::Value> {
+    Some(serde_json::json!({ "reason": "r" }))
+}
+
 #[cfg(feature = "cron")]
 #[tokio::test]
 async fn pause_existing_204_missing_404() {
@@ -100,20 +149,24 @@ async fn pause_existing_204_missing_404() {
         )
         .await;
     let app = app(&db);
-    assert_eq!(
-        status_of(app.clone(), Method::POST, format!("/api/jobs/{id}/pause")).await,
-        StatusCode::NO_CONTENT
-    );
+    let (status, _) = send(
+        app.clone(),
+        Method::POST,
+        format!("/api/jobs/{id}/pause"),
+        reason_r(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(db.is_paused(id).await);
-    assert_eq!(
-        status_of(
-            app,
-            Method::POST,
-            format!("/api/jobs/{}/pause", uuid::Uuid::new_v4())
-        )
-        .await,
-        StatusCode::NOT_FOUND
-    );
+    assert_eq!(job_audits(&db, "pause", id).await, 1);
+    let (status, _) = send(
+        app,
+        Method::POST,
+        format!("/api/jobs/{}/pause", uuid::Uuid::new_v4()),
+        reason_r(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     db.cleanup().await;
 }
 
@@ -132,20 +185,24 @@ async fn resume_existing_204_missing_404() {
         )
         .await;
     let app = app(&db);
-    assert_eq!(
-        status_of(app.clone(), Method::POST, format!("/api/jobs/{id}/resume")).await,
-        StatusCode::NO_CONTENT
-    );
+    let (status, _) = send(
+        app.clone(),
+        Method::POST,
+        format!("/api/jobs/{id}/resume"),
+        reason_r(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(!db.is_paused(id).await);
-    assert_eq!(
-        status_of(
-            app,
-            Method::POST,
-            format!("/api/jobs/{}/resume", uuid::Uuid::new_v4())
-        )
-        .await,
-        StatusCode::NOT_FOUND
-    );
+    assert_eq!(job_audits(&db, "resume", id).await, 1);
+    let (status, _) = send(
+        app,
+        Method::POST,
+        format!("/api/jobs/{}/resume", uuid::Uuid::new_v4()),
+        reason_r(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     db.cleanup().await;
 }
 
@@ -161,16 +218,118 @@ async fn delete_existing_204_then_404() {
         )
         .await;
     let app = app(&db);
+    let uri = format!("/api/jobs/{id}/delete");
     // First delete removes the row → 204.
+    let (status, _) = send(app.clone(), Method::POST, uri.clone(), reason_r()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Deleting again → 404: proves the first call actually deleted (not a no-op/pause).
+    let (status, _) = send(app, Method::POST, uri, reason_r()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The audit row outlives the schedule.
+    assert_eq!(job_audits(&db, "delete", id).await, 1);
+    db.cleanup().await;
+}
+
+/// `DELETE /api/jobs/:id` is gone: no method is routed at that path, so it is 404 and deletes
+/// nothing. The delete path exists for POST only.
+#[cfg(feature = "cron")]
+#[tokio::test]
+async fn delete_route_is_post_only() {
+    let db = TestDb::new().await;
+    let id = db
+        .insert_job(
+            "j",
+            "*/5 * * * *",
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await;
+    let app = app(&db);
     assert_eq!(
         status_of(app.clone(), Method::DELETE, format!("/api/jobs/{id}")).await,
-        StatusCode::NO_CONTENT
-    );
-    // Deleting again → 404: proves the first call actually deleted (not a no-op/pause).
-    assert_eq!(
-        status_of(app, Method::DELETE, format!("/api/jobs/{id}")).await,
         StatusCode::NOT_FOUND
     );
+    assert_eq!(
+        status_of(app, Method::GET, format!("/api/jobs/{id}/delete")).await,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM scheduler_jobs").await,
+        1
+    );
+    db.cleanup().await;
+}
+
+/// The schedule routes parse their body as replay does: a missing reason is 400 "a reason is
+/// required", malformed JSON is axum's own 400, a non-JSON content type is 415, and NUL is 400.
+/// None of them changes the schedule or writes an audit row.
+#[cfg(feature = "cron")]
+#[tokio::test]
+async fn schedule_routes_reason_boundary() {
+    let db = TestDb::new().await;
+    let active = db
+        .insert_job(
+            "active",
+            "*/5 * * * *",
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await;
+    let paused = db
+        .insert_job_full(
+            "paused",
+            "paused",
+            "*/5 * * * *",
+            chrono::Utc::now() + chrono::Duration::hours(1),
+            3,
+            true,
+        )
+        .await;
+    // Each route on a job a valid request would change.
+    for uri in [
+        format!("/api/jobs/{active}/pause"),
+        format!("/api/jobs/{paused}/resume"),
+        format!("/api/jobs/{active}/delete"),
+    ] {
+        let raw = |content_type: &'static str, body: &'static str| {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri.clone())
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .unwrap();
+            let app = app(&db);
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+        let (status, body) = raw("application/json", "{}").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert!(body.contains("a reason is required"), "{uri}: {body}");
+        let (status, body) = raw("application/json", "{").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert!(!body.contains("a reason is required"), "{uri}: {body}");
+        let (status, _) = raw("text/plain", r#"{"reason":"r"}"#).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{uri}");
+        let (status, body) = raw("application/json", r#"{"reason":"a\u0000b"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(body, "a reason must not contain NUL characters", "{uri}");
+    }
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_admin_actions")
+            .await,
+        0
+    );
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM scheduler_jobs").await,
+        2
+    );
+    assert!(!db.is_paused(active).await);
+    assert!(db.is_paused(paused).await);
     db.cleanup().await;
 }
 
@@ -184,7 +343,7 @@ async fn enqueue_one(db: &TestDb) -> pg_task_scheduler::TaskId {
     )
     .await
     .unwrap()
-    .id
+    .id()
 }
 
 async fn send(
@@ -441,6 +600,62 @@ async fn replay_route_requires_reason() {
     db.cleanup().await;
 }
 
+/// The replay body is parsed at the boundary: NUL is 400, a missing reason is the same 400 as a
+/// blank one, a malformed body is axum's own 400, and a non-JSON content type is 415.
+#[tokio::test]
+async fn replay_route_reason_boundary() {
+    let db = TestDb::new().await;
+    let id = enqueue_one(&db).await;
+    let mut conn = db.pool.get().await.unwrap();
+    diesel_async::RunQueryDsl::execute(
+        diesel::sql_query(format!(
+            "WITH dead AS (UPDATE queue_tasks SET status = 'dead', attempts = max_attempts, \
+             completed_at = now() WHERE id = {} RETURNING id) \
+             INSERT INTO queue_task_errors (task_id, last_error) SELECT id, 'boom' FROM dead",
+            id.0
+        )),
+        &mut conn,
+    )
+    .await
+    .unwrap();
+    let uri = format!("/api/tasks/{}/replay", id.0);
+    let raw = |content_type: &'static str, body: &'static str| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri.clone())
+            .header("sec-fetch-site", "same-origin")
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let app = app(&db);
+        async move {
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let (status, body) = raw("application/json", r#"{"reason":"a\u0000b"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, "a reason must not contain NUL characters");
+    let (status, body) = raw("application/json", "{}").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("a reason is required"), "{body}");
+    let (status, body) = raw("application/json", "{").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!body.contains("a reason is required"), "{body}");
+    let (status, _) = raw("text/plain", r#"{"reason":"r"}"#).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let t = pg_task_scheduler::store::task(&mut conn, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.state.status(), pg_task_scheduler::TaskStatus::Dead);
+    db.cleanup().await;
+}
+
 #[derive(diesel::QueryableByName)]
 struct Setting {
     #[diesel(sql_type = diesel::sql_types::Text)]
@@ -452,7 +667,6 @@ const SHOW_IDLE: &str = "SELECT current_setting('idle_in_transaction_session_tim
 
 #[tokio::test]
 async fn read_sets_statement_timeout_for_its_transaction_only() {
-    use std::time::Duration;
     let db = TestDb::new().await;
     // Inside: the timeout is in force, and so is the same idle-in-transaction timeout, which
     // ends a transaction left open by a read whose future was dropped (client gone).
@@ -511,5 +725,59 @@ async fn read_sets_statement_timeout_for_its_transaction_only() {
     .await;
     let err = slow.unwrap_err().to_string();
     assert!(err.contains("statement timeout"), "{err}");
+    db.cleanup().await;
+}
+
+/// `statement_timeout` as a `db::read` on `pool` with the admin `timeout` sees it.
+async fn statement_timeout_in_read(
+    pool: &impl pg_task_scheduler::SchedulerPool,
+    timeout: Duration,
+) -> String {
+    pg_task_scheduler_admin::db::read(pool, timeout, |c| {
+        Box::pin(async move {
+            Ok(
+                diesel_async::RunQueryDsl::get_result::<Setting>(
+                    diesel::sql_query(SHOW_TIMEOUT),
+                    c,
+                )
+                .await?
+                .v,
+            )
+        })
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn read_keeps_a_stricter_host_statement_timeout() {
+    let db = TestDb::new().await;
+    let pool = db.pool_with_options(1, "-c statement_timeout=50ms");
+    assert_eq!(
+        statement_timeout_in_read(&pool, Duration::from_secs(30)).await,
+        "50ms"
+    );
+    pool.close();
+    db.cleanup().await;
+}
+
+/// Zero is no admin bound: a read keeps the host's settings, not the 1 ms floor a zero budget
+/// would get from `set_timeouts`.
+#[tokio::test]
+async fn read_with_zero_timeout_keeps_host_settings() {
+    let db = TestDb::new().await;
+    assert_eq!(
+        statement_timeout_in_read(&db.pool, Duration::ZERO).await,
+        "0"
+    );
+    pg_task_scheduler_admin::db::read(&db.pool, Duration::ZERO, |c| {
+        Box::pin(async move {
+            diesel_async::RunQueryDsl::execute(diesel::sql_query("SELECT pg_sleep(0.05)"), c)
+                .await
+                .map_err(Into::into)
+        })
+    })
+    .await
+    .unwrap();
     db.cleanup().await;
 }

@@ -1,12 +1,13 @@
 #![cfg(feature = "cron")]
 mod common;
 
+use chrono::SubsecRound;
 use chrono::Utc;
 use common::TestDb;
+use common::YEARLY;
 use diesel::result::DatabaseErrorKind;
 use diesel::result::Error as DieselError;
 use diesel_async::RunQueryDsl;
-use pg_task_scheduler::CorruptJobRow;
 use pg_task_scheduler::CronExpression;
 use pg_task_scheduler::JobId;
 use pg_task_scheduler::JobLifecycle;
@@ -14,6 +15,7 @@ use pg_task_scheduler::MaxAttempts;
 use pg_task_scheduler::QueueName;
 use pg_task_scheduler::ScheduleName;
 use pg_task_scheduler::SchedulerError;
+use pg_task_scheduler::StoredCron;
 use pg_task_scheduler::Task;
 use pg_task_scheduler::TaskName;
 use pg_task_scheduler::jobs::Applied;
@@ -49,7 +51,7 @@ impl Task for Report {
 async fn create_sets_future_next_run() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
-    let job = jobs::create(&mut conn, spec("digest", "digest", "*/5 * * * *"))
+    let job = jobs::create(&mut conn, spec("digest", "digest", YEARLY))
         .await
         .unwrap();
     assert!(job.next_run_at > Utc::now());
@@ -78,7 +80,7 @@ async fn schedules_list_even_when_their_args_are_unreadable() {
 async fn ensure_job_inserts_then_reconciles_config() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
-    let a = jobs::ensure_job(&mut conn, spec("sync", "sync", "*/5 * * * *"))
+    let a = jobs::ensure_job(&mut conn, spec("sync", "sync", YEARLY))
         .await
         .unwrap();
     assert!(a.next_run_at > Utc::now()); // insert path: cursor in the future
@@ -102,11 +104,11 @@ async fn ensure_job_preserves_due_cursor_and_no_slot_skipped() {
 
     // ensure_job with a CHANGED cron must NOT advance the cursor.
     let mut conn = db.pool.get().await.unwrap();
-    let job = jobs::ensure_job(&mut conn, spec("sync", "sync", "0 * * * *"))
+    let job = jobs::ensure_job(&mut conn, spec("sync", "sync", YEARLY))
         .await
         .unwrap();
     assert_eq!(job.id, JobId(id)); // updated the existing row
-    assert_eq!(job.cron.as_str(), "0 * * * *"); // config reconciled
+    assert_eq!(job.cron.as_str(), YEARLY); // config reconciled
     let after = db.job_next_run_at(id).await;
     assert_eq!(after, before, "cursor must be preserved, not advanced");
     assert!(
@@ -302,7 +304,7 @@ async fn deleting_a_cursor_alone_is_rejected() {
 async fn reschedule_reset_from_now_advances_to_future() {
     let db = TestDb::new().await;
     let past = Utc::now() - chrono::Duration::minutes(5);
-    let id = db.insert_job("r", "*/5 * * * *", past).await;
+    let id = db.insert_job("r", YEARLY, past).await;
     let mut conn = db.pool.get().await.unwrap();
     let job = jobs::reschedule(&mut conn, JobId(id), ScheduleUpdate::ResetFromNow)
         .await
@@ -395,29 +397,218 @@ async fn reschedule_reset_from_now_corrupt_cron_errors() {
 }
 
 #[tokio::test]
-async fn get_unparseable_cron_is_corrupt_job() {
+async fn get_and_list_return_a_job_with_an_unparseable_cron() {
+    let db = TestDb::new().await;
+    let later = Utc::now() + chrono::Duration::hours(1);
+    db.insert_job("a", "*/5 * * * *", later).await;
+    let id = db.insert_job("c", "*/5 * * * *", later).await;
+    db.set_cron(id, "garbage").await;
+    let mut conn = db.pool.get().await.unwrap();
+    let job = jobs::get(&mut conn, JobId(id)).await.unwrap().unwrap();
+    assert!(
+        matches!(&job.cron, StoredCron::Invalid { text, .. } if text == "garbage"),
+        "{:?}",
+        job.cron
+    );
+    assert!(!job.materializes());
+    let all = jobs::list(&mut conn).await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(matches!(all[0].cron, StoredCron::Valid(_)));
+    assert_eq!(all[1].id, JobId(id));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn reschedule_set_next_run_at_works_on_an_unparseable_cron() {
     let db = TestDb::new().await;
     let id = db
         .insert_job("c", "*/5 * * * *", Utc::now() + chrono::Duration::hours(1))
         .await;
-    {
-        use diesel_async::RunQueryDsl;
+    db.set_cron(id, "garbage").await;
+    let target = (Utc::now() + chrono::Duration::hours(6)).trunc_subsecs(6);
+    let mut conn = db.pool.get().await.unwrap();
+    let job = jobs::reschedule(&mut conn, JobId(id), ScheduleUpdate::SetNextRunAt(target))
+        .await
+        .unwrap()
+        .expect("job exists");
+    assert_eq!(job.next_run_at, target);
+    db.cleanup().await;
+}
+
+/// A job named `name` the materializer has rejected: `cron` parses but never occurs.
+async fn rejected_job(db: &TestDb, name: &str) -> uuid::Uuid {
+    let id = db
+        .insert_job(
+            name,
+            "0 0 31 2 *",
+            Utc::now() - chrono::Duration::minutes(1),
+        )
+        .await;
+    let mut conn = db.pool.get().await.unwrap();
+    assert_eq!(store::materialize_due_jobs(&mut conn).await.unwrap(), 0);
+    assert!(db.rejection(id).await.is_some());
+    id
+}
+
+#[tokio::test]
+async fn ensure_job_clears_a_rejection_and_keeps_an_operator_pause() {
+    let db = TestDb::new().await;
+    let id = rejected_job(&db, "r").await;
+    let mut conn = db.pool.get().await.unwrap();
+    assert_eq!(
+        jobs::pause(&mut conn, JobId(id)).await.unwrap(),
+        Applied::Changed
+    );
+    let job = jobs::ensure_job(&mut conn, spec("r", "r", YEARLY))
+        .await
+        .unwrap();
+    assert_eq!(job.rejection, None);
+    assert_eq!(job.lifecycle, JobLifecycle::Paused);
+    assert!(!job.materializes());
+    // Once resumed, the next pass materializes the slot the rejection left due.
+    assert_eq!(
+        jobs::resume(&mut conn, JobId(id)).await.unwrap(),
+        Applied::Changed
+    );
+    assert_eq!(store::materialize_due_jobs(&mut conn).await.unwrap(), 1);
+    assert_eq!(db.task_ids(id).await.len(), 1);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn ensure_job_inside_repeatable_read_or_serializable_is_a_config_error() {
+    use diesel_async::AnsiTransactionManager;
+    use diesel_async::TransactionManager;
+
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+
+    for isolation in ["REPEATABLE READ", "SERIALIZABLE"] {
+        let db = TestDb::new().await;
+        let id = rejected_job(&db, "r").await;
         let mut conn = db.pool.get().await.unwrap();
-        diesel::sql_query("UPDATE scheduler_jobs SET cron_expression = 'garbage' WHERE id = $1")
-            .bind::<diesel::sql_types::Uuid, _>(id)
-            .execute(&mut conn)
+        let before = jobs::get(&mut conn, JobId(id)).await.unwrap().unwrap();
+        AnsiTransactionManager::begin_transaction_sql(
+            &mut *conn,
+            &format!("BEGIN ISOLATION LEVEL {isolation}"),
+        )
+        .await
+        .unwrap();
+        let r = jobs::ensure_job(&mut conn, spec("r", "r", "*/5 * * * *")).await;
+        assert!(matches!(r, Err(SchedulerError::Config(_))), "{r:?}");
+        // Observe through the caller's transaction before rolling it back, so a write made
+        // before the error cannot be hidden by the rollback.
+        let job = jobs::get(&mut conn, JobId(id)).await.unwrap().unwrap();
+        assert_eq!(job.cron.as_str(), "0 0 31 2 *");
+        assert_eq!(job.updated_at, before.updated_at);
+        let rejected: Count = diesel::sql_query(
+            "SELECT count(*) AS n FROM scheduler_job_rejections WHERE job_id = $1",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(id)
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(rejected.n, 1, "the rejection must be unchanged");
+        AnsiTransactionManager::rollback_transaction(&mut *conn)
             .await
             .unwrap();
+        db.cleanup().await;
     }
+}
+
+#[tokio::test]
+async fn ensure_job_inside_read_committed_clears_a_rejection() {
+    use diesel_async::AnsiTransactionManager;
+    use diesel_async::TransactionManager;
+    let db = TestDb::new().await;
+    let id = rejected_job(&db, "r").await;
     let mut conn = db.pool.get().await.unwrap();
-    let res = jobs::get(&mut conn, JobId(id)).await;
-    assert!(matches!(
-        res,
-        Err(SchedulerError::CorruptJob {
-            source: CorruptJobRow::Cron(_),
-            ..
-        })
-    ));
+    AnsiTransactionManager::begin_transaction_sql(
+        &mut *conn,
+        "BEGIN ISOLATION LEVEL READ COMMITTED",
+    )
+    .await
+    .unwrap();
+    let job = jobs::ensure_job(&mut conn, spec("r", "r", "*/5 * * * *"))
+        .await
+        .unwrap();
+    assert_eq!(job.rejection, None);
+    AnsiTransactionManager::commit_transaction(&mut *conn)
+        .await
+        .unwrap();
+    assert!(db.rejection(id).await.is_none());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn top_level_ensure_job_runs_read_committed_under_a_repeatable_read_session() {
+    use diesel_async::RunQueryDsl;
+    use diesel_async::SimpleAsyncConnection;
+    let db = TestDb::new().await;
+    let id = db
+        .insert_job(
+            "race",
+            "*/5 * * * *",
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await;
+    // A concurrent transaction holds the job row and is about to commit a rejection.
+    let mut reject = db.pool.get().await.unwrap();
+    reject
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM scheduler_jobs WHERE id = '{id}' FOR SHARE"
+        ))
+        .await
+        .unwrap();
+    diesel::sql_query(
+        "INSERT INTO scheduler_job_rejections (job_id, diagnostic) VALUES ($1, 'boom')",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(id)
+    .execute(&mut reject)
+    .await
+    .unwrap();
+    // The repair runs at top level on a session that defaults to REPEATABLE READ.
+    let mut repair = db.pool.get().await.unwrap();
+    repair
+        .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap();
+    let pid = common::backend_pid(&mut repair).await;
+    let repair = tokio::spawn(async move {
+        jobs::ensure_job(&mut repair, spec("race", "race", "*/5 * * * *")).await
+    });
+    db.wait_until_lock_blocked(pid).await;
+    reject.batch_execute("COMMIT").await.unwrap();
+    let job = repair.await.unwrap().unwrap();
+    assert_eq!(job.rejection, None);
+    assert!(
+        db.rejection(id).await.is_none(),
+        "the concurrently committed rejection must not survive the repair"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn resume_does_not_clear_a_rejection() {
+    let db = TestDb::new().await;
+    let id = rejected_job(&db, "r").await;
+    let mut conn = db.pool.get().await.unwrap();
+    assert_eq!(
+        jobs::pause(&mut conn, JobId(id)).await.unwrap(),
+        Applied::Changed
+    );
+    assert_eq!(
+        jobs::resume(&mut conn, JobId(id)).await.unwrap(),
+        Applied::Changed
+    );
+    let job = jobs::get(&mut conn, JobId(id)).await.unwrap().unwrap();
+    assert_eq!(job.lifecycle, JobLifecycle::Active);
+    assert!(job.rejection.is_some());
+    assert!(matches!(job.cron, StoredCron::Valid(_)));
+    assert!(!job.materializes());
     db.cleanup().await;
 }
 

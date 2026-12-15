@@ -33,8 +33,8 @@ async fn run_bulk(
     conn: &mut AsyncPgConnection,
     action: &BulkAction,
     filter: &BulkFilter,
-    operator: &str,
-    reason: &str,
+    operator: &pg_task_scheduler::OperatorName,
+    reason: &pg_task_scheduler::ActionReason,
     budget: Duration,
 ) -> Result<(i64, BulkOutcome), SchedulerError> {
     let id = store::start_bulk(conn, action, filter, operator, reason).await?;
@@ -90,8 +90,8 @@ async fn cancel_matching_cancels_queued_and_running_of_that_name_only() {
         &mut conn,
         &BulkAction::Cancel,
         &filter("a"),
-        "ops",
-        "why",
+        &"ops".try_into().unwrap(),
+        &"why".try_into().unwrap(),
         store::BULK_BUDGET,
     )
     .await
@@ -132,9 +132,15 @@ async fn cancel_matching_ignores_tasks_enqueued_after_it_started() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
     insert_many(&db, "a", "queued", "", 5).await;
-    let id = store::start_bulk(&mut conn, &BulkAction::Cancel, &filter("a"), "ops", "why")
-        .await
-        .unwrap();
+    let id = store::start_bulk(
+        &mut conn,
+        &BulkAction::Cancel,
+        &filter("a"),
+        &"ops".try_into().unwrap(),
+        &"why".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     conn.batch_execute(&common::with_payloads(
         "INSERT INTO queue_tasks (task_key, task_name) VALUES ('late', 'a')",
     ))
@@ -189,8 +195,8 @@ async fn bulk_stops_at_budget_and_continues() {
         &mut conn,
         &BulkAction::Cancel,
         &filter("a"),
-        "ops",
-        "why",
+        &common::op(),
+        &common::why(),
         Duration::ZERO,
     )
     .await
@@ -230,8 +236,8 @@ async fn replay_matching_filters_by_last_error() {
         &mut conn,
         &action,
         &filter("a"),
-        "ops",
-        "why",
+        &"ops".try_into().unwrap(),
+        &"why".try_into().unwrap(),
         store::BULK_BUDGET,
     )
     .await
@@ -261,9 +267,16 @@ async fn replay_deletes_the_error_row() {
     let action = BulkAction::Replay {
         error: ErrorFilter::Any,
     };
-    let (_id, out) = run_bulk(&mut conn, &action, &filter("a"), "ops", "why", BULK_BUDGET)
-        .await
-        .unwrap();
+    let (_id, out) = run_bulk(
+        &mut conn,
+        &action,
+        &filter("a"),
+        &"ops".try_into().unwrap(),
+        &"why".try_into().unwrap(),
+        BULK_BUDGET,
+    )
+    .await
+    .unwrap();
     assert_eq!(out.affected, 1);
     assert_eq!(
         db.scalar("SELECT count(*) AS n FROM queue_task_errors")
@@ -298,7 +311,15 @@ async fn resume_bulk_skips_a_locked_candidate_then_replays_it() {
     let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
     let a = tokio::spawn(async move {
         a.transaction::<(), SchedulerError, _>(async move |t| {
-            assert!(pg_task_scheduler::replay(t, TaskId(id), "op", "again").await?);
+            assert!(
+                pg_task_scheduler::replay(
+                    t,
+                    TaskId(id),
+                    &"op".try_into().unwrap(),
+                    &"again".try_into().unwrap()
+                )
+                .await?
+            );
             let claimed = store::claim(
                 t,
                 &WorkerId::generate(),
@@ -325,9 +346,15 @@ async fn resume_bulk_skips_a_locked_candidate_then_replays_it() {
     let action = BulkAction::Replay {
         error: ErrorFilter::Any,
     };
-    let action_id = store::start_bulk(&mut b, &action, &filter("a"), "op", "concurrent")
-        .await
-        .unwrap();
+    let action_id = store::start_bulk(
+        &mut b,
+        &action,
+        &filter("a"),
+        &"op".try_into().unwrap(),
+        &"concurrent".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     // The first transaction still holds the row, so this call skips it.
     let out = store::resume_bulk(&mut b, action_id, BULK_BUDGET)
         .await
@@ -420,7 +447,15 @@ async fn resume_bulk_runs_batches_read_committed_under_a_repeatable_read_default
     let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
     let a = tokio::spawn(async move {
         a.transaction::<(), SchedulerError, _>(async move |t| {
-            assert!(pg_task_scheduler::replay(t, TaskId(id), "op", "again").await?);
+            assert!(
+                pg_task_scheduler::replay(
+                    t,
+                    TaskId(id),
+                    &"op".try_into().unwrap(),
+                    &"again".try_into().unwrap()
+                )
+                .await?
+            );
             let claimed = store::claim(
                 t,
                 &WorkerId::generate(),
@@ -446,9 +481,15 @@ async fn resume_bulk_runs_batches_read_committed_under_a_repeatable_read_default
     let action = BulkAction::Replay {
         error: ErrorFilter::Any,
     };
-    let action_id = store::start_bulk(&mut conn, &action, &filter("a"), "op", "concurrent")
-        .await
-        .unwrap();
+    let action_id = store::start_bulk(
+        &mut conn,
+        &action,
+        &filter("a"),
+        &"op".try_into().unwrap(),
+        &"concurrent".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     // The failure's transaction still holds the row, so this call skips it and runs no apply.
     let out = store::resume_bulk(&mut conn, action_id, BULK_BUDGET)
         .await
@@ -524,9 +565,16 @@ async fn error_filters_select_only_their_own_group() {
         let action = BulkAction::Replay {
             error: error.clone(),
         };
-        let (_id, out) = run_bulk(&mut conn, &action, &filter(name), "op", "why", BULK_BUDGET)
-            .await
-            .unwrap();
+        let (_id, out) = run_bulk(
+            &mut conn,
+            &action,
+            &filter(name),
+            &common::op(),
+            &common::why(),
+            BULK_BUDGET,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.affected, 1, "{error:?}");
         let queued: Vec<String> = diesel_async::RunQueryDsl::load::<Key>(
             diesel::sql_query(format!(
@@ -608,9 +656,14 @@ async fn concurrent_bulk_cancels_split_the_work() {
     let mut c2 = db.pool.get().await.unwrap();
     let f = filter("a");
     let action = BulkAction::Cancel;
+    let (op, one, two) = (
+        common::op(),
+        "one".try_into().unwrap(),
+        "two".try_into().unwrap(),
+    );
     let (r1, r2) = tokio::join!(
-        run_bulk(&mut c1, &action, &f, "ops", "one", store::BULK_BUDGET),
-        run_bulk(&mut c2, &action, &f, "ops", "two", store::BULK_BUDGET),
+        run_bulk(&mut c1, &action, &f, &op, &one, store::BULK_BUDGET),
+        run_bulk(&mut c2, &action, &f, &op, &two, store::BULK_BUDGET),
     );
     let ((_, o1), (_, o2)) = (r1.unwrap(), r2.unwrap());
     assert_eq!(o1.affected + o2.affected, 1200);
@@ -638,8 +691,8 @@ async fn bulk_cancel_that_skips_a_locked_row_reports_short_batch() {
         &mut conn,
         &BulkAction::Cancel,
         &filter("x"),
-        "op",
-        "r",
+        &"op".try_into().unwrap(),
+        &"r".try_into().unwrap(),
         BULK_BUDGET,
     )
     .await
@@ -766,9 +819,15 @@ async fn bulk_replay_missing_skips_task_that_acquired_error_before_lock() {
     let action = BulkAction::Replay {
         error: ErrorFilter::Missing,
     };
-    let action_id = store::start_bulk(&mut conn, &action, &filter("n"), "op", "why")
-        .await
-        .unwrap();
+    let action_id = store::start_bulk(
+        &mut conn,
+        &action,
+        &filter("n"),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
     let act = Act {
         id: action_id,
         max_task_id: id,
@@ -828,9 +887,15 @@ async fn bulk_replay_exact_skips_task_whose_error_changed_before_lock() {
     let action = BulkAction::Replay {
         error: ErrorFilter::Exact("old".into()),
     };
-    let action_id = store::start_bulk(&mut conn, &action, &filter("n"), "op", "why")
-        .await
-        .unwrap();
+    let action_id = store::start_bulk(
+        &mut conn,
+        &action,
+        &filter("n"),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
     let act = Act {
         id: action_id,
         max_task_id: id,
@@ -885,9 +950,15 @@ async fn bulk_replay_rechecks_membership_after_lock() {
     let action = BulkAction::Replay {
         error: ErrorFilter::Any,
     };
-    let action_id = store::start_bulk(&mut conn, &action, &filter("n"), "op", "why")
-        .await
-        .unwrap();
+    let action_id = store::start_bulk(
+        &mut conn,
+        &action,
+        &filter("n"),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
     let act = Act {
         id: action_id,
         max_task_id: id,
@@ -961,7 +1032,14 @@ async fn a_task_cancelled_by_another_action_is_not_replayed_again() {
     let act = replay_action(&mut conn).await;
     assert_eq!(replay_batch(&mut conn, &act).await, 1);
     assert_eq!(
-        store::cancel(&mut conn, id, "op", "other").await.unwrap(),
+        store::cancel(
+            &mut conn,
+            id,
+            &"op".try_into().unwrap(),
+            &"other".try_into().unwrap()
+        )
+        .await
+        .unwrap(),
         CancelOutcome::Cancelled
     );
     assert_eq!(replay_batch(&mut conn, &act).await, 0);
@@ -970,9 +1048,8 @@ async fn a_task_cancelled_by_another_action_is_not_replayed_again() {
     db.cleanup().await;
 }
 
-/// One `CANCEL_BATCH` of a bulk cancel action over every task named `n`, 500 rows at most;
-/// returns how many it cancelled.
-async fn cancel_batch(conn: &mut AsyncPgConnection, act: &Act) -> i64 {
+/// Lock `act`'s next `CANCEL_BATCH` candidates over every task named `n`; returns their ids.
+async fn lock_cancellable(conn: &mut AsyncPgConnection, act: &Act) -> Vec<i64> {
     use diesel::sql_types::BigInt;
     use diesel::sql_types::Nullable;
     use diesel::sql_types::Text;
@@ -983,10 +1060,93 @@ async fn cancel_batch(conn: &mut AsyncPgConnection, act: &Act) -> i64 {
         .bind::<BigInt, _>(act.max_task_id)
         .bind::<BigInt, _>(act.id)
         .bind::<BigInt, _>(500_i64)
+        .get_result::<Locked>(conn)
+        .await
+        .unwrap()
+        .ids
+}
+
+/// Apply `act`'s cancel to the locked `ids`; returns how many it cancelled.
+async fn apply_cancel(conn: &mut AsyncPgConnection, act: &Act, ids: &[i64]) -> i64 {
+    use diesel::sql_types::Array;
+    use diesel::sql_types::BigInt;
+    use diesel_async::RunQueryDsl;
+    diesel::sql_query(store::CANCEL_BATCH_APPLY)
+        .bind::<Array<BigInt>, _>(ids)
+        .bind::<BigInt, _>(act.id)
         .get_result::<Cnt>(conn)
         .await
         .unwrap()
         .n
+}
+
+/// One `CANCEL_BATCH` lock of a bulk cancel action and its apply, as `resume_bulk` does; returns
+/// how many it cancelled.
+async fn cancel_batch(conn: &mut AsyncPgConnection, act: &Act) -> i64 {
+    conn.build_transaction()
+        .read_committed()
+        .run::<i64, SchedulerError, _>(async |conn| {
+            let ids = lock_cancellable(conn, act).await;
+            if ids.is_empty() {
+                return Ok(0);
+            }
+            Ok(apply_cancel(conn, act, &ids).await)
+        })
+        .await
+        .unwrap()
+}
+
+/// A task another resume of the same action recorded before the apply is skipped: the apply
+/// rechecks membership in a later snapshot, so it neither cancels it nor violates the key.
+#[tokio::test]
+async fn bulk_cancel_rechecks_membership_after_lock() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    insert_many(&db, "n", "queued", "", 1).await;
+    let id = db.scalar("SELECT id AS n FROM queue_tasks").await;
+    let action_id = store::start_bulk(
+        &mut conn,
+        &BulkAction::Cancel,
+        &filter("n"),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
+    let act = Act {
+        id: action_id,
+        max_task_id: id,
+    };
+    let cancelled = conn
+        .build_transaction()
+        .read_committed()
+        .run::<i64, SchedulerError, _>(async |conn| {
+            let ids = lock_cancellable(conn, &act).await;
+            assert_eq!(ids, [id]);
+            let mut writer = db.pool.get().await.unwrap();
+            writer
+                .batch_execute(&format!(
+                    "INSERT INTO queue_admin_action_tasks (action_id, action, task_id) \
+                     VALUES ({action_id}, 'cancel', {id})"
+                ))
+                .await
+                .unwrap();
+            drop(writer);
+            Ok(apply_cancel(conn, &act, &ids).await)
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancelled, 0);
+    assert_eq!(count(&db, "n", "queued").await, 1);
+    assert_eq!(
+        db.scalar(&format!(
+            "SELECT count(*) AS n FROM queue_admin_action_tasks WHERE action_id = {action_id}"
+        ))
+        .await,
+        1
+    );
+    drop(conn);
+    db.cleanup().await;
 }
 
 /// Another action replaying a task this action cancelled does not make it match again.
@@ -1007,9 +1167,14 @@ async fn a_task_replayed_by_another_action_is_not_cancelled_again() {
     .unwrap();
     assert_eq!(cancel_batch(&mut conn, &act).await, 1);
     assert!(
-        pg_task_scheduler::replay(&mut conn, id, "op", "other")
-            .await
-            .unwrap()
+        pg_task_scheduler::replay(
+            &mut conn,
+            id,
+            &"op".try_into().unwrap(),
+            &"other".try_into().unwrap()
+        )
+        .await
+        .unwrap()
     );
     assert_eq!(cancel_batch(&mut conn, &act).await, 0);
     assert_eq!(count(&db, "n", "queued").await, 1);
@@ -1035,9 +1200,15 @@ async fn a_bulk_sweep_changes_a_task_committed_after_it_started() {
     .unwrap();
 
     let mut conn = db.pool.get().await.unwrap();
-    let id = store::start_bulk(&mut conn, &BulkAction::Cancel, &filter("a"), "op", "why")
-        .await
-        .unwrap();
+    let id = store::start_bulk(
+        &mut conn,
+        &BulkAction::Cancel,
+        &filter("a"),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         db.scalar(&format!(
             "SELECT max_task_id AS n FROM queue_admin_actions WHERE id = {id}"
@@ -1064,9 +1235,15 @@ async fn a_failed_resume_keeps_the_action_resumable() {
     insert_many(&db, "a", "queued", "", 1).await;
     let pool = db.pool_with_options(4, "-c lock_timeout=100ms");
     let mut conn = pool.get().await.unwrap();
-    let id = store::start_bulk(&mut conn, &BulkAction::Cancel, &filter("a"), "op", "why")
-        .await
-        .unwrap();
+    let id = store::start_bulk(
+        &mut conn,
+        &BulkAction::Cancel,
+        &filter("a"),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
 
     let mut lock = db.lock_table("queue_admin_action_tasks").await;
     let failed = tokio::time::timeout(
@@ -1099,9 +1276,15 @@ async fn batches_before_a_failure_stay_applied_and_resume_does_not_repeat_them()
     let total = store::BULK_BATCH + 1;
     insert_many(&db, "a", "queued", "", total).await;
     let mut conn = db.pool.get().await.unwrap();
-    let id = store::start_bulk(&mut conn, &BulkAction::Cancel, &filter("a"), "op", "why")
-        .await
-        .unwrap();
+    let id = store::start_bulk(
+        &mut conn,
+        &BulkAction::Cancel,
+        &filter("a"),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
     conn.batch_execute(&format!(
         "CREATE FUNCTION fail_second_bulk_batch() RETURNS trigger \
          LANGUAGE plpgsql AS $$ \
@@ -1220,11 +1403,24 @@ async fn bulk_calls_refuse_a_caller_transaction() {
     let db = TestDb::new().await;
     insert_many(&db, "a", "queued", "", 1).await;
     let mut conn = db.pool.get().await.unwrap();
-    let id = store::start_bulk(&mut conn, &BulkAction::Cancel, &filter("a"), "op", "why")
-        .await
-        .unwrap();
+    let id = store::start_bulk(
+        &mut conn,
+        &BulkAction::Cancel,
+        &filter("a"),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
     conn.transaction::<(), SchedulerError, _>(async |c| {
-        let started = store::start_bulk(c, &BulkAction::Cancel, &filter("a"), "op", "again").await;
+        let started = store::start_bulk(
+            c,
+            &BulkAction::Cancel,
+            &filter("a"),
+            &"op".try_into().unwrap(),
+            &"again".try_into().unwrap(),
+        )
+        .await;
         assert!(
             matches!(started, Err(SchedulerError::Config(_))),
             "{started:?}"
@@ -1260,8 +1456,8 @@ async fn resume_bulk_continues_the_same_action() {
         &mut conn,
         &action,
         &filter("a"),
-        "op",
-        "why",
+        &common::op(),
+        &common::why(),
         Duration::ZERO,
     )
     .await
@@ -1311,9 +1507,16 @@ async fn an_empty_replay_reads_zero_affected() {
     let action = BulkAction::Replay {
         error: ErrorFilter::Any,
     };
-    let (_id, out) = run_bulk(&mut conn, &action, &filter("a"), "op", "why", BULK_BUDGET)
-        .await
-        .unwrap();
+    let (_id, out) = run_bulk(
+        &mut conn,
+        &action,
+        &filter("a"),
+        &common::op(),
+        &common::why(),
+        BULK_BUDGET,
+    )
+    .await
+    .unwrap();
     assert_eq!((out.affected, out.stopped), (0, BulkStop::ShortBatch));
     let nz = |n| NonZeroU32::new(n).unwrap();
     let actions = store::admin_actions(&mut conn, None, nz(10), nz(10_000))
@@ -1339,12 +1542,26 @@ async fn a_failed_wakeup_replays_nothing() {
         .scalar("SELECT id AS n FROM queue_tasks WHERE task_name = 'a'")
         .await;
     let mut conn = db.conn_with_failing_notify().await;
-    let r = pg_task_scheduler::replay(&mut conn, pg_task_scheduler::TaskId(id), "op", "why").await;
+    let r = pg_task_scheduler::replay(
+        &mut conn,
+        pg_task_scheduler::TaskId(id),
+        &common::op(),
+        &common::why(),
+    )
+    .await;
     assert!(r.is_err(), "{r:?}");
     let action = BulkAction::Replay {
         error: ErrorFilter::Any,
     };
-    let r = run_bulk(&mut conn, &action, &filter("a"), "op", "why", BULK_BUDGET).await;
+    let r = run_bulk(
+        &mut conn,
+        &action,
+        &filter("a"),
+        &common::op(),
+        &common::why(),
+        BULK_BUDGET,
+    )
+    .await;
     assert!(r.is_err(), "{r:?}");
     assert_eq!(count(&db, "a", "dead").await, 1);
     db.cleanup().await;
@@ -1357,21 +1574,27 @@ async fn a_failed_wakeup_replays_nothing() {
 #[tokio::test]
 async fn dropped_bulk_replay_releases_locks_and_keeps_prior_batches() {
     let db = TestDb::new().await;
-    db.capture_replay_settings().await;
+    db.capture_settings("queue_tasks", "UPDATE").await;
 
     insert_many(&db, "probe", "dead", "boom", 1).await;
     let mut conn = db.pool.get().await.unwrap();
     let action = BulkAction::Replay {
         error: ErrorFilter::Any,
     };
-    let probe_id = store::start_bulk(&mut conn, &action, &filter("probe"), "op", "install")
-        .await
-        .unwrap();
+    let probe_id = store::start_bulk(
+        &mut conn,
+        &action,
+        &filter("probe"),
+        &"op".try_into().unwrap(),
+        &"install".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
     store::resume_bulk(&mut conn, probe_id, BULK_BUDGET)
         .await
         .unwrap()
         .unwrap();
-    db.assert_replay_settings("30s", "30s", "30s").await;
+    db.assert_captured_settings("30s", "30s", "30s").await;
     drop(conn);
 
     let total = store::BULK_BATCH + 1;
@@ -1407,9 +1630,15 @@ async fn dropped_bulk_replay_releases_locks_and_keeps_prior_batches() {
          -c idle_in_transaction_session_timeout=200",
     );
     let mut conn = strict.get().await.unwrap();
-    let action_id = store::start_bulk(&mut conn, &action, &filter("a"), "op", "why")
-        .await
-        .unwrap();
+    let action_id = store::start_bulk(
+        &mut conn,
+        &action,
+        &filter("a"),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
     let pid = common::backend_pid(&mut conn).await;
     let resume =
         tokio::spawn(async move { store::resume_bulk(&mut conn, action_id, Duration::MAX).await });
@@ -1444,5 +1673,25 @@ async fn dropped_bulk_replay_releases_locks_and_keeps_prior_batches() {
         .unwrap();
     drop(blocker);
     strict.close();
+    db.cleanup().await;
+}
+
+/// `start_bulk`'s action insert runs in a transaction bounded by the core's 30 s action timeout.
+#[tokio::test]
+async fn start_bulk_bounds_its_insert() {
+    let db = TestDb::new().await;
+    db.capture_settings("queue_admin_actions", "INSERT").await;
+    let mut conn = db.pool.get().await.unwrap();
+    store::start_bulk(
+        &mut conn,
+        &BulkAction::Cancel,
+        &filter("a"),
+        &common::op(),
+        &common::why(),
+    )
+    .await
+    .unwrap();
+    db.assert_captured_settings("30s", "30s", "30s").await;
+    drop(conn);
     db.cleanup().await;
 }

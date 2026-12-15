@@ -4,11 +4,20 @@
 use std::time::Duration;
 
 use diesel::sql_types;
+#[cfg(feature = "cron")]
+use diesel_async::AnsiTransactionManager;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
+#[cfg(feature = "cron")]
+use diesel_async::TransactionManager;
 
 use crate::error::SchedulerError;
+
+/// Bound on each top-level admin action transaction: replay, pause, resume, a bulk start, lookup
+/// or batch. A dropped action's session ends within it and releases its locks. `cancel` bounds
+/// each try by the time left on its own 2 s wait instead.
+pub(crate) const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Transaction-local (`is_local`), so each setting ends with the caller's transaction.
 // `lock_timeout` applies to each lock wait, and a statement can wait more than once, so
@@ -29,11 +38,11 @@ pub(crate) const SET_TIMEOUTS: &str = "SELECT \
          THEN current_setting('idle_in_transaction_session_timeout') ELSE $1 END, true)";
 
 /// `lock_wait` as a timeout budget for `lock_timeout` and `statement_timeout`: milliseconds
-/// rounded up, at least 1 because 0 means no timeout, and at most `i32::MAX` (about 24.8 days),
-/// the largest PostgreSQL accepts. A lease longer than that still ends its keeper at the local
+/// rounded up from nanoseconds, at least 1 because 0 means no timeout, and capped at
+/// `i32::MAX` ms (about 24.8 days), PostgreSQL's limit. A lease longer than that still ends its keeper at the local
 /// deadline; only the spawned heartbeat's waits are capped there.
 pub(crate) fn timeout_budget(d: Duration) -> String {
-    let ms = i32::try_from(d.as_micros().div_ceil(1000))
+    let ms = i32::try_from(d.as_nanos().div_ceil(1_000_000))
         .unwrap_or(i32::MAX)
         .max(1);
     format!("{ms}ms")
@@ -55,8 +64,47 @@ where
     type Fut = Fut;
 }
 
-/// Bound the rest of the current transaction by `budget`, keeping a stricter non-zero value.
-pub(crate) async fn set_timeouts(
+/// Reject a caller's transaction at any isolation level but READ COMMITTED, whose per-statement
+/// snapshots the entry point's rechecks rely on; READ UNCOMMITTED also passes, as PostgreSQL runs
+/// it as READ COMMITTED. Returns whether the connection is nested in a caller transaction, so the
+/// entry point knows whether to reuse it or open its own READ COMMITTED one. `caller` names the
+/// entry point in the error.
+#[cfg(feature = "cron")]
+pub(crate) async fn check_nested_read_committed(
+    conn: &mut AsyncPgConnection,
+    caller: &str,
+) -> Result<bool, SchedulerError> {
+    let nested = AnsiTransactionManager::transaction_manager_status_mut(conn)
+        .transaction_depth()?
+        .is_some();
+    if nested {
+        let isolation = diesel::sql_query(ISOLATION)
+            .get_result::<Isolation>(conn)
+            .await?
+            .isolation;
+        if isolation != "read committed" && isolation != "read uncommitted" {
+            return Err(SchedulerError::Config(format!(
+                "{caller} needs READ COMMITTED; the caller's transaction is {isolation}"
+            )));
+        }
+    }
+    Ok(nested)
+}
+
+#[cfg(feature = "cron")]
+const ISOLATION: &str = "SELECT current_setting('transaction_isolation') AS isolation";
+
+#[cfg(feature = "cron")]
+#[derive(diesel::QueryableByName)]
+struct Isolation {
+    #[diesel(sql_type = sql_types::Text)]
+    isolation: String,
+}
+
+/// Bound the rest of the current transaction by `budget` (at least 1 ms), keeping a stricter
+/// non-zero `lock_timeout`, `statement_timeout` or `idle_in_transaction_session_timeout`. Each
+/// setting is transaction-local, so call it first inside a transaction.
+pub async fn set_timeouts(
     conn: &mut AsyncPgConnection,
     budget: Duration,
 ) -> Result<(), SchedulerError> {
@@ -92,6 +140,14 @@ mod tests {
     use std::time::Duration;
 
     use super::timeout_budget;
+
+    #[test]
+    fn timeout_budget_rounds_up_from_nanoseconds() {
+        assert_eq!(timeout_budget(Duration::from_nanos(1_000_001)), "2ms");
+        assert_eq!(timeout_budget(Duration::from_millis(5)), "5ms");
+        assert_eq!(timeout_budget(Duration::ZERO), "1ms");
+        assert_eq!(timeout_budget(Duration::MAX), "2147483647ms");
+    }
 
     #[test]
     fn timeout_budget_is_whole_ms_at_least_one_at_most_i32_max() {

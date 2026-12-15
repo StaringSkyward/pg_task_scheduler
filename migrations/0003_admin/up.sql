@@ -1,8 +1,10 @@
 -- 1. admin action audit: one row per operator action, never changed after its insert, and never
--- deleted. A single action names its task; a bulk action's tasks are its membership rows.
+-- deleted. A single action names its task; a bulk action's tasks are its membership rows; a
+-- schedule action names its job and the schedule's name.
 CREATE TABLE queue_admin_actions (
     id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    action            TEXT NOT NULL CHECK (action IN ('replay', 'cancel', 'pause', 'resume')),
+    action            TEXT NOT NULL
+        CHECK (action IN ('replay', 'cancel', 'pause', 'resume', 'delete')),
     task_id           BIGINT, -- a single replay or cancel's task
     task_name         TEXT
         CONSTRAINT queue_admin_actions_task_name_identifier CHECK (queue_is_identifier(task_name)),
@@ -13,6 +15,12 @@ CREATE TABLE queue_admin_actions (
     last_error_filter TEXT,
     max_task_id       BIGINT,
     bulk              BOOLEAN GENERATED ALWAYS AS (max_task_id IS NOT NULL) STORED,
+    -- A schedule pause, resume or delete: no FK to scheduler_jobs, so a deleted schedule keeps
+    -- its record (and the table exists without the cron migration).
+    job_id            UUID,
+    schedule_name     TEXT
+        CONSTRAINT queue_admin_actions_schedule_name_identifier
+        CHECK (queue_is_identifier(schedule_name)),
     operator          TEXT NOT NULL,
     reason            TEXT NOT NULL,
     -- Who and why must say something: not empty, not only whitespace.
@@ -24,20 +32,29 @@ CREATE TABLE queue_admin_actions (
     UNIQUE (id, action, bulk),
     UNIQUE (id, action, queue),
 
-    -- Shape per action: pause/resume name a queue only; a single replay/cancel names its task,
-    -- name and queue; a bulk one names the task name and the max_task_id bound. Only a bulk
-    -- replay has an error filter, always, and its text exactly when it is 'exact'.
+    -- Shape per action: a queue pause/resume names a queue only; a schedule pause/resume/delete
+    -- names its job and schedule only; a single replay/cancel names its task, name and queue; a
+    -- bulk one names the task name and the max_task_id bound. Only a bulk replay has an error
+    -- filter, always, and its text exactly when it is 'exact'.
     CONSTRAINT queue_admin_actions_shape CHECK (
         (action IN ('pause', 'resume') AND task_id IS NULL AND queue IS NOT NULL AND task_name IS NULL
-            AND error_filter IS NULL AND last_error_filter IS NULL AND max_task_id IS NULL)
+            AND error_filter IS NULL AND last_error_filter IS NULL AND max_task_id IS NULL
+            AND job_id IS NULL AND schedule_name IS NULL)
+        OR (action IN ('pause', 'resume', 'delete') AND job_id IS NOT NULL
+            AND schedule_name IS NOT NULL AND task_id IS NULL AND task_name IS NULL
+            AND queue IS NULL AND error_filter IS NULL AND last_error_filter IS NULL
+            AND max_task_id IS NULL)
         OR (action IN ('replay', 'cancel') AND task_id IS NOT NULL
             AND task_name IS NOT NULL AND queue IS NOT NULL
-            AND error_filter IS NULL AND last_error_filter IS NULL AND max_task_id IS NULL)
+            AND error_filter IS NULL AND last_error_filter IS NULL AND max_task_id IS NULL
+            AND job_id IS NULL AND schedule_name IS NULL)
         OR (action = 'cancel' AND task_id IS NULL AND task_name IS NOT NULL AND max_task_id IS NOT NULL
-            AND error_filter IS NULL AND last_error_filter IS NULL)
+            AND error_filter IS NULL AND last_error_filter IS NULL
+            AND job_id IS NULL AND schedule_name IS NULL)
         OR (action = 'replay' AND task_id IS NULL AND task_name IS NOT NULL AND max_task_id IS NOT NULL
             AND error_filter IS NOT NULL
-            AND (error_filter = 'exact') = (last_error_filter IS NOT NULL))
+            AND (error_filter = 'exact') = (last_error_filter IS NOT NULL)
+            AND job_id IS NULL AND schedule_name IS NULL)
     )
 );
 CREATE INDEX queue_admin_actions_task_idx ON queue_admin_actions (task_id) WHERE task_id IS NOT NULL;

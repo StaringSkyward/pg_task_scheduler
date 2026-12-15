@@ -1,6 +1,6 @@
 //! Crate error types.
 
-use crate::ids::EffectName;
+use crate::ids::CommandKey;
 use crate::ids::IdentifierError;
 #[cfg(feature = "cron")]
 use crate::ids::JobId;
@@ -30,8 +30,8 @@ pub enum SchedulerError {
     #[error("configuration error: {0}")]
     Config(String),
     /// A string was not a valid [`TaskName`], [`TaskKey`], [`QueueName`](crate::QueueName),
-    /// [`WorkerId`](crate::WorkerId), [`EffectName`], [`Topic`](crate::Topic),
-    /// [`CommandKey`](crate::CommandKey) or (with `cron`) `ScheduleName`.
+    /// [`WorkerId`](crate::WorkerId), [`Topic`](crate::Topic), [`CommandKey`] or
+    /// `ScheduleName`.
     #[error("invalid identifier: {0}")]
     Identifier(#[from] IdentifierError),
     /// A handler registration was rejected.
@@ -60,13 +60,11 @@ pub enum SchedulerError {
     /// The task key starts with the prefix reserved for schedule occurrences.
     #[error("task key {} starts with the reserved prefix \"schedule:\"", .0.as_str())]
     ReservedTaskKey(TaskKey),
-    /// The task already recorded this effect with a different command key, topic or payload.
-    #[error("outbox conflict: effect {} of task key {} already exists with different content", .effect_name.as_str(), .task_key.as_str())]
+    /// Another task row's command already holds this command key; the completion rolled back.
+    #[error("outbox conflict: command key {} already exists", .command_key.as_str())]
     OutboxConflict {
-        /// The task's key.
-        task_key: TaskKey,
-        /// The effect whose stored content differs.
-        effect_name: EffectName,
+        /// The command key already in the outbox.
+        command_key: CommandKey,
     },
     /// A worker-owned mutation matched no row: the lease was lost or expired.
     #[error("lost ownership of task {0:?}")]

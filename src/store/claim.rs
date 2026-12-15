@@ -6,6 +6,7 @@ use chrono::Utc;
 use diesel::sql_types;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
+use uuid::Uuid;
 
 use crate::error::SchedulerError;
 use crate::ids::LockToken;
@@ -25,43 +26,50 @@ use crate::store::transitions::fail_owned;
 
 #[derive(diesel::QueryableByName)]
 struct ClaimedRow {
-    #[diesel(sql_type = sql_types::BigInt)]
-    id: TaskId,
+    #[diesel(sql_type = sql_types::Uuid)]
+    installation_id: Uuid,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::BigInt>)]
+    id: Option<TaskId>,
     /// Raw: see [`claim`] for why a bad key must not fail the decode.
-    #[diesel(sql_type = sql_types::Text)]
-    task_key: String,
-    #[diesel(sql_type = sql_types::Text)]
-    task_name: TaskName,
-    #[diesel(sql_type = sql_types::Text)]
-    queue: QueueName,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Text>)]
+    task_key: Option<String>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Text>)]
+    task_name: Option<TaskName>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Text>)]
+    queue: Option<QueueName>,
     /// Raw text, parsed per row: see [`claim`].
-    #[diesel(sql_type = sql_types::Text)]
-    payload: String,
-    #[diesel(sql_type = sql_types::Integer)]
-    attempts: i32,
-    #[diesel(sql_type = sql_types::Integer)]
-    max_attempts: i32,
-    #[diesel(sql_type = sql_types::BigInt)]
-    lock_token: LockToken,
-    #[diesel(sql_type = sql_types::Timestamptz)]
-    locked_until: DateTime<Utc>,
-    #[diesel(sql_type = sql_types::Timestamptz)]
-    due_at: DateTime<Utc>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Text>)]
+    payload: Option<String>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Integer>)]
+    attempts: Option<i32>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Integer>)]
+    max_attempts: Option<i32>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::BigInt>)]
+    lock_token: Option<LockToken>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Timestamptz>)]
+    locked_until: Option<DateTime<Utc>>,
+    #[diesel(sql_type = sql_types::Nullable<sql_types::Timestamptz>)]
+    due_at: Option<DateTime<Utc>>,
     #[diesel(sql_type = sql_types::Timestamptz)]
     claimed_at: DateTime<Utc>,
 }
 
-// The claim and its attempt rows commit together (one statement).
+// The claim and its attempt rows commit together (one statement). The outer LEFT JOIN yields a
+// sentinel row when the installation exists but nothing is claimable, and no rows at all when
+// queue_installation is empty.
 #[doc(hidden)]
 pub const CLAIM: &str = r#"
-    WITH candidate AS (
-        SELECT id FROM queue_tasks
-        WHERE status = 'queued' AND due_at <= statement_timestamp() AND attempts < max_attempts
-          AND queue = $5 AND task_name = ANY($1)
+    WITH installation AS (
+        SELECT id FROM queue_installation
+    ), candidate AS (
+        SELECT q.id, i.id AS installation_id
+        FROM queue_tasks q CROSS JOIN installation i
+        WHERE q.status = 'queued' AND q.due_at <= statement_timestamp() AND q.attempts < q.max_attempts
+          AND q.queue = $5 AND q.task_name = ANY($1)
           AND NOT EXISTS (SELECT 1 FROM queue_pauses WHERE queue = $5)
-        ORDER BY priority DESC, due_at ASC, id ASC
+        ORDER BY q.priority DESC, q.due_at ASC, q.id ASC
         LIMIT $2
-        FOR UPDATE SKIP LOCKED
+        FOR UPDATE OF q SKIP LOCKED
     ), claimed AS (
         UPDATE queue_tasks AS q
         SET status = 'running', attempts = q.attempts + 1, locked_by = $3,
@@ -69,16 +77,22 @@ pub const CLAIM: &str = r#"
             locked_until = clock_timestamp() + $4::interval, updated_at = statement_timestamp()
         FROM candidate AS c WHERE q.id = c.id
         RETURNING q.id, q.task_key, q.task_name, q.queue, q.attempts, q.max_attempts,
-                  q.lock_token, q.locked_until, q.due_at
+                  q.lock_token, q.locked_until, q.due_at, c.installation_id
     ), recorded AS (
         INSERT INTO queue_task_attempts (task_id, attempt_no, lock_token, worker_id)
         SELECT id, attempts, lock_token, $3 FROM claimed
         RETURNING task_id
+    ), ready AS (
+        SELECT claimed.*, p.payload::text AS payload
+        FROM claimed JOIN queue_task_payloads p ON p.task_id = claimed.id
+        WHERE EXISTS (SELECT 1 FROM recorded WHERE recorded.task_id = claimed.id)
     )
-    SELECT claimed.*, p.payload::text AS payload, statement_timestamp() AS claimed_at
-    FROM claimed JOIN queue_task_payloads p ON p.task_id = claimed.id
-    WHERE EXISTS (SELECT 1 FROM recorded WHERE recorded.task_id = claimed.id)
-    ORDER BY id
+    SELECT i.id AS installation_id,
+           r.id, r.task_key, r.task_name, r.queue, r.payload, r.attempts, r.max_attempts,
+           r.lock_token, r.locked_until, r.due_at,
+           statement_timestamp() AS claimed_at
+    FROM installation i LEFT JOIN ready r ON TRUE
+    ORDER BY r.id
 "#;
 
 /// What one [`claim`] leased: the rows ready to run, and the rows it could not convert.
@@ -95,6 +109,7 @@ pub struct ClaimBatch {
 /// `running` under this lease.
 #[derive(Clone)]
 pub struct PoisonedClaim {
+    installation_id: Uuid,
     task_id: TaskId,
     worker_id: WorkerId,
     lock_token: LockToken,
@@ -128,10 +143,16 @@ impl PoisonedClaim {
     pub fn lock_token(&self) -> LockToken {
         self.lock_token
     }
+
+    pub(crate) fn installation_id(&self) -> Uuid {
+        self.installation_id
+    }
 }
 
 /// Atomically claim up to `limit` due tasks of `queue` whose name is in `task_names`,
 /// leasing each for `lease` of PostgreSQL time.
+///
+/// A missing `queue_installation` row returns [`SchedulerError::Invariant`].
 ///
 /// Rows that fail conversion come back in [`ClaimBatch::poisoned`], still leased and
 /// untouched, so the healthy rows are never held up behind them. Callers of `claim` itself
@@ -155,16 +176,22 @@ pub async fn claim(
         .bind::<sql_types::Text, _>(queue)
         .get_results::<ClaimedRow>(conn)
         .await?;
+    if rows.is_empty() {
+        return Err(SchedulerError::Invariant("missing queue_installation row"));
+    }
     let mut batch = ClaimBatch {
         ready: Vec::with_capacity(rows.len()),
         poisoned: Vec::new(),
     };
     for r in rows {
+        if r.id.is_none() {
+            continue;
+        }
         // The claim has already committed, so a row that fails conversion must not fail the call:
         // that would strand the whole batch running until its leases expire. JSONB accepts numbers
         // serde_json rejects, so a raw-SQL producer can store such rows; a bad task_key needs the
         // identifier CHECK dropped by hand. Return that one row as poisoned, and the rest as ready.
-        match convert(r, worker) {
+        match convert(r, worker)? {
             Ok(task) => batch.ready.push(task),
             Err(poisoned) => batch.poisoned.push(poisoned),
         }
@@ -172,34 +199,62 @@ pub async fn claim(
     Ok(batch)
 }
 
-fn convert(r: ClaimedRow, worker: &WorkerId) -> Result<ClaimedTask, PoisonedClaim> {
-    let poisoned = |reason: String| PoisonedClaim {
-        task_id: r.id,
-        worker_id: worker.clone(),
-        lock_token: r.lock_token,
-        reason,
-    };
-    // Unreachable through the schema (`attempts >= 0` and the claim increments it); kept as a
-    // row-local guard.
-    let attempt_no = AttemptNo::from_db_i32(r.attempts)
-        .map_err(|_| poisoned("invalid attempt_no: stored value is not positive".into()))?;
-    let task_key =
-        TaskKey::try_from(r.task_key).map_err(|e| poisoned(format!("invalid task_key: {e}")))?;
-    let payload =
-        serde_json::from_str(&r.payload).map_err(|e| poisoned(format!("invalid payload: {e}")))?;
-    let max_attempts = MaxAttempts::from_db_i32(r.max_attempts)
-        .map_err(|_| poisoned("invalid max_attempts: stored value is not positive".into()))?;
-    Ok(ClaimedTask {
-        lease: TaskLease::from_parts(r.id, worker.clone(), r.lock_token, attempt_no),
-        task_key,
-        task_name: r.task_name,
-        queue: r.queue,
-        payload,
-        max_attempts,
-        due_at: r.due_at,
-        claimed_at: r.claimed_at,
-        locked_until: r.locked_until,
-    })
+fn convert(
+    r: ClaimedRow,
+    worker: &WorkerId,
+) -> Result<Result<ClaimedTask, PoisonedClaim>, SchedulerError> {
+    fn required<T>(value: Option<T>) -> Result<T, SchedulerError> {
+        value.ok_or(SchedulerError::Invariant("claimed row missing column"))
+    }
+    let installation_id = r.installation_id;
+    let claimed_at = r.claimed_at;
+    let id = required(r.id)?;
+    let task_key = required(r.task_key)?;
+    let task_name = required(r.task_name)?;
+    let queue = required(r.queue)?;
+    let payload = required(r.payload)?;
+    let attempts = required(r.attempts)?;
+    let max_attempts = required(r.max_attempts)?;
+    let lock_token = required(r.lock_token)?;
+    let locked_until = required(r.locked_until)?;
+    let due_at = required(r.due_at)?;
+    let outcome = (|| -> Result<ClaimedTask, PoisonedClaim> {
+        let poisoned = |reason: String| PoisonedClaim {
+            installation_id,
+            task_id: id,
+            worker_id: worker.clone(),
+            lock_token,
+            reason,
+        };
+        // Unreachable through the schema (`attempts >= 0` and the claim increments it); kept as a
+        // row-local guard.
+        let attempt_no = AttemptNo::from_db_i32(attempts)
+            .map_err(|_| poisoned("invalid attempt_no: stored value is not positive".into()))?;
+        let task_key =
+            TaskKey::try_from(task_key).map_err(|e| poisoned(format!("invalid task_key: {e}")))?;
+        let payload = serde_json::from_str(&payload)
+            .map_err(|e| poisoned(format!("invalid payload: {e}")))?;
+        let max_attempts = MaxAttempts::from_db_i32(max_attempts)
+            .map_err(|_| poisoned("invalid max_attempts: stored value is not positive".into()))?;
+        Ok(ClaimedTask {
+            lease: TaskLease::from_parts(
+                installation_id,
+                id,
+                worker.clone(),
+                lock_token,
+                attempt_no,
+            ),
+            task_key,
+            task_name,
+            queue,
+            payload,
+            max_attempts,
+            due_at,
+            claimed_at,
+            locked_until,
+        })
+    })();
+    Ok(outcome)
 }
 
 /// Fail a [`PoisonedClaim`] permanently (`dead`), with its reason as the error, while its
@@ -222,6 +277,7 @@ pub async fn dead_letter_within(
 ) -> Result<(), SchedulerError> {
     fail_owned(
         conn,
+        claim.installation_id(),
         claim.task_id(),
         claim.worker_id(),
         claim.lock_token(),
@@ -268,15 +324,198 @@ pub async fn next_due_in(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    use diesel_async::AsyncConnection;
+    use diesel_async::AsyncPgConnection;
+    use diesel_async::RunQueryDsl;
+    use diesel_async::SimpleAsyncConnection;
+    use uuid::Uuid;
+
     use super::ClaimBatch;
     use super::PoisonedClaim;
+    use crate::LeaseDuration;
+    use crate::QueueName;
+    use crate::SchedulerError;
+    use crate::TaskName;
+    use crate::WorkerId;
     use crate::ids::LockToken;
     use crate::ids::TaskId;
-    use crate::ids::WorkerId;
+    use crate::models::AttemptState;
+    use crate::models::TaskState;
+
+    async fn scratch_schema() -> (AsyncPgConnection, String) {
+        let _ = dotenvy::dotenv();
+        let url = std::env::var("DATABASE_URL")
+            .expect("DATABASE_URL must be set to run this test (PostgreSQL 13+)");
+        let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+        let schema = format!("pgts_unit_{}", Uuid::new_v4().simple());
+        let sql = format!(
+            "CREATE SCHEMA \"{schema}\"; SET search_path TO \"{schema}\"; {}{}{}",
+            include_str!("../../migrations/0001_create_queue_tables/up.sql"),
+            include_str!("../../migrations/0003_admin/up.sql"),
+            if cfg!(feature = "cron") {
+                include_str!("../../migrations/0002_create_schedule_tables/up.sql")
+            } else {
+                ""
+            },
+        );
+        conn.batch_execute(&sql)
+            .await
+            .expect("create scratch schema");
+        (conn, schema)
+    }
+
+    async fn drop_schema(conn: &mut AsyncPgConnection, schema: &str) {
+        conn.batch_execute(&format!(
+            "SET search_path TO pg_catalog; DROP SCHEMA \"{schema}\" CASCADE"
+        ))
+        .await
+        .expect("drop scratch schema");
+    }
+
+    async fn poison_and_claim(conn: &mut AsyncPgConnection, worker: &WorkerId) -> PoisonedClaim {
+        conn.batch_execute(
+            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
+             VALUES ('bad', 'email') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) \
+             SELECT id, '{\"x\":1e500}'::jsonb FROM t) SELECT id FROM t",
+        )
+        .await
+        .unwrap();
+        let batch = super::claim(
+            conn,
+            worker,
+            &QueueName::default(),
+            &[TaskName::try_from("email").unwrap()],
+            NonZeroU32::new(1).unwrap(),
+            LeaseDuration::try_from(Duration::from_secs(60)).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(batch.ready.is_empty());
+        batch.poisoned.into_iter().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn poisoned_claim_from_another_installation_is_not_dead_lettered() {
+        let (mut a, schema_a) = scratch_schema().await;
+        let (mut b, schema_b) = scratch_schema().await;
+        let worker = WorkerId::generate();
+        let claim_a = poison_and_claim(&mut a, &worker).await;
+        let claim_b = poison_and_claim(&mut b, &worker).await;
+        assert_eq!(claim_a.task_id(), claim_b.task_id());
+        assert_eq!(claim_a.lock_token(), claim_b.lock_token());
+
+        let r = super::dead_letter(&mut b, &claim_a).await;
+        assert!(
+            matches!(r, Err(SchedulerError::LostOwnership(id)) if id == claim_a.task_id()),
+            "{r:?}"
+        );
+        let view = crate::store::task(&mut b, claim_b.task_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(view.state, TaskState::Running { .. }),
+            "{:?}",
+            view.state
+        );
+        let attempts = crate::store::attempts(&mut b, claim_b.task_id())
+            .await
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].state, AttemptState::Open);
+
+        drop_schema(&mut a, &schema_a).await;
+        drop_schema(&mut b, &schema_b).await;
+    }
+
+    #[tokio::test]
+    async fn claim_fails_without_an_installation_row_and_leaves_tasks_untouched() {
+        #[derive(diesel::QueryableByName)]
+        struct IdRow {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            id: TaskId,
+        }
+
+        let (mut conn, schema) = scratch_schema().await;
+        let task_id = diesel::sql_query(
+            "WITH t AS (INSERT INTO queue_tasks (task_key, task_name) \
+             VALUES ('k', 'email') RETURNING id), p AS (\
+             INSERT INTO queue_task_payloads (task_id, payload) \
+             SELECT id, '{}'::jsonb FROM t) SELECT id FROM t",
+        )
+        .get_result::<IdRow>(&mut conn)
+        .await
+        .unwrap()
+        .id;
+        conn.batch_execute("DELETE FROM queue_installation")
+            .await
+            .unwrap();
+        let result = super::claim(
+            &mut conn,
+            &WorkerId::generate(),
+            &QueueName::default(),
+            &[TaskName::try_from("email").unwrap()],
+            NonZeroU32::new(1).unwrap(),
+            LeaseDuration::try_from(Duration::from_secs(60)).unwrap(),
+        )
+        .await;
+        let err = result.expect_err("claim must fail without an installation row");
+        assert!(matches!(err, SchedulerError::Invariant(_)), "{err:?}");
+
+        let task = crate::store::task(&mut conn, task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(task.state, TaskState::Queued), "{:?}", task.state);
+        assert_eq!(task.attempts, 0);
+        assert!(
+            crate::store::attempts(&mut conn, task_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Empty queue with no installation row still fails closed.
+        conn.batch_execute("DELETE FROM queue_tasks").await.unwrap();
+        let result = super::claim(
+            &mut conn,
+            &WorkerId::generate(),
+            &QueueName::default(),
+            &[TaskName::try_from("email").unwrap()],
+            NonZeroU32::new(1).unwrap(),
+            LeaseDuration::try_from(Duration::from_secs(60)).unwrap(),
+        )
+        .await;
+        let err = result.expect_err("claim must fail without an installation row");
+        assert!(matches!(err, SchedulerError::Invariant(_)), "{err:?}");
+
+        // With the installation row restored, an idle queue is still an Ok(empty) batch.
+        conn.batch_execute("INSERT INTO queue_installation DEFAULT VALUES")
+            .await
+            .unwrap();
+        let batch = super::claim(
+            &mut conn,
+            &WorkerId::generate(),
+            &QueueName::default(),
+            &[TaskName::try_from("email").unwrap()],
+            NonZeroU32::new(1).unwrap(),
+            LeaseDuration::try_from(Duration::from_secs(60)).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(batch.ready.is_empty());
+        assert!(batch.poisoned.is_empty());
+        drop_schema(&mut conn, &schema).await;
+    }
 
     #[test]
     fn debug_redacts_lock_token() {
         let claim = PoisonedClaim {
+            installation_id: Uuid::new_v4(),
             task_id: TaskId(1),
             worker_id: WorkerId::try_from("w").unwrap(),
             lock_token: LockToken(987654321),

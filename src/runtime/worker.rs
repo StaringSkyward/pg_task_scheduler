@@ -97,7 +97,7 @@ impl<P: SchedulerPool> Scheduler<P> {
             config,
             health_tx,
         } = self;
-        let health = StoppedOnDrop(health_tx);
+        let health = StoppedOnDrop(Arc::new(HealthTracker::new(health_tx)));
         let config = Arc::new(config);
         let names = registry.task_names();
         let queues: Vec<_> = config
@@ -118,22 +118,15 @@ impl<P: SchedulerPool> Scheduler<P> {
         // The receiver task that owns the LISTEN session (none yet), and its wakeups.
         let mut receiver: Option<JoinHandle<()>> = None;
         let wake = Arc::new(Notify::new());
-        let mut failures = 0u64;
-        // The last claim cycle's error, which a materializer run reports beside its own.
-        let mut claim_failed: Option<String> = None;
         // A child token: cancelled together with `cancel`, or by the guard if this future is
         // dropped (aborted, or a failed `try_join!` sibling) so the reaper, retention, the
         // materializer and the registry never outlive it.
         let background = cancel.child_token();
         let _stop_background = background.clone().drop_guard();
-        // The latest reap snapshot. Its cumulative failure count survives coalesced watch
-        // updates, so each failed pass is counted once even if a later pass succeeds first.
-        let (reaps, reap_results) = watch::channel(ReapSnapshot::default());
-        let mut reaped = Reaped::new(reap_results);
         let reaper = tokio::spawn(reap_loop(
             pool.clone(),
             config.clone(),
-            reaps,
+            health.0.clone(),
             background.clone(),
         ));
         let retention = tokio::spawn(retention_loop(
@@ -141,18 +134,13 @@ impl<P: SchedulerPool> Scheduler<P> {
             config.clone(),
             background.clone(),
         ));
-        // Each materializer run's error, `None` when it succeeded. Without `cron` nothing sends:
-        // the channel is closed, and the wait's `changed()` arm never fires.
-        let (runs, mut materialized) = watch::channel(None::<String>);
         #[cfg(feature = "cron")]
         let materializer = tokio::spawn(materialize_loop(
             pool.clone(),
             config.clone(),
-            runs,
+            health.0.clone(),
             background.clone(),
         ));
-        #[cfg(not(feature = "cron"))]
-        drop(runs);
         let registration = tokio::spawn(keep_registered(
             pool.clone(),
             config.clone(),
@@ -208,28 +196,19 @@ impl<P: SchedulerPool> Scheduler<P> {
                     &shutdown,
                 )
                 .await;
-                claim_failed = cycle.as_ref().err().map(ToString::to_string);
-                // The materializer's and the reaper's last failures keep health degraded but
-                // never stop claiming; each counts as one failure per failed run, not per
-                // claim cycle.
-                let (run_failed, ran) = {
-                    let run = materialized.borrow_and_update();
-                    (run.clone(), run.has_changed())
-                };
-                let new_reaps = reaped.drain();
-                report(
-                    &health.0,
-                    &mut failures,
-                    claim_failed
-                        .as_deref()
-                        .or(run_failed.as_deref())
-                        .or(reaped.error.as_deref()),
-                    u64::from(cycle.is_err() || (ran && run_failed.is_some())) + new_reaps,
-                );
-                cycle.unwrap_or_else(|error| {
-                    tracing::error!(%error, "claim failed");
-                    Some(config.max_poll_interval)
-                })
+                match cycle {
+                    Ok(wait) => {
+                        health.0.record(HealthSource::Claim, LoopOutcome::Succeeded);
+                        wait
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "claim failed");
+                        health
+                            .0
+                            .record(HealthSource::Claim, LoopOutcome::Failed(error.to_string()));
+                        Some(config.max_poll_interval)
+                    }
+                }
             };
             let wait = match cancel.run_until_cancelled(step).await {
                 None => break,
@@ -237,42 +216,12 @@ impl<P: SchedulerPool> Scheduler<P> {
                 Some(Some(wait)) => wait,
             };
             let until = Instant::now() + wait;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => break,
-                    Some(joined) = in_flight.join_next() => log_join(joined),
-                    () = wake.notified() => {},
-                    // A materializer run or a reap pass reports now, beside the last claim cycle's
-                    // result and the other's standing error, even while no claim cycle is due or
-                    // no queue has a free permit. Then the wait goes on: a run is no reason to
-                    // claim, and one that inserts tasks notifies. Reap snapshots may coalesce,
-                    // but their cumulative count lets any arm or step count each failure once.
-                    Ok(()) = materialized.changed() => {
-                        let run_failed = materialized.borrow_and_update().clone();
-                        let new_reaps = reaped.drain();
-                        report(
-                            &health.0,
-                            &mut failures,
-                            claim_failed.as_deref().or(run_failed.as_deref()).or(reaped.error.as_deref()),
-                            u64::from(run_failed.is_some()) + new_reaps,
-                        );
-                        continue;
-                    },
-                    Ok(()) = reaped.results.changed() => {
-                        let new_reaps = reaped.drain();
-                        let run_failed = materialized.borrow().clone();
-                        report(
-                            &health.0,
-                            &mut failures,
-                            claim_failed.as_deref().or(run_failed.as_deref()).or(reaped.error.as_deref()),
-                            new_reaps,
-                        );
-                        continue;
-                    },
-                    () = tokio::time::sleep_until(until) => {}
-                }
-                break;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                Some(joined) = in_flight.join_next() => log_join(joined),
+                () = wake.notified() => {},
+                () = tokio::time::sleep_until(until) => {}
             }
         }
 
@@ -402,15 +351,15 @@ async fn materialize<P: SchedulerPool>(pool: &P, stall: Duration) -> Result<(), 
 
 /// Materialize at once and every `max_poll_interval`, on a connection of its own, so a stalled
 /// schedule table never holds up claims. Each run is one bounded pass, so a backlog of due
-/// schedules takes several. Publishes each run's error on `runs` (`None` on success); every
-/// await races `cancel`.
+/// schedules takes several. Records each run in health; every await races `cancel`.
 #[cfg(feature = "cron")]
 async fn materialize_loop<P: SchedulerPool>(
     pool: P,
     config: Arc<Config>,
-    runs: watch::Sender<Option<String>>,
+    health: Arc<HealthTracker>,
     cancel: CancellationToken,
 ) {
+    let guard = LoopGuard::new(health.clone(), HealthSource::Materializer);
     let mut tick = tokio::time::interval(config.max_poll_interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     while cancel.run_until_cancelled(tick.tick()).await.is_some() {
@@ -418,9 +367,10 @@ async fn materialize_loop<P: SchedulerPool>(
             .run_until_cancelled(materialize(&pool, config.stall_timeout))
             .await
         {
-            runs.send_replace(run.err().map(|error| error.to_string()));
+            health.record(HealthSource::Materializer, outcome_of(run));
         }
     }
+    guard.disarm();
 }
 
 /// The receiver: owns a pooled connection, runs `LISTEN queue_available`, reports on
@@ -476,12 +426,12 @@ async fn listen<P: SchedulerPool>(
     }
 }
 
-/// Reports `Stopped` when the run future ends, whether it returned or was dropped.
-struct StoppedOnDrop(watch::Sender<WorkerHealth>);
+/// Latch `Stopped` when the run future ends, whether it returned or was dropped.
+struct StoppedOnDrop(Arc<HealthTracker>);
 
 impl Drop for StoppedOnDrop {
     fn drop(&mut self) {
-        self.0.send_modify(|h| h.status = HealthStatus::Stopped);
+        self.0.stop();
     }
 }
 
@@ -657,35 +607,6 @@ async fn dead_letter<P: SchedulerPool>(
             tracing::error!(task_id = task_id.0, %error, "could not dead-letter the task; skipping it");
         }
     }
-}
-
-/// Publish health: `error` is the last claim cycle's, else the materializer's last run's, else
-/// the reaper's. `fresh` is the number of failures since the last report: a failed claim cycle
-/// and a failed materializer run add one together (as before), and each failed reap pass adds one.
-/// A standing error carried over does not count again.
-fn report(
-    health: &watch::Sender<WorkerHealth>,
-    failures: &mut u64,
-    error: Option<&str>,
-    fresh: u64,
-) {
-    *failures = match error {
-        None => 0,
-        Some(_) => failures.saturating_add(fresh),
-    };
-    let next = WorkerHealth {
-        status: match error {
-            Some(_) => HealthStatus::Degraded,
-            None => HealthStatus::Healthy,
-        },
-        consecutive_failures: *failures,
-        last_error: error.map(str::to_owned),
-    };
-    health.send_if_modified(|h| {
-        let changed = *h != next;
-        *h = next;
-        changed
-    });
 }
 
 fn log_join(joined: Result<(), JoinError>) {
@@ -1048,63 +969,257 @@ async fn ended_elsewhere(
     }
 }
 
-/// The last completed reap pass's error and the cumulative number of failed passes. Watch
-/// updates may replace the error before it is observed, but never lose an increment to `failures`.
-#[derive(Clone, Default)]
-struct ReapSnapshot {
-    error: Option<String>,
-    failures: u64,
+/// A loop whose standing outcome makes up worker health. `retention_loop` is deliberately not an
+/// input: retention lag does not threaten lease recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthSource {
+    Claim,
+    Reaper,
+    #[cfg_attr(not(feature = "cron"), allow(dead_code))]
+    Materializer,
 }
 
-impl ReapSnapshot {
-    fn record(&mut self, pass: Result<(), String>) {
-        self.failures = self.failures.saturating_add(u64::from(pass.is_err()));
-        self.error = pass.err();
+impl HealthSource {
+    fn label(self) -> &'static str {
+        match self {
+            HealthSource::Claim => "claim",
+            HealthSource::Reaper => "reaper",
+            HealthSource::Materializer => "materializer",
+        }
     }
 }
 
-/// The reaper's snapshots as the run loop sees them: the last pass's error stands until a pass
-/// succeeds, and `seen` tracks the cumulative failure count already reported.
-struct Reaped {
-    results: watch::Receiver<ReapSnapshot>,
-    seen: u64,
-    error: Option<String>,
+/// One loop's standing outcome: nothing has been reported yet, its latest pass succeeded, or its
+/// latest pass failed (or the loop exited) with a cause.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum LoopState {
+    #[default]
+    Pending,
+    Succeeded,
+    Failed(String),
+    Exited(String),
 }
 
-impl Reaped {
-    fn new(results: watch::Receiver<ReapSnapshot>) -> Self {
-        Self {
-            results,
-            seen: 0,
-            error: None,
+impl LoopState {
+    fn error(&self) -> Option<&str> {
+        match self {
+            LoopState::Failed(error) | LoopState::Exited(error) => Some(error),
+            LoopState::Pending | LoopState::Succeeded => None,
         }
     }
 
-    /// Take one snapshot as the standing state; return its unreported failed-pass delta.
-    fn apply(&mut self, snapshot: ReapSnapshot) -> u64 {
-        let failed = snapshot.failures.saturating_sub(self.seen);
-        self.seen = snapshot.failures;
-        self.error = snapshot.error;
-        failed
+    fn is_standing(&self) -> bool {
+        matches!(self, LoopState::Failed(_) | LoopState::Exited(_))
+    }
+}
+
+/// What a loop's completed pass reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoopOutcome {
+    Succeeded,
+    Failed(String),
+    /// A background loop's future dropped without a clean cancellation.
+    Exited(String),
+}
+
+fn outcome_of(run: Result<(), SchedulerError>) -> LoopOutcome {
+    match run {
+        Ok(()) => LoopOutcome::Succeeded,
+        Err(error) => LoopOutcome::Failed(error.to_string()),
+    }
+}
+
+/// The health reducer's inputs. One `std::sync::Mutex` guards it; the lock is never held across
+/// an `.await`, only for in-memory updates and one `watch` publish.
+#[derive(Default)]
+struct HealthState {
+    claim: LoopState,
+    reaper: LoopState,
+    materializer: LoopState,
+    /// The cause as before: the claim's error, else the materializer's, else the reaper's; `None`
+    /// when no loop has a standing failure.
+    last_error: Option<String>,
+    consecutive_failures: u64,
+    stopped: bool,
+}
+
+impl HealthState {
+    fn slot_mut(&mut self, source: HealthSource) -> &mut LoopState {
+        match source {
+            HealthSource::Claim => &mut self.claim,
+            HealthSource::Reaper => &mut self.reaper,
+            HealthSource::Materializer => &mut self.materializer,
+        }
     }
 
-    /// Take the latest snapshot; the number of failed passes since the previous drain.
-    fn drain(&mut self) -> u64 {
-        let snapshot = self.results.borrow_and_update().clone();
-        self.apply(snapshot)
+    fn inputs(&self) -> [Option<&LoopState>; 3] {
+        [
+            Some(&self.claim),
+            Some(&self.reaper),
+            cfg!(feature = "cron").then_some(&self.materializer),
+        ]
+    }
+
+    fn has_standing_failure(&self) -> bool {
+        self.inputs()
+            .into_iter()
+            .flatten()
+            .any(LoopState::is_standing)
+    }
+
+    fn recompute_error(&mut self) {
+        self.last_error = self
+            .claim
+            .error()
+            .or(self.materializer.error())
+            .or(self.reaper.error())
+            .map(str::to_owned);
+    }
+
+    fn health(&self) -> WorkerHealth {
+        if self.stopped {
+            return WorkerHealth {
+                status: HealthStatus::Stopped,
+                consecutive_failures: self.consecutive_failures,
+                last_error: self.last_error.clone(),
+            };
+        }
+        let inputs = self.inputs();
+        let status = if inputs.iter().flatten().any(|state| state.is_standing()) {
+            HealthStatus::Degraded
+        } else if inputs
+            .iter()
+            .flatten()
+            .any(|state| matches!(state, LoopState::Pending))
+        {
+            HealthStatus::Starting
+        } else {
+            HealthStatus::Healthy
+        };
+        WorkerHealth {
+            status,
+            consecutive_failures: self.consecutive_failures,
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+/// Shared health state and its `watch` publish. Claim, reaper and materializer all record into
+/// the same reducer, so a recovery boundary on one loop is never erased by another loop's runs.
+struct HealthTracker {
+    state: Mutex<HealthState>,
+    tx: watch::Sender<WorkerHealth>,
+}
+
+impl HealthTracker {
+    fn new(tx: watch::Sender<WorkerHealth>) -> Self {
+        Self {
+            state: Mutex::new(HealthState::default()),
+            tx,
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<WorkerHealth> {
+        self.tx.subscribe()
+    }
+
+    /// Publish each loop's latest outcome. A failure increments the streak; a success that
+    /// leaves no failure standing resets it to 0. Published while holding the lock, so snapshots
+    /// are totally ordered.
+    fn record(&self, source: HealthSource, outcome: LoopOutcome) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.stopped {
+            return;
+        }
+        let failed = match outcome {
+            LoopOutcome::Succeeded => {
+                *state.slot_mut(source) = LoopState::Succeeded;
+                false
+            }
+            LoopOutcome::Failed(error) => {
+                *state.slot_mut(source) = LoopState::Failed(error);
+                true
+            }
+            LoopOutcome::Exited(error) => {
+                *state.slot_mut(source) = LoopState::Exited(error);
+                true
+            }
+        };
+        if failed {
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        } else if !state.has_standing_failure() {
+            state.consecutive_failures = 0;
+        }
+        state.recompute_error();
+        let next = state.health();
+        self.tx.send_if_modified(|published| {
+            let changed = *published != next;
+            *published = next;
+            changed
+        });
+    }
+
+    /// Latch `Stopped`; later loop records cannot overwrite it.
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.stopped {
+            return;
+        }
+        state.stopped = true;
+        let next = state.health();
+        self.tx.send_if_modified(|published| {
+            let changed = *published != next;
+            *published = next;
+            changed
+        });
+    }
+}
+
+/// Records `Exited(cause)` when a background loop's future drops unless disarmed first, so a
+/// panic or any unexpected return makes health `Degraded` immediately.
+struct LoopGuard {
+    health: Arc<HealthTracker>,
+    source: HealthSource,
+    disarmed: bool,
+}
+
+impl LoopGuard {
+    fn new(health: Arc<HealthTracker>, source: HealthSource) -> Self {
+        Self {
+            health,
+            source,
+            disarmed: false,
+        }
+    }
+
+    /// Disarm on clean cancellation; consuming the guard is fine, it drops disarmed.
+    fn disarm(mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for LoopGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.health.record(
+                self.source,
+                LoopOutcome::Exited(format!("{} loop exited unexpectedly", self.source.label())),
+            );
+        }
     }
 }
 
 /// Reap expired leases at once and every `reaper_interval`, on a connection of its own, so
-/// nothing else (retention, the registry) can hold a reap up. Publishes a constant-size snapshot
-/// synchronously after each pass: failures increment its cumulative count and set its error;
-/// success clears only the error. Every await races `cancel`.
+/// nothing else (retention, the registry) can hold a reap up. Records each pass in health; a
+/// failed pass increments the streak and sets the error, a success clears it. Every await races
+/// `cancel`.
 async fn reap_loop<P: SchedulerPool>(
     pool: P,
     config: Arc<Config>,
-    reaps: watch::Sender<ReapSnapshot>,
+    health: Arc<HealthTracker>,
     cancel: CancellationToken,
 ) {
+    let guard = LoopGuard::new(health.clone(), HealthSource::Reaper);
     let mut tick = tokio::time::interval(config.reaper_interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     while cancel.run_until_cancelled(tick.tick()).await.is_some() {
@@ -1112,9 +1227,10 @@ async fn reap_loop<P: SchedulerPool>(
             if let Err(error) = &pass {
                 tracing::warn!(%error, "reap failed");
             }
-            reaps.send_modify(|snapshot| snapshot.record(pass.map_err(|error| error.to_string())));
+            health.record(HealthSource::Reaper, outcome_of(pass));
         }
     }
+    guard.disarm();
 }
 
 /// Reap batches until one runs short.
@@ -1316,63 +1432,162 @@ pub(crate) fn retry_delay(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use super::ReapSnapshot;
-    use super::Reaped;
+    use super::HealthSource;
+    use super::HealthTracker;
+    use super::LoopGuard;
+    use super::LoopOutcome;
     use super::await_listening;
-    use super::report;
     use super::retry_delay;
     use crate::AttemptNo;
     use crate::HealthStatus;
     use crate::WorkerHealth;
 
-    fn failed(message: &str) -> Result<(), String> {
-        Err(message.to_owned())
+    fn tracker() -> (
+        Arc<HealthTracker>,
+        tokio::sync::watch::Receiver<WorkerHealth>,
+    ) {
+        let (tx, rx) = tokio::sync::watch::channel(WorkerHealth::default());
+        (Arc::new(HealthTracker::new(tx)), rx)
     }
 
-    fn publish(send: &tokio::sync::watch::Sender<ReapSnapshot>, pass: Result<(), String>) {
-        send.send_modify(|snapshot| snapshot.record(pass));
+    fn succeeded(health: &HealthTracker, source: HealthSource) {
+        health.record(source, LoopOutcome::Succeeded);
     }
 
-    /// Coalesced snapshots retain the cumulative failure count, not just the latest result.
+    fn failure(health: &HealthTracker, source: HealthSource, message: &str) {
+        health.record(source, LoopOutcome::Failed(message.to_owned()));
+    }
+
     #[test]
-    fn reap_snapshots_count_coalesced_failures_exactly_once() {
-        let (send, recv) = tokio::sync::watch::channel(ReapSnapshot::default());
-        let mut reaped = Reaped::new(recv);
-        publish(&send, failed("a"));
-        publish(&send, Ok(()));
-        publish(&send, failed("b"));
+    fn health_waits_for_every_input() {
+        let (health, rx) = tracker();
+        assert_eq!(rx.borrow().status, HealthStatus::Starting);
+        succeeded(&health, HealthSource::Claim);
+        assert_eq!(rx.borrow().status, HealthStatus::Starting);
+        succeeded(&health, HealthSource::Reaper);
+        #[cfg(feature = "cron")]
+        assert_eq!(rx.borrow().status, HealthStatus::Starting);
+        #[cfg(not(feature = "cron"))]
+        assert_eq!(rx.borrow().status, HealthStatus::Healthy);
+        succeeded(&health, HealthSource::Materializer);
+        assert_eq!(rx.borrow().status, HealthStatus::Healthy);
 
-        assert_eq!(send.borrow().failures, 2);
-        assert_eq!(reaped.drain(), 2);
-        assert_eq!(reaped.error.as_deref(), Some("b"));
-        assert_eq!(reaped.drain(), 0);
-        assert_eq!(reaped.error.as_deref(), Some("b"));
+        // Any input failing degrades health at once, even before the others report.
+        let (health, rx) = tracker();
+        failure(&health, HealthSource::Reaper, "reap");
+        assert_eq!(rx.borrow().status, HealthStatus::Degraded);
     }
 
-    /// A standing reap error outlives the claim error; only a successful reap clears both.
+    #[test]
+    fn two_materializer_failures_between_drains_count_two() {
+        let (health, rx) = tracker();
+        failure(&health, HealthSource::Materializer, "a");
+        failure(&health, HealthSource::Materializer, "b");
+        assert_eq!(rx.borrow().consecutive_failures, 2);
+        assert_eq!(rx.borrow().last_error.as_deref(), Some("b"));
+        succeeded(&health, HealthSource::Materializer);
+        assert_eq!(rx.borrow().consecutive_failures, 0);
+        assert_eq!(rx.borrow().last_error, None);
+    }
+
+    /// A recovery between two failures is a new streak: `Failed -> Succeeded -> Failed` counts 1.
+    #[test]
+    fn recovery_boundary_resets_the_streak() {
+        let (health, rx) = tracker();
+        succeeded(&health, HealthSource::Claim);
+        succeeded(&health, HealthSource::Reaper);
+        failure(&health, HealthSource::Reaper, "e1");
+        succeeded(&health, HealthSource::Reaper);
+        failure(&health, HealthSource::Reaper, "e2");
+        let current = rx.borrow().clone();
+        assert_eq!(current.status, HealthStatus::Degraded);
+        assert_eq!(current.consecutive_failures, 1);
+        assert_eq!(current.last_error.as_deref(), Some("e2"));
+    }
+
+    #[test]
+    fn overlapping_failures_keep_the_streak_until_all_recover() {
+        let (health, rx) = tracker();
+        succeeded(&health, HealthSource::Materializer);
+        failure(&health, HealthSource::Claim, "c1");
+        failure(&health, HealthSource::Reaper, "r1");
+        assert_eq!(rx.borrow().status, HealthStatus::Degraded);
+        assert_eq!(rx.borrow().consecutive_failures, 2);
+        assert_eq!(rx.borrow().last_error.as_deref(), Some("c1"));
+
+        // One recovers: still degraded, and the streak is not reset.
+        succeeded(&health, HealthSource::Reaper);
+        assert_eq!(rx.borrow().status, HealthStatus::Degraded);
+        assert_eq!(rx.borrow().consecutive_failures, 2);
+        assert_eq!(rx.borrow().last_error.as_deref(), Some("c1"));
+
+        succeeded(&health, HealthSource::Claim);
+        assert_eq!(rx.borrow().status, HealthStatus::Healthy);
+        assert_eq!(rx.borrow().consecutive_failures, 0);
+        assert_eq!(rx.borrow().last_error, None);
+    }
+
+    #[test]
+    fn an_armed_guard_drop_degrades_health() {
+        let (health, rx) = tracker();
+        succeeded(&health, HealthSource::Claim);
+        succeeded(&health, HealthSource::Reaper);
+        succeeded(&health, HealthSource::Materializer);
+        assert_eq!(rx.borrow().status, HealthStatus::Healthy);
+        {
+            let _guard = LoopGuard::new(health.clone(), HealthSource::Reaper);
+        }
+        assert_eq!(rx.borrow().status, HealthStatus::Degraded);
+        assert_eq!(rx.borrow().consecutive_failures, 1);
+        let error = rx.borrow().last_error.clone().unwrap_or_default();
+        assert!(error.contains("reaper"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn a_disarmed_guard_leaves_health_unchanged() {
+        let (health, rx) = tracker();
+        succeeded(&health, HealthSource::Claim);
+        succeeded(&health, HealthSource::Reaper);
+        succeeded(&health, HealthSource::Materializer);
+        LoopGuard::new(health.clone(), HealthSource::Materializer).disarm();
+        assert_eq!(rx.borrow().status, HealthStatus::Healthy);
+        assert_eq!(rx.borrow().consecutive_failures, 0);
+        assert_eq!(rx.borrow().last_error, None);
+    }
+
+    #[test]
+    fn a_late_guard_drop_keeps_stopped() {
+        let (health, rx) = tracker();
+        health.stop();
+        assert_eq!(rx.borrow().status, HealthStatus::Stopped);
+        drop(LoopGuard::new(health.clone(), HealthSource::Reaper));
+        assert_eq!(rx.borrow().status, HealthStatus::Stopped);
+    }
+
+    /// Health stays starting until the reap reports; a standing reap error outlives the claim
+    /// error, and only a successful reap clears both.
     #[test]
     fn clearing_claim_error_keeps_reap_health_degraded() {
-        let (send, recv) = tokio::sync::watch::channel(ReapSnapshot::default());
-        let mut reaped = Reaped::new(recv);
-        let (health, rx) = tokio::sync::watch::channel(WorkerHealth::default());
-        let mut failures = 0;
-        publish(&send, failed("reap"));
-        report(&health, &mut failures, Some("claim"), 1 + reaped.drain());
+        let (health, rx) = tracker();
+        succeeded(&health, HealthSource::Claim);
+        succeeded(&health, HealthSource::Materializer);
+        assert_eq!(rx.borrow().status, HealthStatus::Starting);
+
+        failure(&health, HealthSource::Reaper, "reap");
+        failure(&health, HealthSource::Claim, "claim");
         assert_eq!(rx.borrow().status, HealthStatus::Degraded);
         assert_eq!(rx.borrow().consecutive_failures, 2);
         assert_eq!(rx.borrow().last_error.as_deref(), Some("claim"));
 
-        let new_reaps = reaped.drain();
-        report(&health, &mut failures, reaped.error.as_deref(), new_reaps);
+        succeeded(&health, HealthSource::Claim);
         assert_eq!(rx.borrow().status, HealthStatus::Degraded);
         assert_eq!(rx.borrow().consecutive_failures, 2);
         assert_eq!(rx.borrow().last_error.as_deref(), Some("reap"));
 
-        publish(&send, Ok(()));
-        let new_reaps = reaped.drain();
-        report(&health, &mut failures, reaped.error.as_deref(), new_reaps);
+        succeeded(&health, HealthSource::Reaper);
         assert_eq!(rx.borrow().status, HealthStatus::Healthy);
         assert_eq!(rx.borrow().consecutive_failures, 0);
         assert_eq!(rx.borrow().last_error, None);

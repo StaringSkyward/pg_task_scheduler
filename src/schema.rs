@@ -26,10 +26,19 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    scheduler_job_rejections (job_id) {
+        job_id -> diesel::sql_types::Uuid,
+        diagnostic -> diesel::sql_types::Text,
+    }
+}
+
 diesel::joinable!(scheduler_job_pauses -> scheduler_jobs (job_id));
 diesel::joinable!(scheduler_job_cursors -> scheduler_jobs (job_id));
+diesel::joinable!(scheduler_job_rejections -> scheduler_jobs (job_id));
 diesel::allow_tables_to_appear_in_same_query!(
     scheduler_jobs,
     scheduler_job_pauses,
-    scheduler_job_cursors
+    scheduler_job_cursors,
+    scheduler_job_rejections
 );

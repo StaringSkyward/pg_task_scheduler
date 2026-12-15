@@ -49,7 +49,7 @@ async fn enqueue_now<T: Task<Args = serde_json::Value>>(db: &TestDb) -> TaskId {
     )
     .await
     .unwrap()
-    .id
+    .id()
 }
 
 fn ms(n: u64) -> Duration {

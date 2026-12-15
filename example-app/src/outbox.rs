@@ -3,64 +3,52 @@
 use std::time::Duration;
 
 use diesel::QueryableByName;
-use diesel::deserialize::FromSql;
-use diesel::deserialize::{self};
-use diesel::pg::Pg;
-use diesel::pg::PgValue;
 use diesel::sql_query;
 use diesel::sql_types::Array;
 use diesel::sql_types::BigInt;
-use diesel::sql_types::Jsonb;
 use diesel::sql_types::Text;
 use diesel_async::AsyncConnection;
 use diesel_async::RunQueryDsl;
+use diesel_async::SimpleAsyncConnection;
+use pg_task_scheduler::CommandKey;
 use tokio_util::sync::CancellationToken;
 
 use crate::Pool;
 use crate::tasks::OrderPlaced;
 
-const POLL: &str = "SELECT o.id, o.command_key, o.topic, o.payload FROM queue_outbox_pending p JOIN queue_outbox o ON o.id = p.outbox_id WHERE o.topic = 'orders' ORDER BY p.outbox_id LIMIT $1 FOR UPDATE OF p SKIP LOCKED";
+const POLL: &str = "SELECT o.id, o.command_key, t.topic, p.payload::text AS payload FROM queue_outbox_pending q JOIN queue_outbox o ON o.id = q.outbox_id JOIN queue_outbox_topics t ON t.outbox_id = o.id AND t.topic = 'orders' JOIN queue_outbox_payloads p ON p.outbox_id = o.id ORDER BY q.outbox_id LIMIT $1 FOR UPDATE OF q SKIP LOCKED";
 const PUBLISH: &str = "DELETE FROM queue_outbox_pending WHERE outbox_id = ANY($1)";
+const REJECT: &str =
+    "INSERT INTO outbox_rejected (outbox_id, error) SELECT * FROM unnest($1::bigint[], $2::text[])";
+const BATCH_TIMEOUTS: &str = "SET LOCAL statement_timeout = '5s'; SET LOCAL lock_timeout = '5s'; SET LOCAL idle_in_transaction_session_timeout = '5s'";
 
-// Raw text lets `split` reject one JSON value serde_json cannot represent without hiding the rest.
-struct JsonPayload(String);
-
-fn decode_jsonb(bytes: &[u8]) -> deserialize::Result<String> {
-    let (version, json) = bytes
-        .split_first()
-        .ok_or("Received an empty response from the server")?;
-    if *version != 1 {
-        return Err("Unsupported JSONB encoding version".into());
-    }
-    Ok(std::str::from_utf8(json)?.to_owned())
-}
-
-impl FromSql<Jsonb, Pg> for JsonPayload {
-    fn from_sql(value: PgValue<'_>) -> deserialize::Result<Self> {
-        decode_jsonb(value.as_bytes()).map(Self)
-    }
-}
-
+// The payload as text, so `parse` rejects one JSON value serde_json cannot represent
+// without failing the whole batch.
 #[derive(QueryableByName)]
 struct Pending {
     #[diesel(sql_type = BigInt)]
     id: i64,
     #[diesel(sql_type = Text)]
     command_key: String,
-    #[diesel(sql_type = Jsonb)]
-    payload: JsonPayload,
+    #[diesel(sql_type = Text)]
+    payload: String,
 }
 
 /// Every 2 s, in one transaction: lock pending messages, deliver them, then delete their
 /// pending rows. A rejection is recorded and its pending row deleted in the same transaction.
 ///
 /// A real relay publishes to its broker inside this step, BEFORE deleting the
-/// rows, so a crash re-delivers: delivery is at-least-once and consumers
-/// deduplicate by `command_key`. Here "delivery" is a log line.
+/// rows, so a crash re-delivers: delivery is at-least-once and receivers
+/// deduplicate by `command_key`. That broker call runs while the rows are locked, so
+/// it needs its own deadline. Here "delivery" is a log line.
+///
+/// Cancellation is checked between batches and wins over a ready tick, so a stop waits
+/// for at most the batch in flight. Every step of a batch is bounded by 5 s.
 pub async fn relay(pool: Pool, cancel: CancellationToken) {
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return,
             _ = tick.tick() => {}
         }
@@ -71,33 +59,37 @@ pub async fn relay(pool: Pool, cancel: CancellationToken) {
 }
 
 async fn deliver_pending(pool: &Pool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut conn = pool.get().await?;
+    let mut conn = tokio::time::timeout(Duration::from_secs(5), pool.get())
+        .await
+        .map_err(|_| "pool acquire timed out after 5 s")??;
     conn.transaction::<(), diesel::result::Error, _>(async |conn| {
+        conn.batch_execute(BATCH_TIMEOUTS).await?;
         let rows = sql_query(POLL)
             .bind::<BigInt, _>(100_i64)
             .load::<Pending>(conn)
             .await?;
-        let keys: std::collections::HashMap<i64, String> =
-            rows.iter().map(|r| (r.id, r.command_key.clone())).collect();
-        let (decoded, rejected) = split(rows.into_iter().map(|r| (r.id, r.payload.0)).collect());
-        let mut ids = Vec::new();
-        for (id, order) in decoded {
-            tracing::info!(
-                "delivered order-placed for order {} (command_key {})",
-                order.order_id,
-                keys.get(&id).map_or("", String::as_str)
-            );
-            ids.push(id);
+        let mut ids = Vec::with_capacity(rows.len());
+        let (mut rejected, mut errors) = (Vec::new(), Vec::new());
+        for row in &rows {
+            match parse(row) {
+                Ok((key, order)) => tracing::info!(
+                    "delivered order-placed for order {} (command_key {})",
+                    order.order_id,
+                    key.as_str()
+                ),
+                Err(error) => {
+                    tracing::warn!("outbox row {} rejected: {error}", row.id);
+                    rejected.push(row.id);
+                    errors.push(error);
+                }
+            }
+            ids.push(row.id);
         }
-        for (id, error) in rejected {
-            tracing::warn!("outbox row {id} rejected: {error}");
-            sql_query("INSERT INTO outbox_rejected (outbox_id, error) VALUES ($1, $2)")
-                .bind::<BigInt, _>(id)
-                .bind::<Text, _>(error)
-                .execute(conn)
-                .await?;
-            ids.push(id);
-        }
+        sql_query(REJECT)
+            .bind::<Array<BigInt>, _>(rejected)
+            .bind::<Array<Text>, _>(errors)
+            .execute(conn)
+            .await?;
         sql_query(PUBLISH)
             .bind::<Array<BigInt>, _>(ids)
             .execute(conn)
@@ -108,24 +100,15 @@ async fn deliver_pending(pool: &Pool) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-/// Separates the rows that decode as `OrderPlaced` from those that do not,
-/// with the error text. One bad row never hides a good one.
-type Split = (Vec<(i64, OrderPlaced)>, Vec<(i64, String)>);
-
-fn split(rows: Vec<(i64, String)>) -> Split {
-    let mut decoded = Vec::new();
-    let mut rejected = Vec::new();
-    for (id, text) in rows {
-        match serde_json::from_str::<OrderPlaced>(&text) {
-            Ok(order) => decoded.push((id, order)),
-            Err(e) => rejected.push((id, e.to_string())),
-        }
-    }
-    (decoded, rejected)
+/// One row's command key and order, or the error text `outbox_rejected` records.
+fn parse(row: &Pending) -> Result<(CommandKey, OrderPlaced), String> {
+    let key = CommandKey::try_from(row.command_key.as_str()).map_err(|e| e.to_string())?;
+    let order = serde_json::from_str(&row.payload).map_err(|e| e.to_string())?;
+    Ok((key, order))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use diesel_async::AsyncConnection;
@@ -139,23 +122,19 @@ mod tests {
 
     use super::POLL;
     use super::PUBLISH;
-    use super::decode_jsonb;
+    use super::Pending;
+    use super::parse;
     use super::relay;
-    use super::split;
     use crate::Pool;
     use crate::panel;
 
     const GOOD: &str = r#"{"order_id": 7, "amount_cents": 5}"#;
 
-    fn payload(text: &str) -> String {
-        text.to_owned()
-    }
-
     #[test]
     fn relay_uses_the_pending_relation_contract() {
         assert_eq!(
             POLL,
-            "SELECT o.id, o.command_key, o.topic, o.payload FROM queue_outbox_pending p JOIN queue_outbox o ON o.id = p.outbox_id WHERE o.topic = 'orders' ORDER BY p.outbox_id LIMIT $1 FOR UPDATE OF p SKIP LOCKED"
+            "SELECT o.id, o.command_key, t.topic, p.payload::text AS payload FROM queue_outbox_pending q JOIN queue_outbox o ON o.id = q.outbox_id JOIN queue_outbox_topics t ON t.outbox_id = o.id AND t.topic = 'orders' JOIN queue_outbox_payloads p ON p.outbox_id = o.id ORDER BY q.outbox_id LIMIT $1 FOR UPDATE OF q SKIP LOCKED"
         );
         assert_eq!(
             PUBLISH,
@@ -163,40 +142,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn jsonb_payload_keeps_an_out_of_range_number_as_text() {
-        let text = decode_jsonb(b"\x01{\"order_id\":1e400,\"amount_cents\":5}").unwrap();
-        assert_eq!(text, r#"{"order_id":1e400,"amount_cents":5}"#);
+    fn pending(command_key: &str, payload: &str) -> Pending {
+        Pending {
+            id: 1,
+            command_key: command_key.to_owned(),
+            payload: payload.to_owned(),
+        }
     }
 
     #[test]
-    fn a_bad_row_does_not_hide_a_good_one() {
-        let (ok, bad) = split(vec![(1, payload(r#"{"x":1}"#)), (2, payload(GOOD))]);
-        assert_eq!(ok.len(), 1);
-        assert_eq!((ok[0].0, ok[0].1.order_id), (2, 7));
-        assert_eq!(bad.len(), 1);
-        assert_eq!(bad[0].0, 1);
-        assert!(!bad[0].1.is_empty());
+    fn parse_rejects_a_bad_payload_or_command_key() {
+        let (key, order) = parse(&pending("k", GOOD)).unwrap();
+        assert_eq!((key.as_str(), order.order_id.get()), ("k", 7));
+        assert!(
+            parse(&pending("k", r#"{"x":1}"#))
+                .err()
+                .is_some_and(|e| !e.is_empty())
+        );
+        assert!(parse(&pending("k", r#"{"order_id": 1e400, "amount_cents": 5}"#)).is_err());
+        assert!(parse(&pending("", GOOD)).is_err());
     }
 
-    #[test]
-    fn an_out_of_range_number_is_rejected_per_row() {
-        let (ok, bad) = split(vec![
-            (1, payload(r#"{"order_id": 1e400, "amount_cents": 5}"#)),
-            (2, payload(GOOD)),
-        ]);
-        assert_eq!(ok.len(), 1);
-        assert_eq!(bad.len(), 1);
-        assert_eq!(bad[0].0, 1);
-    }
-
-    struct TestDb {
-        pool: Pool,
+    pub(crate) struct TestDb {
+        pub(crate) pool: Pool,
         schema: String,
     }
 
     impl TestDb {
-        async fn new() -> Self {
+        pub(crate) async fn new() -> Self {
             let url = database_url();
             let schema = format!("pgts_test_{}", Uuid::new_v4().simple());
             let mut admin = AsyncPgConnection::establish(&url).await.expect("connect");
@@ -237,7 +210,7 @@ mod tests {
             conn.batch_execute(sql).await.expect("install schema");
         }
 
-        async fn scalar(&self, sql: &str) -> i64 {
+        pub(crate) async fn scalar(&self, sql: &str) -> i64 {
             let mut conn = self.pool.get().await.expect("connection");
             diesel::sql_query(sql)
                 .get_result::<CountRow>(&mut conn)
@@ -246,7 +219,7 @@ mod tests {
                 .n
         }
 
-        async fn cleanup(&self) {
+        pub(crate) async fn cleanup(&self) {
             self.pool.close();
             let mut admin = AsyncPgConnection::establish(&database_url())
                 .await
@@ -269,18 +242,29 @@ mod tests {
             .expect("DATABASE_URL must be set to run example-app database tests")
     }
 
+    /// Insert pending outbox commands from `(task_id, command_key, topic, payload)` value rows.
+    pub(crate) fn insert_commands(values: &str) -> String {
+        format!(
+            "WITH v (task_id, command_key, topic, payload) AS (VALUES {values}), \
+             inserted AS (\
+                 INSERT INTO queue_outbox (task_id, command_key) \
+                 SELECT task_id, command_key FROM v RETURNING id, command_key\
+             ), topics AS (\
+                 INSERT INTO queue_outbox_topics (outbox_id, topic) \
+                 SELECT i.id, v.topic FROM inserted i JOIN v USING (command_key)\
+             ), payloads AS (\
+                 INSERT INTO queue_outbox_payloads (outbox_id, payload) \
+                 SELECT i.id, v.payload FROM inserted i JOIN v USING (command_key)\
+             ) INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM inserted"
+        )
+    }
+
     async fn insert_batch(db: &TestDb) {
         let mut conn = db.pool.get().await.unwrap();
-        diesel::sql_query(
-            "WITH inserted AS (\
-                 INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload) VALUES \
-                     ('good-task', 'order-placed', 'good-command', 'orders', \
-                      '{\"order_id\":7,\"amount_cents\":5}'::jsonb), \
-                     ('bad-task', 'order-placed', 'bad-command', 'orders', \
-                      '{\"order_id\":1e400,\"amount_cents\":5}'::jsonb) \
-                 RETURNING id\
-             ) INSERT INTO queue_outbox_pending SELECT id FROM inserted",
-        )
+        diesel::sql_query(insert_commands(
+            "(1, 'good-command', 'orders', '{\"order_id\":7,\"amount_cents\":5}'::jsonb), \
+                 (2, 'bad-command', 'orders', '{\"order_id\":1e400,\"amount_cents\":5}'::jsonb)",
+        ))
         .execute(&mut conn)
         .await
         .unwrap();
@@ -288,16 +272,10 @@ mod tests {
 
     async fn insert_topic_batch(db: &TestDb) {
         let mut conn = db.pool.get().await.unwrap();
-        diesel::sql_query(
-            "WITH inserted AS (\
-                 INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload) VALUES \
-                     ('orders-task', 'order-placed', 'orders-command', 'orders', \
-                      '{\"order_id\":7,\"amount_cents\":5}'::jsonb), \
-                     ('billing-task', 'billing-invoice', 'billing-command', 'billing', \
-                      '{\"invoice\":1}'::jsonb) \
-                 RETURNING id\
-             ) INSERT INTO queue_outbox_pending SELECT id FROM inserted",
-        )
+        diesel::sql_query(insert_commands(
+            "(1, 'orders-command', 'orders', '{\"order_id\":7,\"amount_cents\":5}'::jsonb), \
+                 (2, 'billing-command', 'billing', '{\"invoice\":1}'::jsonb)",
+        ))
         .execute(&mut conn)
         .await
         .unwrap();
@@ -317,7 +295,7 @@ mod tests {
             .expect("relay panicked");
     }
 
-    async fn wait_for_count(db: &TestDb, query: &'static str, expected: i64) {
+    pub(crate) async fn wait_for_count(db: &TestDb, query: &'static str, expected: i64) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if db.scalar(query).await == expected {
@@ -333,7 +311,11 @@ mod tests {
     /// States are `(published, rejected, pending)`, matching the panel's definitions.
     async fn panel_states(db: &TestDb) -> ((bool, bool, bool), (bool, bool, bool)) {
         fn state(row: &panel::OutboxRow) -> (bool, bool, bool) {
-            (row.published, row.rejected, !row.published && !row.rejected)
+            (
+                row.delivery == panel::Delivery::Published,
+                row.delivery == panel::Delivery::Rejected,
+                row.delivery == panel::Delivery::Pending,
+            )
         }
 
         let mut conn = db.pool.get().await.unwrap();
@@ -341,7 +323,7 @@ mod tests {
         let valid = panel
             .outbox
             .iter()
-            .find(|row| row.order_id == Some(7))
+            .find(|row| row.order_id.map(|id| id.get()) == Some(7))
             .unwrap();
         let invalid = panel
             .outbox
@@ -487,6 +469,79 @@ mod tests {
             db.scalar(
                 "SELECT count(*) AS n FROM outbox_rejected r JOIN queue_outbox o ON o.id = r.outbox_id \
                  WHERE o.command_key = 'billing-command'",
+            )
+            .await,
+            0
+        );
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_over_a_ready_tick() {
+        let db = TestDb::new().await;
+        for i in 1..=20_i64 {
+            let mut conn = db.pool.get().await.unwrap();
+            diesel::sql_query(insert_commands(&format!(
+                "({i}, 'command-{i}', 'orders', '{GOOD}'::jsonb)"
+            )))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            drop(conn);
+            // A fresh interval's first tick is never ready on its first poll, so poll once to
+            // arm it, and let a later timer fire, which fires the tick before it. Then both
+            // the tick and the cancellation are ready.
+            let cancel = CancellationToken::new();
+            let mut run = std::pin::pin!(relay(db.pool.clone(), cancel.clone()));
+            std::future::poll_fn(|cx| {
+                assert!(run.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancel.cancel();
+            run.await;
+            assert_eq!(
+                db.scalar("SELECT count(*) AS n FROM queue_outbox_pending")
+                    .await,
+                i,
+                "run {i} started a batch after cancellation"
+            );
+        }
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn several_rejections_in_one_batch_are_all_recorded() {
+        let db = TestDb::new().await;
+        let mut conn = db.pool.get().await.unwrap();
+        diesel::sql_query(insert_commands(
+            "(1, 'bad-1', 'orders', '{\"x\":1}'::jsonb), \
+             (2, 'bad-2', 'orders', '{\"order_id\":1e400,\"amount_cents\":5}'::jsonb), \
+             (3, 'bad-3', 'orders', '{\"order_id\":7,\"amount_cents\":0}'::jsonb), \
+             (4, 'good', 'orders', '{\"order_id\":7,\"amount_cents\":5}'::jsonb)",
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        drop(conn);
+
+        let (cancel, task) = start_relay(&db);
+        wait_for_count(&db, "SELECT count(*) AS n FROM queue_outbox_pending", 0).await;
+        stop_relay(cancel, task).await;
+
+        assert_eq!(
+            db.scalar(
+                "SELECT count(*) AS n FROM outbox_rejected r JOIN queue_outbox o ON o.id = r.outbox_id \
+                 WHERE o.command_key LIKE 'bad-%'",
+            )
+            .await,
+            3
+        );
+        assert_eq!(
+            db.scalar(
+                "SELECT count(*) AS n FROM outbox_rejected r JOIN queue_outbox o ON o.id = r.outbox_id \
+                 WHERE o.command_key = 'good'",
             )
             .await,
             0

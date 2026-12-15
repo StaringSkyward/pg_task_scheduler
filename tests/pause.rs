@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use common::TestDb;
 use diesel_async::AsyncConnection;
+use diesel_async::RunQueryDsl;
 use pg_task_scheduler::EnqueueOptions;
 use pg_task_scheduler::QueueName;
 use pg_task_scheduler::Scheduler;
@@ -55,16 +56,21 @@ async fn claim(db: &TestDb, queue: &str) -> Vec<pg_task_scheduler::ClaimedTask> 
 
 async fn pause(db: &TestDb, queue: &str) -> bool {
     let mut conn = db.pool.get().await.unwrap();
-    store::pause_queue(&mut conn, &q(queue), "op", "why")
+    store::pause_queue(&mut conn, &q(queue), &common::op(), &common::why())
         .await
         .unwrap()
 }
 
 async fn resume(db: &TestDb, queue: &str) -> bool {
     let mut conn = db.pool.get().await.unwrap();
-    store::resume_queue(&mut conn, &q(queue), "op", "done")
-        .await
-        .unwrap()
+    store::resume_queue(
+        &mut conn,
+        &q(queue),
+        &"op".try_into().unwrap(),
+        &"done".try_into().unwrap(),
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -131,12 +137,18 @@ async fn next_due_in_ignores_paused_queues() {
 }
 
 #[tokio::test]
-async fn a_blank_reason_is_a_check_violation() {
+async fn a_blank_reason_is_rejected_by_the_type_and_the_check() {
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
-    let e = store::pause_queue(&mut conn, &q("bulk"), "op", "  ")
-        .await
-        .unwrap_err();
+    // The typed API rejects a blank reason up front; the CHECK still guards raw SQL.
+    assert!(pg_task_scheduler::ActionReason::try_from("  ").is_err());
+    let e = diesel::sql_query(
+        "INSERT INTO queue_admin_actions (action, queue, operator, reason) \
+         VALUES ('pause', 'bulk', 'op', '  ')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap_err();
     assert!(
         format!("{e:?}").contains("queue_admin_actions_text_present"),
         "{e:?}"
@@ -206,9 +218,14 @@ async fn a_concurrent_second_pause_writes_no_audit_row() {
     let mut a = db.pool.get().await.unwrap();
     let first = tokio::spawn(async move {
         a.transaction::<_, diesel::result::Error, _>(async |c| {
-            let paused = store::pause_queue(c, &q("bulk"), "a", "first")
-                .await
-                .unwrap();
+            let paused = store::pause_queue(
+                c,
+                &q("bulk"),
+                &"a".try_into().unwrap(),
+                &"first".try_into().unwrap(),
+            )
+            .await
+            .unwrap();
             paused_tx.send(paused).unwrap();
             release_rx.await.unwrap();
             Ok(())
@@ -219,8 +236,15 @@ async fn a_concurrent_second_pause_writes_no_audit_row() {
     assert!(paused_rx.await.unwrap());
     let mut b = db.pool.get().await.unwrap();
     let pid = common::backend_pid(&mut b).await;
-    let second =
-        tokio::spawn(async move { store::pause_queue(&mut b, &q("bulk"), "b", "second").await });
+    let second = tokio::spawn(async move {
+        store::pause_queue(
+            &mut b,
+            &q("bulk"),
+            &"b".try_into().unwrap(),
+            &"second".try_into().unwrap(),
+        )
+        .await
+    });
     db.wait_until_lock_blocked(pid).await;
     release_tx.send(()).unwrap();
     first.await.unwrap();
@@ -266,9 +290,29 @@ async fn a_failed_wakeup_leaves_the_queue_paused() {
     let db = TestDb::new().await;
     assert!(pause(&db, "default").await);
     let mut conn = db.conn_with_failing_notify().await;
-    let r = store::resume_queue(&mut conn, &q("default"), "op", "done").await;
+    let r = store::resume_queue(
+        &mut conn,
+        &q("default"),
+        &"op".try_into().unwrap(),
+        &"done".try_into().unwrap(),
+    )
+    .await;
     assert!(r.is_err(), "{r:?}");
     let mut conn = db.pool.get().await.unwrap();
     assert_eq!(store::paused_queues(&mut conn).await.unwrap().len(), 1);
+    db.cleanup().await;
+}
+
+/// A top-level pause and resume each bound their transaction by the core's 30 s action timeout.
+#[tokio::test]
+async fn pause_and_resume_queue_bound_their_transactions() {
+    let db = TestDb::new().await;
+    db.capture_settings("queue_pauses", "INSERT").await;
+    assert!(pause(&db, "bulk").await);
+    db.assert_captured_settings("30s", "30s", "30s").await;
+
+    db.capture_settings("queue_pauses", "DELETE").await;
+    assert!(resume(&db, "bulk").await);
+    db.assert_captured_settings("30s", "30s", "30s").await;
     db.cleanup().await;
 }

@@ -16,7 +16,7 @@ CREATE TABLE scheduler_jobs (
 );
 
 -- A job's cursor: the next occurrence to materialize. Every write to it happens under its job's
--- row lock (FOR UPDATE on scheduler_jobs), so the lock order is job, cursor, pause.
+-- row lock (FOR UPDATE on scheduler_jobs), so the lock order is job, cursor, pause, rejection.
 CREATE TABLE scheduler_job_cursors (
     job_id      UUID PRIMARY KEY REFERENCES scheduler_jobs (id) ON DELETE CASCADE,
     next_run_at queue_timestamptz NOT NULL
@@ -32,4 +32,11 @@ CREATE INDEX scheduler_job_cursors_due_idx ON scheduler_job_cursors (next_run_at
 CREATE TABLE scheduler_job_pauses (
     job_id    UUID PRIMARY KEY REFERENCES scheduler_jobs (id) ON DELETE CASCADE,
     paused_at queue_timestamptz NOT NULL DEFAULT statement_timestamp()
+);
+
+-- A row rejects its job: the materializer skips it until its definition is rewritten.
+CREATE TABLE scheduler_job_rejections (
+    job_id     UUID PRIMARY KEY REFERENCES scheduler_jobs (id) ON DELETE CASCADE,
+    diagnostic TEXT NOT NULL
+               CONSTRAINT scheduler_job_rejections_diagnostic_present CHECK (queue_is_nonblank(diagnostic))
 );

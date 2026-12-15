@@ -15,6 +15,8 @@ use axum::routing::get;
 use chrono::DateTime;
 use chrono::Utc;
 use pg_task_scheduler::SchedulerPool;
+use pg_task_scheduler::store::AdminAction;
+use pg_task_scheduler::store::AdminActionTarget;
 use pg_task_scheduler::store::Count;
 use pg_task_scheduler::store::ErrorFilter;
 use pg_task_scheduler::store::FailureGroup;
@@ -25,6 +27,7 @@ use pg_task_scheduler::store::{self};
 
 use crate::AppState;
 use crate::db;
+use crate::health::QueueReason;
 use crate::health::QueueStatus;
 use crate::health::fmt_duration;
 use crate::health::verdict;
@@ -62,7 +65,7 @@ struct Row {
     link: String,
     status: &'static str,
     paused: bool,
-    reason: String,
+    reason: QueueReason,
     workers: usize,
     slots: String,
     queued: String,
@@ -94,7 +97,7 @@ struct ActionRow {
 struct OverviewPage {
     base: String,
     refresh: u64,
-    /// Queues that need attention now (stalled with no live worker, or paused).
+    /// Queues that need attention now (stalled with no serving worker, or paused).
     alert: Vec<(String, &'static str)>,
     alert_key: String,
     live: usize,
@@ -209,13 +212,14 @@ fn empty_queue(name: &pg_task_scheduler::QueueName) -> QueueOverview {
 
 fn build(o: &Overview, config: &crate::AdminConfig) -> OverviewPage {
     let now = o.generated_at;
-    let live: Vec<&WorkerView> = o.workers.iter().filter(|w| !w.lost).collect();
-    // One row per queue with queued or running tasks, a live worker, or a pause.
+    let live = o.workers.iter().filter(|w| !w.lost).count();
+    let serving: Vec<&WorkerView> = o.workers.iter().filter(|w| w.serves()).collect();
+    // One row per queue with queued or running tasks, a serving worker, or a pause.
     let mut queues: BTreeMap<&str, QueueOverview> = BTreeMap::new();
     for q in &o.queues {
         queues.insert(q.queue.as_str(), q.clone());
     }
-    for wq in live.iter().flat_map(|w| &w.queues) {
+    for wq in serving.iter().flat_map(|w| &w.queues) {
         queues
             .entry(wq.name.as_str())
             .or_insert_with(|| empty_queue(&wq.name));
@@ -229,7 +233,7 @@ fn build(o: &Overview, config: &crate::AdminConfig) -> OverviewPage {
     let mut rows = Vec::new();
     let mut alert = Vec::new();
     for (name, q) in &queues {
-        let serving: Vec<&WorkerView> = live
+        let serving: Vec<&WorkerView> = serving
             .iter()
             .copied()
             .filter(|w| w.queues.iter().any(|wq| wq.name.as_str() == *name))
@@ -249,14 +253,15 @@ fn build(o: &Overview, config: &crate::AdminConfig) -> OverviewPage {
             now,
         );
         if v.status == QueueStatus::Paused
-            || (v.status == QueueStatus::Stalled && v.reason == "no live worker")
+            || (v.status == QueueStatus::Stalled && v.reason == QueueReason::NoServingWorker)
         {
             alert.push((name.to_string(), v.status.label()));
         }
-        let slots: i64 = serving
+        // `i128` because a worker's limit is `i64` and several serving workers may sum past it.
+        let slots: i128 = serving
             .iter()
             .flat_map(|w| w.queues.iter().filter(|wq| wq.name.as_str() == *name))
-            .map(|wq| wq.limit)
+            .map(|wq| i128::from(wq.limit))
             .sum();
         rows.push(Row {
             link: format!(
@@ -295,8 +300,8 @@ fn build(o: &Overview, config: &crate::AdminConfig) -> OverviewPage {
         refresh: config.refresh_seconds,
         alert,
         alert_key,
-        live: live.len(),
-        lost: o.workers.len() - live.len(),
+        live,
+        lost: o.workers.len() - live,
         last_seen: o
             .workers
             .iter()
@@ -326,11 +331,21 @@ fn build(o: &Overview, config: &crate::AdminConfig) -> OverviewPage {
             .map(|a| ActionRow {
                 at: a.at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
                 operator: a.operator.clone(),
-                action: a.kind().as_str().to_owned(),
+                action: action_label(a),
                 affected: count(a.affected),
                 reason: a.reason.clone(),
             })
             .collect(),
+    }
+}
+
+/// The action, naming the schedule for a schedule action: `pause schedule nightly`.
+fn action_label(a: &AdminAction) -> String {
+    match &a.target {
+        AdminActionTarget::Schedule { name, .. } => {
+            format!("{} schedule {}", a.kind().as_str(), name.as_str())
+        }
+        _ => a.kind().as_str().to_owned(),
     }
 }
 
@@ -460,5 +475,49 @@ mod tests {
             "Done (last 7m)"
         );
         assert_eq!(windowed_header("Done", w, w), "Done (1h)");
+    }
+
+    /// Two workers each with `limit = i64::MAX` must sum in `i128` without overflowing: the
+    /// slots column shows the exact total `2 * i64::MAX`.
+    #[test]
+    fn slots_column_sums_two_i64_max_limits_without_overflow() {
+        use pg_task_scheduler::QueueName;
+        use pg_task_scheduler::WorkerId;
+        use pg_task_scheduler::store::WorkerQueueView;
+        use pg_task_scheduler::store::WorkerStatus;
+
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let worker = WorkerView {
+            worker_id: WorkerId::try_from("w").unwrap(),
+            label: None,
+            started_at: now,
+            last_seen_at: now,
+            status: WorkerStatus::Healthy,
+            last_error: None,
+            queues: vec![WorkerQueueView {
+                name: QueueName::try_from("q").unwrap(),
+                limit: i64::MAX,
+                in_use: 0,
+                paused: false,
+                last_finished_at: Some(now),
+            }],
+            task_names: vec![],
+            lost: false,
+        };
+        let o = Overview {
+            generated_at: now,
+            window: Duration::ZERO,
+            done_covered: Duration::ZERO,
+            dead_covered: Duration::ZERO,
+            attempts_covered: Duration::ZERO,
+            queues: vec![],
+            workers: vec![worker.clone(), worker],
+            paused: vec![],
+            failure_groups: vec![],
+            no_handler: vec![],
+            recent_actions: vec![],
+        };
+        let page = build(&o, &crate::AdminConfig::default());
+        assert_eq!(page.rows[0].slots, "0 / 18446744073709551614");
     }
 }

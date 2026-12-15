@@ -28,9 +28,23 @@ use uuid::Uuid;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// A cron whose next slot (1 January) never arrives mid-test. A frequent one is due again when a
+/// test straddles its slot, and the materializer then rightly inserts that occurrence too.
+pub const YEARLY: &str = "0 0 1 1 *";
+
 /// A checked lease for store calls; panics on an out-of-range test value.
 pub fn lease(d: std::time::Duration) -> pg_task_scheduler::LeaseDuration {
     pg_task_scheduler::LeaseDuration::try_from(d).unwrap()
+}
+
+/// A valid audit operator for store calls.
+pub fn op() -> pg_task_scheduler::OperatorName {
+    pg_task_scheduler::OperatorName::try_from("op").unwrap()
+}
+
+/// A valid audit reason for store calls.
+pub fn why() -> pg_task_scheduler::ActionReason {
+    pg_task_scheduler::ActionReason::try_from("why").unwrap()
 }
 
 /// Add the required empty payload row to one task insert without a `RETURNING` clause.
@@ -38,6 +52,21 @@ pub fn with_payloads(insert: &str) -> String {
     format!(
         "WITH t AS ({insert} RETURNING id) \
          INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{{}}'::jsonb FROM t"
+    )
+}
+
+/// Add the required topic `'t'` and payload `'{}'` rows, and the pending rows when `pending`,
+/// to one outbox insert without a `RETURNING` clause.
+pub fn with_outbox(insert: &str, pending: bool) -> String {
+    let pend = if pending {
+        ", q AS (INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM o)"
+    } else {
+        ""
+    };
+    format!(
+        "WITH o AS ({insert} RETURNING id), \
+         t AS (INSERT INTO queue_outbox_topics (outbox_id, topic) SELECT id, 't' FROM o){pend} \
+         INSERT INTO queue_outbox_payloads (outbox_id, payload) SELECT id, '{{}}'::jsonb FROM o"
     )
 }
 
@@ -190,38 +219,41 @@ impl TestDb {
         conn
     }
 
-    /// Install a trigger that records each `queue_tasks` update's transaction-local timeout
-    /// settings in `replay_settings`, so a test can prove the transaction bounds were installed.
-    pub async fn capture_replay_settings(&self) {
+    /// Install a trigger that records the transaction-local timeout settings of each `event`
+    /// (`INSERT`, `UPDATE` or `DELETE`) row on `table` in `captured_settings`, so a test can
+    /// prove the transaction bounds were installed. Each call empties the record and replaces
+    /// the trigger an earlier call put on `table`.
+    pub async fn capture_settings(&self, table: &str, event: &str) {
         let mut conn = self.pool.get().await.unwrap();
-        conn.batch_execute(
-            "CREATE TABLE IF NOT EXISTS replay_settings (
+        conn.batch_execute(&format!(
+            "CREATE TABLE IF NOT EXISTS captured_settings (
                  lock_timeout interval NOT NULL,
                  statement_timeout interval NOT NULL,
                  idle interval NOT NULL
              );
-             CREATE OR REPLACE FUNCTION capture_replay_settings() RETURNS trigger
+             TRUNCATE captured_settings;
+             CREATE OR REPLACE FUNCTION capture_settings() RETURNS trigger
              LANGUAGE plpgsql AS $$
              BEGIN
-                 INSERT INTO replay_settings VALUES (
+                 INSERT INTO captured_settings VALUES (
                      current_setting('lock_timeout')::interval,
                      current_setting('statement_timeout')::interval,
                      current_setting('idle_in_transaction_session_timeout')::interval);
-                 RETURN NEW;
+                 RETURN COALESCE(NEW, OLD);
              END $$;
-             DROP TRIGGER IF EXISTS capture_replay_settings ON queue_tasks;
-             CREATE TRIGGER capture_replay_settings BEFORE UPDATE ON queue_tasks
-             FOR EACH ROW EXECUTE FUNCTION capture_replay_settings()",
-        )
+             DROP TRIGGER IF EXISTS capture_settings ON {table};
+             CREATE TRIGGER capture_settings BEFORE {event} ON {table}
+             FOR EACH ROW EXECUTE FUNCTION capture_settings()"
+        ))
         .await
         .unwrap();
     }
 
-    /// Assert [`TestDb::capture_replay_settings`] recorded exactly one row with these intervals.
-    pub async fn assert_replay_settings(&self, lock: &str, statement: &str, idle: &str) {
+    /// Assert [`TestDb::capture_settings`] recorded exactly one row with these intervals.
+    pub async fn assert_captured_settings(&self, lock: &str, statement: &str, idle: &str) {
         assert_eq!(
             self.scalar(&format!(
-                "SELECT count(*) AS n FROM replay_settings \
+                "SELECT count(*) AS n FROM captured_settings \
                  WHERE lock_timeout = interval '{lock}' \
                    AND statement_timeout = interval '{statement}' \
                    AND idle = interval '{idle}'"
@@ -345,6 +377,29 @@ impl TestDb {
         .await
         .unwrap()
         .flag
+    }
+
+    /// Overwrite a job's stored cron text, as direct SQL can.
+    pub async fn set_cron(&self, job_id: Uuid, cron: &str) {
+        let mut conn = self.pool.get().await.unwrap();
+        diesel::sql_query("UPDATE scheduler_jobs SET cron_expression = $1 WHERE id = $2")
+            .bind::<diesel::sql_types::Text, _>(cron)
+            .bind::<diesel::sql_types::Uuid, _>(job_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    /// The materializer's diagnostic for a rejected job, or `None` if it is not rejected.
+    pub async fn rejection(&self, job_id: Uuid) -> Option<String> {
+        let mut conn = self.pool.get().await.unwrap();
+        diesel::sql_query("SELECT diagnostic FROM scheduler_job_rejections WHERE job_id = $1")
+            .bind::<diesel::sql_types::Uuid, _>(job_id)
+            .get_results::<DiagnosticRow>(&mut conn)
+            .await
+            .unwrap()
+            .pop()
+            .map(|r| r.diagnostic)
     }
 
     /// Ids of the `queue_tasks` materialized for a job, oldest occurrence first.
@@ -493,6 +548,12 @@ struct TsRow {
 struct BoolRow {
     #[diesel(sql_type = diesel::sql_types::Bool)]
     flag: bool,
+}
+
+#[derive(diesel::QueryableByName)]
+struct DiagnosticRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    diagnostic: String,
 }
 
 #[derive(diesel::QueryableByName)]

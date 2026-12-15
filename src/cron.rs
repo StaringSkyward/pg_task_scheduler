@@ -25,7 +25,7 @@ impl CronExpression {
 
     /// Parse a cron string read back from storage, attributing a parse failure to
     /// the owning job as [`SchedulerError::CorruptJob`] rather than a bare
-    /// [`SchedulerError::Cron`]. Used by the `Job` projection and `jobs::reschedule`.
+    /// [`SchedulerError::Cron`]. Used by `jobs::reschedule`.
     pub(crate) fn parse_stored(job_id: JobId, source: &str) -> Result<Self, SchedulerError> {
         Self::parse_inner(source.to_owned()).map_err(|detail| SchedulerError::CorruptJob {
             job_id,
@@ -34,10 +34,10 @@ impl CronExpression {
     }
 
     /// Shared parse core. On failure returns the formatted detail
-    /// (`"<source>": <croner error>`), which each public constructor wraps in its
-    /// own error variant — so the detail is never double-prefixed by passing through
-    /// another error type's `Display`.
-    fn parse_inner(source: String) -> Result<Self, String> {
+    /// (`"<source>": <croner error>`), which each caller wraps in its own error variant
+    /// or keeps as `StoredCron::Invalid`'s `error` — so the detail is never
+    /// double-prefixed by passing through another error type's `Display`.
+    pub(crate) fn parse_inner(source: String) -> Result<Self, String> {
         let schedule = croner::Cron::new(&source)
             .parse()
             .map_err(|e| format!("{source:?}: {e}"))?;

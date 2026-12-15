@@ -1,12 +1,10 @@
-//! JSON routes under `/api`: task inspection, audited replay and (with `cron`) job
+//! JSON routes under `/api`: task inspection, audited replay and (with `cron`) audited job
 //! pause, resume and delete.
 use axum::Json;
 use axum::Router;
 use axum::extract::Path;
 use axum::extract::State;
 use axum::http::StatusCode;
-#[cfg(feature = "cron")]
-use axum::routing::delete;
 use axum::routing::get;
 use axum::routing::post;
 #[cfg(feature = "cron")]
@@ -24,6 +22,8 @@ use pg_task_scheduler::jobs::Applied;
 use pg_task_scheduler::jobs::{self};
 use pg_task_scheduler::queue;
 use pg_task_scheduler::store;
+#[cfg(feature = "cron")]
+use pg_task_scheduler::store::ScheduleAction;
 
 use crate::AppState;
 use crate::Operator;
@@ -40,7 +40,7 @@ pub(crate) fn routes<P: SchedulerPool>() -> Router<AppState<P>> {
         .route("/api/jobs", get(list_jobs::<P>))
         .route("/api/jobs/:id/pause", post(pause_job::<P>))
         .route("/api/jobs/:id/resume", post(resume_job::<P>))
-        .route("/api/jobs/:id", delete(delete_job::<P>));
+        .route("/api/jobs/:id/delete", post(delete_job::<P>));
     router
 }
 
@@ -53,31 +53,41 @@ fn error(e: SchedulerError) -> ApiError {
     (status, e.to_string())
 }
 
-async fn acquire<P: SchedulerPool>(pool: &P) -> Result<P::Conn, ApiError> {
-    pool.acquire()
-        .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
-}
-
 #[cfg(feature = "cron")]
 #[derive(serde::Serialize)]
 struct JobView {
     id: JobId,
     name: String,
     task_name: String,
+    /// The stored text, even when it does not parse.
     cron_expression: String,
+    /// Paused by an operator.
     is_paused: bool,
+    /// Why the stored cron does not parse, if it does not.
+    cron_error: Option<String>,
+    /// The materializer's diagnostic, if it rejected the job.
+    rejection: Option<String>,
+    /// Whether the materializer creates its tasks: `Job::materializes`.
+    materializes: bool,
 }
 
 #[cfg(feature = "cron")]
 impl From<pg_task_scheduler::Job> for JobView {
     fn from(j: pg_task_scheduler::Job) -> Self {
+        let materializes = j.materializes();
+        let cron_error = match &j.cron {
+            pg_task_scheduler::StoredCron::Invalid { error, .. } => Some(error.clone()),
+            pg_task_scheduler::StoredCron::Valid(_) => None,
+        };
         JobView {
             id: j.id,
             name: j.name.as_str().to_owned(),
             task_name: j.task_name.as_str().to_owned(),
             cron_expression: j.cron.as_str().to_owned(),
             is_paused: matches!(j.lifecycle, pg_task_scheduler::JobLifecycle::Paused),
+            cron_error,
+            rejection: j.rejection,
+            materializes,
         }
     }
 }
@@ -102,31 +112,57 @@ fn applied(a: Applied, id: JobId) -> Result<StatusCode, ApiError> {
     }
 }
 
+/// An audited schedule action: the store call locks the job, changes it and records the
+/// operator and reason in one transaction.
+#[cfg(feature = "cron")]
+async fn job_action<P: SchedulerPool>(
+    s: &AppState<P>,
+    operator: &Operator,
+    id: JobId,
+    req: &ReasonRequest,
+    action: ScheduleAction,
+) -> Result<StatusCode, ApiError> {
+    let reason = req.reason()?;
+    let mut c = db::acquire(&s.pool, s.config.statement_timeout)
+        .await
+        .map_err(error)?;
+    let op = operator.name();
+    let outcome = match action {
+        ScheduleAction::Pause => store::pause_schedule(&mut c, id, op, &reason).await,
+        ScheduleAction::Resume => store::resume_schedule(&mut c, id, op, &reason).await,
+        ScheduleAction::Delete => store::delete_schedule(&mut c, id, op, &reason).await,
+    };
+    applied(outcome.map_err(error)?, id)
+}
+
 #[cfg(feature = "cron")]
 async fn pause_job<P: SchedulerPool>(
     State(s): State<AppState<P>>,
+    operator: Operator,
     Path(id): Path<JobId>,
+    Json(req): Json<ReasonRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let mut c = acquire(&s.pool).await?;
-    applied(jobs::pause(&mut c, id).await.map_err(error)?, id)
+    job_action(&s, &operator, id, &req, ScheduleAction::Pause).await
 }
 
 #[cfg(feature = "cron")]
 async fn resume_job<P: SchedulerPool>(
     State(s): State<AppState<P>>,
+    operator: Operator,
     Path(id): Path<JobId>,
+    Json(req): Json<ReasonRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let mut c = acquire(&s.pool).await?;
-    applied(jobs::resume(&mut c, id).await.map_err(error)?, id)
+    job_action(&s, &operator, id, &req, ScheduleAction::Resume).await
 }
 
 #[cfg(feature = "cron")]
 async fn delete_job<P: SchedulerPool>(
     State(s): State<AppState<P>>,
+    operator: Operator,
     Path(id): Path<JobId>,
+    Json(req): Json<ReasonRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let mut c = acquire(&s.pool).await?;
-    applied(jobs::delete(&mut c, id).await.map_err(error)?, id)
+    job_action(&s, &operator, id, &req, ScheduleAction::Delete).await
 }
 
 #[derive(serde::Serialize)]
@@ -210,25 +246,40 @@ async fn task<P: SchedulerPool>(
     Ok(Json(t.into()))
 }
 
-/// Any `operator` field in the body is ignored: the operator is who authenticated.
+/// The body of every audited JSON action. Any `operator` field is ignored: the operator is who
+/// authenticated. A missing `reason` reads as blank, so it is the same 400 as an empty one.
 #[derive(serde::Deserialize)]
-struct ReplayRequest {
+struct ReasonRequest {
+    #[serde(default)]
     reason: String,
+}
+
+impl ReasonRequest {
+    /// The reason, trimmed and required like the forms'; 400 otherwise.
+    fn reason(&self) -> Result<pg_task_scheduler::ActionReason, ApiError> {
+        pg_task_scheduler::ActionReason::try_from(self.reason.trim()).map_err(|e| {
+            let msg = match e {
+                pg_task_scheduler::IdentifierError::ContainsNul => {
+                    "a reason must not contain NUL characters"
+                }
+                _ => "a reason is required",
+            };
+            (StatusCode::BAD_REQUEST, msg.to_owned())
+        })
+    }
 }
 
 async fn replay_task<P: SchedulerPool>(
     State(s): State<AppState<P>>,
     operator: Operator,
     Path(id): Path<i64>,
-    Json(req): Json<ReplayRequest>,
+    Json(req): Json<ReasonRequest>,
 ) -> Result<StatusCode, ApiError> {
-    // Trimmed and required, like the forms.
-    let reason = match req.reason.trim() {
-        "" => return Err((StatusCode::BAD_REQUEST, "a reason is required".to_owned())),
-        r => r,
-    };
-    let mut c = acquire(&s.pool).await?;
-    if queue::replay(&mut c, TaskId(id), operator.as_str(), reason)
+    let reason = req.reason()?;
+    let mut c = db::acquire(&s.pool, s.config.statement_timeout)
+        .await
+        .map_err(error)?;
+    if queue::replay(&mut c, TaskId(id), operator.name(), &reason)
         .await
         .map_err(error)?
     {

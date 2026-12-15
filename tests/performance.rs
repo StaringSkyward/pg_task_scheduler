@@ -102,18 +102,20 @@ async fn outbox_cleanup_uses_bounded_index_scan() {
         .get()
         .await
         .unwrap()
-        .batch_execute(
-            "WITH o AS ( \
-                 INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
-                 SELECT 'p' || g, 'e', 'p' || g, 't', '{}', \
-                        now() - interval '9 days' - g * interval '1 second' \
-                 FROM generate_series(1, 5000) AS g RETURNING id \
-             ) INSERT INTO queue_outbox_pending (outbox_id) SELECT id FROM o; \
-             INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload, created_at) \
-             SELECT 'q' || g, 'e', 'q' || g, 't', '{}', now() - interval '8 days' \
-             FROM generate_series(1, 50) AS g; \
-             ANALYZE queue_outbox; ANALYZE queue_outbox_pending",
-        )
+        .batch_execute(&format!(
+            "{}; {}; ANALYZE queue_outbox; ANALYZE queue_outbox_pending",
+            common::with_outbox(
+                "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+                 SELECT g, 'p' || g, now() - interval '9 days' - g * interval '1 second' \
+                 FROM generate_series(1, 5000) AS g",
+                true,
+            ),
+            common::with_outbox(
+                "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+                 SELECT g, 'q' || g, now() - interval '8 days' FROM generate_series(5001, 5050) AS g",
+                false,
+            ),
+        ))
         .await
         .unwrap();
     let cursor = "now() - interval '9 days' - interval '4000 seconds'";
@@ -151,20 +153,25 @@ async fn outbox_cleanup_uses_bounded_index_scan() {
 async fn relay_poll_reads_the_pending_key() {
     use diesel::sql_types::BigInt;
 
-    const POLL: &str = "SELECT o.id, o.command_key, o.topic, o.payload \
-         FROM queue_outbox_pending p JOIN queue_outbox o ON o.id = p.outbox_id \
-         ORDER BY p.outbox_id LIMIT $1 FOR UPDATE OF p SKIP LOCKED";
+    const POLL: &str = "SELECT o.id, o.command_key, t.topic, p.payload \
+         FROM queue_outbox_pending q JOIN queue_outbox o ON o.id = q.outbox_id \
+         JOIN queue_outbox_topics t ON t.outbox_id = o.id \
+         JOIN queue_outbox_payloads p ON p.outbox_id = o.id \
+         ORDER BY q.outbox_id LIMIT $1 FOR UPDATE OF q SKIP LOCKED";
 
     let db = production_shaped_db().await;
     let mut conn = db.pool.get().await.unwrap();
-    conn.batch_execute(
-        "INSERT INTO queue_outbox (task_key, effect_name, command_key, topic, payload) \
-         SELECT 'x' || g, 'effect', 'command' || g, 'orders', '{}'::jsonb \
-         FROM generate_series(1, 20000) g; \
+    conn.batch_execute(&format!(
+        "{}; \
          INSERT INTO queue_outbox_pending (outbox_id) \
          SELECT id FROM queue_outbox WHERE id % 100 = 0; \
-         ANALYZE queue_outbox, queue_outbox_pending",
-    )
+         ANALYZE queue_outbox, queue_outbox_topics, queue_outbox_payloads, queue_outbox_pending",
+        common::with_outbox(
+            "INSERT INTO queue_outbox (task_id, command_key) \
+             SELECT g, 'command' || g FROM generate_series(1, 20000) g",
+            false,
+        ),
+    ))
     .await
     .unwrap();
     let plan = diesel::sql_query(format!("EXPLAIN {POLL}"))
@@ -256,7 +263,7 @@ async fn replay_matching_uses_failed_name_index() {
         task_name: pg_task_scheduler::TaskName::try_from("name2").unwrap(),
         queue: None,
     };
-    let action_id = store::start_bulk(&mut conn, &action, &filter, "op", "why")
+    let action_id = store::start_bulk(&mut conn, &action, &filter, &common::op(), &common::why())
         .await
         .unwrap();
     // $1 task_name, $2 queue, $3 error mode and $4 its text, $5 max_task_id, $6 action id,

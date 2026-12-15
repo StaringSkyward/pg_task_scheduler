@@ -7,12 +7,12 @@ use chrono::Utc;
 use diesel::pg::data_types::PgInterval;
 #[cfg(feature = "cron")]
 use diesel::prelude::*;
+use uuid::Uuid;
 
 #[cfg(feature = "cron")]
 use crate::cron::CronExpression;
 use crate::error::SchedulerError;
 use crate::ids::CommandKey;
-use crate::ids::EffectName;
 use crate::ids::IdentifierError;
 #[cfg(feature = "cron")]
 use crate::ids::JobId;
@@ -338,28 +338,16 @@ pub enum RetryOutcome {
     Dead,
 }
 
-/// A command written to `queue_outbox` atomically with task completion.
+/// A command written to `queue_outbox` atomically with task completion, keyed by the
+/// completed task row.
 #[derive(Debug, Clone)]
 pub struct OutboxCommand {
-    /// Names the effect, for example `"order-shipped"`. A task records each effect at
-    /// most once: the row is unique on `(task_key, effect_name)`.
-    pub effect_name: EffectName,
-    /// Unique across the outbox. Receivers deduplicate by it, so derive it from the
-    /// `task_key` and `effect_name`.
+    /// Unique across the outbox. Receivers deduplicate by it.
     pub command_key: CommandKey,
     /// Where the application's relay publishes the command.
     pub topic: Topic,
     /// The command body.
     pub payload: serde_json::Value,
-}
-
-/// What `store::complete_with_outbox` did with the outbox row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutboxWrite {
-    /// A new outbox row was written.
-    Inserted,
-    /// The task already had this effect with identical content; nothing was written.
-    AlreadyPresent,
 }
 
 /// A stored payload as read back: PostgreSQL accepts JSONB that `serde_json`
@@ -474,6 +462,7 @@ pub struct Attempt {
 /// guarded by it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TaskLease {
+    installation_id: Uuid,
     task_id: TaskId,
     worker_id: WorkerId,
     lock_token: LockToken,
@@ -512,15 +501,21 @@ impl TaskLease {
         self.attempt_no
     }
 
+    pub(crate) fn installation_id(&self) -> Uuid {
+        self.installation_id
+    }
+
     /// Construct a lease from its parts. Crate-private so downstream code cannot forge a
     /// lease with an arbitrary worker, token or attempt.
     pub(crate) fn from_parts(
+        installation_id: Uuid,
         task_id: TaskId,
         worker_id: WorkerId,
         lock_token: LockToken,
         attempt_no: AttemptNo,
     ) -> TaskLease {
         TaskLease {
+            installation_id,
             task_id,
             worker_id,
             lock_token,
@@ -856,6 +851,7 @@ mod task_enum_tests {
     #[test]
     fn task_lease_debug_redacts_lock_token() {
         let lease = TaskLease::from_parts(
+            Uuid::new_v4(),
             TaskId(1),
             WorkerId::try_from("w").unwrap(),
             LockToken(987654321),
@@ -1116,19 +1112,54 @@ mod max_attempts_tests {
 }
 
 #[cfg(feature = "cron")]
-/// A job's lifecycle state. Used at both the creation and read boundaries; it is
+/// A job's operator pause state. Used at both the creation and read boundaries; it is
 /// `Paused` exactly when the job has a `scheduler_job_pauses` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobLifecycle {
-    /// Creates a task for each occurrence.
+    /// Not paused by an operator. Whether occurrences run also depends on a rejection; see
+    /// [`Job::materializes`].
     Active,
-    /// Creates no tasks until resumed.
+    /// Paused by an operator: creates no tasks. See [`Job::materializes`].
     Paused,
 }
 
 #[cfg(feature = "cron")]
-/// Public domain projection of a `scheduler_jobs` row, its cursor and its pause state. Every
-/// field is a domain type; `job_args` is intentionally omitted (reading is untyped —
+/// A job's stored cron text, parsed. Only direct SQL can store text that does not parse.
+#[derive(Debug, Clone)]
+pub enum StoredCron {
+    /// The text parses.
+    Valid(CronExpression),
+    /// The text does not parse; the materializer rejects such a job.
+    Invalid {
+        /// The stored text.
+        text: String,
+        /// The parser's message.
+        error: String,
+    },
+}
+
+#[cfg(feature = "cron")]
+impl StoredCron {
+    /// Parse text read back from `scheduler_jobs.cron_expression`.
+    pub(crate) fn from_stored(text: String) -> Self {
+        match CronExpression::parse_inner(text.clone()) {
+            Ok(cron) => StoredCron::Valid(cron),
+            Err(error) => StoredCron::Invalid { text, error },
+        }
+    }
+
+    /// The stored text, whether or not it parses.
+    pub fn as_str(&self) -> &str {
+        match self {
+            StoredCron::Valid(cron) => cron.as_str(),
+            StoredCron::Invalid { text, .. } => text,
+        }
+    }
+}
+
+#[cfg(feature = "cron")]
+/// Public domain projection of a `scheduler_jobs` row, its cursor, its pause and its rejection.
+/// Every field is a domain type; `job_args` is intentionally omitted (reading is untyped —
 /// the handler argument type is not recoverable from a runtime `TaskName`). Not
 /// `Serialize`: it must not become an accidental wire contract.
 #[derive(Debug, Clone)]
@@ -1139,14 +1170,18 @@ pub struct Job {
     pub name: ScheduleName,
     /// The task each occurrence runs; many schedules may share one.
     pub task_name: TaskName,
-    /// When it fires.
-    pub cron: CronExpression,
+    /// When it fires: the stored text, which only direct SQL can make unparseable.
+    pub cron: StoredCron,
     /// Attempts each task it creates gets.
     pub max_attempts: MaxAttempts,
     /// The queue its tasks go to.
     pub queue: QueueName,
-    /// Active or paused.
+    /// Whether an operator paused it.
     pub lifecycle: JobLifecycle,
+    /// Why the materializer rejected it (a `scheduler_job_rejections` row), if it did. A rejected
+    /// job creates no tasks until `ensure_job` rewrites its definition; resuming it does not
+    /// clear the rejection.
+    pub rejection: Option<String>,
     /// The next occurrence to turn into a task: the job's cursor, in `scheduler_job_cursors`.
     pub next_run_at: DateTime<Utc>,
     /// When it was created.
@@ -1158,14 +1193,16 @@ pub struct Job {
 
 #[cfg(feature = "cron")]
 impl Job {
-    /// Project a row whose cursor and pause state the caller read alongside it.
+    /// Project a row whose cursor, pause state and rejection the caller read alongside it. The
+    /// cron decodes to [`StoredCron::Invalid`] rather than failing; an invalid `max_attempts`
+    /// is [`SchedulerError::CorruptJob`].
     pub(crate) fn from_row(
         row: SchedulerJob,
         next_run_at: DateTime<Utc>,
         lifecycle: JobLifecycle,
+        rejection: Option<String>,
     ) -> Result<Self, SchedulerError> {
         let job_id = row.id;
-        let cron = CronExpression::parse_stored(job_id, &row.cron_expression)?;
         let max_attempts =
             MaxAttempts::from_db_i32(row.max_attempts).map_err(|e| SchedulerError::CorruptJob {
                 job_id,
@@ -1175,14 +1212,23 @@ impl Job {
             id: job_id,
             name: row.name,
             task_name: row.task_name,
-            cron,
+            cron: StoredCron::from_stored(row.cron_expression),
             max_attempts,
             queue: row.queue,
             lifecycle,
+            rejection,
             next_run_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
+    }
+
+    /// Whether the stored state lets the materializer create its tasks: not paused, not
+    /// rejected, and a cron that parses.
+    pub fn materializes(&self) -> bool {
+        self.lifecycle == JobLifecycle::Active
+            && self.rejection.is_none()
+            && matches!(self.cron, StoredCron::Valid(_))
     }
 }
 

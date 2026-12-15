@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::TestDb;
+use common::YEARLY;
 use pg_task_scheduler::CronExpression;
 use pg_task_scheduler::EnqueueOptions;
 use pg_task_scheduler::HealthStatus;
@@ -38,7 +39,7 @@ async fn runs_due_job_end_to_end() {
         CreateJob::new(
             ScheduleName::try_from("counter").unwrap(),
             TaskName::try_from("counter").unwrap(),
-            CronExpression::parse("*/1 * * * *").unwrap(),
+            CronExpression::parse(YEARLY).unwrap(),
             MaxAttempts::try_from(3u32).unwrap(),
             JobLifecycle::Active,
             serde_json::json!({"n": 1}),

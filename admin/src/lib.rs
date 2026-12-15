@@ -29,18 +29,25 @@ mod pages;
 /// The authenticated identity, inserted as a request extension by the auth layer.
 /// Audited actions record it as their operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Operator(String);
+pub struct Operator(pg_task_scheduler::OperatorName);
 
 impl Operator {
     /// Validates an authenticated name, rejecting empty and Unicode-whitespace-only names,
     /// and names containing NUL (PostgreSQL text cannot store it).
     pub fn new(name: String) -> Option<Operator> {
-        (!name.contains('\0') && !name.trim().is_empty()).then_some(Operator(name))
+        pg_task_scheduler::OperatorName::try_from(name)
+            .ok()
+            .map(Operator)
+    }
+
+    /// The validated operator name, as the core's audit APIs take it.
+    pub fn name(&self) -> &pg_task_scheduler::OperatorName {
+        &self.0
     }
 
     /// The validated operator name.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
@@ -110,8 +117,9 @@ pub struct AdminConfig {
     pub overview_cache: Duration,
     /// Rows per list page (default 50).
     pub page_size: NonZeroU32,
-    /// `statement_timeout` for every page read (see [`db::read`]). Zero means no
-    /// timeout; a positive value rounds up to whole milliseconds.
+    /// Bound on each read statement (see [`db::read`]) and each wait for a pool connection
+    /// (see [`db::acquire`]), keeping a stricter host setting. Zero means no bound and keeps
+    /// the host's settings; a positive value rounds up to whole milliseconds.
     pub statement_timeout: Duration,
     /// Bounds for the overview's queries.
     pub overview: OverviewParams,

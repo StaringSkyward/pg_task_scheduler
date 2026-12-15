@@ -9,9 +9,10 @@ no longer owns it.
 
 Queue state stays consistent under any interleaving. Execution of external work
 is **at-least-once**. A worker that lost its lease, or crashed after a remote call
-succeeded, may overlap with or precede a retry. Effects that live entirely in
-PostgreSQL can be made exactly-once by committing them in the same transaction as
-completion.
+succeeded, may overlap with or precede a retry. Writes that live entirely in
+PostgreSQL can commit in completion's transaction, and then happen once per task row. A
+replay, or a key reused after retention, runs the handler again, so such writes
+must check what they changed.
 
 ## Ownership
 
@@ -43,6 +44,23 @@ the wait. The lock matches the ownership identity but not the expiry, so a
 stale or fenced worker matches no row at once instead of queueing behind the
 current owner. A guarded statement that matches zero rows means ownership is
 lost (`SchedulerError::LostOwnership`). It never means success.
+
+Ownership is scoped to the installation that issued the lease: every guarded
+statement, and the lock statement that precedes it, also requires
+`EXISTS (SELECT 1 FROM queue_installation WHERE id = $installation_id)`, the
+id the claim read from the installation's one-row `queue_installation` table.
+A lease from an installation with a different UUID therefore cannot drive the
+original's rows, even on matching `(task_id, worker_id, lock_token)`; a clone
+shares the original's UUID until it is rotated, as described below.
+
+A clone of a schema or database — a logical copy via `pg_dump`/`pg_restore`, or a
+physical copy such as a file-level copy of the data directory — copies
+`queue_installation.id`, so leases from one copy would match transitions in the
+other. Rotate it before any worker or lease-bearing caller uses the copy:
+`UPDATE queue_installation SET id = gen_random_uuid();`. A restore to an earlier
+point needs the same rotation, even when it is the only copy: rewinding rows can
+reissue task ids and `lock_token` fences under the same UUID, so rotate the UUID
+before a pre-restore lease can reach the restored database.
 
 The lease is **hard**. Once `locked_until` passes, the old worker is stale even if
 no reaper has touched the row yet. It can no longer heartbeat or finalize.
@@ -81,7 +99,10 @@ to each instance separately, so ten instances serving `bulk` at 4 can run 40
 `bulk` handlers.
 
 Workers claim only task names they have handlers for, from queues they serve.
-Worker groups with different registrations can share one queue.
+Worker groups with different registrations can share one queue. Once shutdown
+begins, a worker claims nothing more: its registry row reads `stopping`, and
+the registry (`WorkerView::serves`) no longer counts it as serving any queue,
+as for a lost row.
 
 ## Races
 
@@ -97,6 +118,7 @@ Worker groups with different registrations can share one queue.
 | Reaper races a DB-contained transaction | The handler holds the task row via `lock_owned`; the reaper's `SKIP LOCKED` passes over it. If the handler is dropped, the server ends its idle session within the lease left at its last transition call after its last statement, which releases the row. |
 | Two reapers select one expired task | One locks it; the other skips it. |
 | Stale worker emits an outbox command | The outbox insert depends on the guarded completion CTE; no completed row means no outbox row. |
+| Two task rows complete with one `command_key` | The second insert waits for the first transaction. If that commits, the second completion is `OutboxConflict` and rolls back; if it rolls back, the second inserts. |
 | Replay while a very late worker is still running | Replay bumps `lock_token`, so the late worker's token is fenced. |
 | Operator cancels a running task | The cancel clears the lease; the worker's next heartbeat or transition matches zero rows. See [Admin Actions](#admin-actions). |
 | Cancel races a claim of the same task | The cancel skips the row the claim holds, then retries and cancels the now running task. |
@@ -240,6 +262,15 @@ UPDATE`, which finds the committed row anyway. A `lock_owned` transaction that
 outlasts the 2 s gives `Busy`, and one that commits `done` first gives
 `NotCancellable`.
 
+**Bulk cancel against a claim or a replay.** Each batch is one READ COMMITTED
+transaction of two statements, as bulk replay's is. The first locks candidates
+with `SKIP LOCKED`. The second, in a later snapshot, rechecks that each is still
+queued or running and not already in the action's membership, then closes the
+attempts of running rows, cancels the rows and records the membership. A task a
+claim or another resume changed between the two snapshots is therefore skipped
+or cancelled correctly, never a unique violation
+(`bulk::bulk_cancel_rechecks_membership_after_lock`).
+
 **Pause against an in-flight claim.** A claim checks for a `queue_pauses` row
 with `NOT EXISTS` inside its own statement. A claim whose snapshot was taken
 before the pause committed can still take tasks from the queue; every claim
@@ -311,7 +342,9 @@ runtime's own completion attempt afterwards matches zero rows, sees that this
 lease generation already completed the task, and does nothing.
 
 To hand work to another system, `store::complete_with_outbox` inserts the outbox
-row in the same guarded statement as completion. The application's relay
+command, keyed by the task row, with its topic, payload and pending rows in the
+same guarded statement as completion. A `command_key` already in the outbox is
+`OutboxConflict`, and the completion rolls back. The application's relay
 publishes at-least-once, and receivers deduplicate by `command_key`.
 
 ## Producers and the Idempotency Horizon
@@ -388,7 +421,8 @@ Polling is authoritative. `LISTEN/NOTIFY` only reduces latency:
 
 ### Timeout contract
 
-Every wait the worker runtime makes has one of the bounds below. **No operation
+Every wait the worker runtime makes has one of the bounds below, while PostgreSQL
+answers (see the scope after the table). **No operation
 has a whole-operation deadline.** A bound applies to each wait: one pool acquire,
 one lock wait, one statement, one idle gap inside a transaction. So an operation
 of several statements can wait several multiples of its bound.
@@ -411,7 +445,19 @@ the host set.
 | Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is treated as broken and discarded by the pool. |
 | Direct calls to public `store` functions | The session's own `lock_timeout` and `statement_timeout`, which transition calls then tighten from their first lease-reading statement on | PostgreSQL | **With zero (the default) session timeouts, a call's first statement, including a transition's initial lease read, can wait indefinitely.** Each rustdoc says so. |
 
-A top-level `replay` (single, and each bulk replay batch) sets
+Every bound above holds while PostgreSQL answers. A connection whose server or
+network goes silent is bounded only by TCP, so the connection URL should set
+`tcp_user_timeout` (seconds, Linux only; libpq-based tools read milliseconds) and keepalives (the README's
+[Install](../README.md#install) has a working URL). The listener's `UNLISTEN` has
+the same bound. Until the OS reports the connection dead, an awaited claim cycle
+stays pending and health keeps its last value. A write whose commit got no answer
+is ambiguous, and ownership and the reaper recover it. No bound covers a stalled
+backend whose socket stays alive: neither TCP setting fires, and a statement
+timeout fires only while the backend runs, so a query or `UNLISTEN` can wait
+indefinitely. No client deadline is added.
+
+A top-level `replay`, bulk cancel and replay batch, `pause_queue`/`resume_queue`,
+`start_bulk`'s insert, `resume_bulk`'s lookup and the schedule actions set
 `lock_timeout`, `statement_timeout` and `idle_in_transaction_session_timeout` to
 30 s in its transaction, keeping a stricter non-zero host value, so a dropped
 replay's session ends and releases its row locks; a nested `replay` call leaves
@@ -480,7 +526,7 @@ by a cursor, so an old pending backlog cannot make it scan unbounded.
 | Claim committed but the response was lost | The task stays `running` with no live handler; the reaper recovers it after expiry. |
 | Dead-lettering a poisoned row fails, is busy with another batch, or shutdown aborts it | The row stays `running`; the reaper requeues it after expiry, and a later claim poisons it again until its attempts run out. |
 | Completion committed but the response was lost | The task is `done`; nothing re-runs it. |
-| PostgreSQL unavailable | No transition happens; claim errors (and, with `cron`, materialize errors) set `Degraded`; reap errors also set `Degraded`, and persist until a reap succeeds; heartbeat and cleanup failures do not affect health. A worker with no free handler slot in any queue runs no claim cycle so it keeps its last claim result. A materializer run or a reap pass reports as soon as it ends. Workers retry without inventing local state. |
+| PostgreSQL unavailable | No transition happens; claim errors (and, with `cron`, materialize errors) set `Degraded`, even before the first reap pass has reported; reap errors also set `Degraded`, and persist until a reap succeeds; heartbeat and cleanup failures do not affect health. A worker with no free handler slot in any queue runs no claim cycle so it keeps its last claim result. A materializer run or a reap pass reports as soon as it ends. Workers retry without inventing local state. |
 | Graceful shutdown with handlers still running | Shutdown cancels every `ctx.cancellation` and drains for up to `shutdown_timeout`. A handler that returns `TaskError::interrupted()`, or is still running at the timeout and is dropped, has its task released: back to `queued`, due at once, the attempt not counted. Shutdown stops waiting for a release not finished within 5 s more (the database is unreachable, or a dropped DB-contained transaction still holds the row lock). The release keeps running on its own task, bounded by the lease left; if it fails, the reaper recovers that task after the lease, and the attempt counts. The server ends a dropped transaction's idle session within the lease left at its last transition call after its last statement, which releases the lock. |
 
 ## Validation Status
