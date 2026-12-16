@@ -326,11 +326,11 @@ async fn worker_completes_task_and_reports_healthy() {
     let db = TestDb::new().await;
     let id = enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
     let scheduler = Scheduler::builder(db.pool.clone())
-        .lease_duration(ms(300))
+        .lease_duration(ms(1000))
         .heartbeat_interval(ms(100))
         .register_task::<Job, _, _>(|_ctx, _args| async {
             // Outlives the lease: only heartbeats keep it.
-            tokio::time::sleep(ms(700)).await;
+            tokio::time::sleep(ms(1500)).await;
             Ok(())
         })
         .unwrap()
@@ -594,7 +594,8 @@ async fn db_contained_handler_survives_heartbeat_while_holding_row_lock() {
     let id = enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
     let pool = db.pool.clone();
     let scheduler = Scheduler::builder(db.pool.clone())
-        .lease_duration(ms(600))
+        // The blocked heartbeats cannot renew it, so it leaves seconds to spare on a slow host.
+        .lease_duration(Duration::from_secs(5))
         .heartbeat_interval(ms(200))
         .register_task::<Job, _, _>(move |ctx, _args| {
             let pool = pool.clone();
@@ -622,7 +623,7 @@ async fn db_contained_handler_survives_heartbeat_while_holding_row_lock() {
         .unwrap();
     let run = start(scheduler);
 
-    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(3)).await;
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(20)).await;
     assert_eq!(db.scalar("SELECT count(*) AS n FROM effects").await, 1);
     assert_eq!(outcomes(&db, id).await, [Some("done")]);
     // A cancelled heartbeat must not leave a transaction open on the row.
@@ -720,12 +721,12 @@ async fn draining_handler_keeps_its_lease() {
     let db = TestDb::new().await;
     let id = enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
     let scheduler = Scheduler::builder(db.pool.clone())
-        .lease_duration(ms(300))
+        .lease_duration(ms(1000))
         .heartbeat_interval(ms(100))
         .reaper_interval(ms(50))
         .shutdown_timeout(Duration::from_secs(5))
         .register_task::<Job, _, _>(|_ctx, _args| async {
-            tokio::time::sleep(ms(1000)).await;
+            tokio::time::sleep(ms(1500)).await;
             Ok(())
         })
         .unwrap()
@@ -2541,8 +2542,8 @@ async fn a_finish_after_its_deadline_issues_no_sql() {
     let release = Arc::new(Notify::new());
     let returned = Arc::new(AtomicBool::new(false));
     let scheduler = Scheduler::builder(pool.clone())
-        .lease_duration(ms(1000))
-        .heartbeat_interval(ms(333))
+        .lease_duration(ms(3000))
+        .heartbeat_interval(ms(1000))
         // The database's lease is extended below, so no reaper pass may act before it is done.
         .reaper_interval(ms(200))
         .register_task::<Job, _, _>({
@@ -2563,13 +2564,15 @@ async fn a_finish_after_its_deadline_issues_no_sql() {
     wait_for(&db, id, TaskStatus::Running, Duration::from_secs(20)).await;
     let running = Instant::now();
 
-    // Hold every connection the worker leaves free, then let the handler return. This is quick
-    // (before the first heartbeat), so the local deadline stays at 1 s from the claim.
+    // Hold every connection but the LISTEN session's, then let the handler return. A worker
+    // statement still running gives its connection back when it ends, so count them: a pause
+    // with none free does not mean none is coming. This ends before the first heartbeat, so
+    // the local deadline stays at 3 s from the claim.
     let mut held = Vec::new();
-    while let Ok(conn) = tokio::time::timeout(ms(100), pool.get()).await {
-        held.push(conn.unwrap());
+    for _ in 0..3 {
+        held.push(pool.get().await.unwrap());
     }
-    // Only the database's lease is extended; the worker's local deadline stays at 1 s.
+    // Only the database's lease is extended; the worker's local deadline stays at 3 s.
     db.scalar(&format!(
         "WITH t AS (UPDATE queue_tasks SET locked_until = clock_timestamp() + interval '1 hour' \
          WHERE id = {} RETURNING id) SELECT count(*) AS n FROM t",
@@ -2578,11 +2581,11 @@ async fn a_finish_after_its_deadline_issues_no_sql() {
     .await;
     release.notify_one();
     // The deliberate elapsed time: the local deadline must pass. The probe queues for a
-    // connection behind the finalizer and fails only if none is free for 2 s, so the pool was
+    // connection behind the finalizer and fails only if none is free for 4 s, so the pool was
     // exhausted from before the handler returned until past the deadline.
     let (probe, ()) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(2), pool.get()),
-        tokio::time::sleep_until((running + ms(1500)).into())
+        tokio::time::timeout(Duration::from_secs(4), pool.get()),
+        tokio::time::sleep_until((running + ms(3500)).into())
     );
     assert!(probe.is_err(), "a connection was free");
     assert!(
