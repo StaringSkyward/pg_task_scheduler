@@ -5094,6 +5094,27 @@ stays untouched (entry 130).
   Run again. All four actions replayed the previewed task. The same script
   against `876ce13` replayed the CRLF task from the LF preview.
 
+### 142. Only the operator who started a bulk action continues it
+
+- **Finding:** Continue ran more batches of an action for any signed-in
+  operator. The audit has one row per action, so tasks that Bob changed were
+  recorded under Alice.
+- **Source:** call (the plan's proposed default).
+- **Decision:** the admin compares the current operator with the stored one
+  before any new batch, exactly, including case and spaces. Anyone else gets 403
+  with a page naming who started it. They can start their own action, with its
+  own confirmation and audit row. `store::resume_bulk` still takes no operator,
+  and its docs say that a direct caller enforces its own policy.
+- **Why:** the audit answers "who did this" only if one name covers one person's
+  batches.
+- **Expected behaviour:** Alice's action that stopped after 500 of 600 tasks is
+  refused to Bob, `Alice` and `alice ` with no task or membership change. Alice
+  then finishes it under the same id, filter and reason, and Bob's own confirmed
+  action is audited under Bob
+  (`actions::only_the_operator_who_started_an_action_can_continue_it`). If the
+  operator who started an action is not available, someone else starts a new one
+  for the tasks that are left.
+
 ### 145. The consumer check tests the archive built from its own commit
 
 - **Finding:** `.github/consumer/run.sh` unpacked the first

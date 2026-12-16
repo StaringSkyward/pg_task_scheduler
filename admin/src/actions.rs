@@ -360,7 +360,7 @@ async fn bulk<P: SchedulerPool>(
     Form(mut p): Form<BulkParams>,
 ) -> Response {
     if !p.action_id.is_empty() {
-        return resume(&state, &p.action_id).await;
+        return resume(&state, &op, &p.action_id).await;
     }
     let b = match p.decode_error().and_then(|()| parse(&p)) {
         Ok(b) => b,
@@ -420,7 +420,8 @@ fn bulk_failure(
 }
 
 /// Continue: more batches of the bulk action `id`, under its own filter, operator and reason.
-async fn resume<P: SchedulerPool>(state: &AppState<P>, id: &str) -> Response {
+/// Its audit row names the operator who started it, so nobody else can run more of it.
+async fn resume<P: SchedulerPool>(state: &AppState<P>, op: &Operator, id: &str) -> Response {
     let Ok(id) = id.parse::<i64>() else {
         return fail(state, StatusCode::BAD_REQUEST, "Invalid action id.");
     };
@@ -445,12 +446,23 @@ async fn resume<P: SchedulerPool>(state: &AppState<P>, id: &str) -> Response {
                 queue,
                 ..
             },
+        operator,
         reason,
         ..
     }) = found
     else {
         return not_found();
     };
+    if operator != op.as_str() {
+        return fail(
+            state,
+            StatusCode::FORBIDDEN,
+            format!(
+                "Action {id} was started by {operator}, and only they can continue it. \
+                 Start your own bulk action from the overview instead."
+            ),
+        );
+    }
     // The action's own fields, for the Run again form a short batch offers (no mode is `any`).
     let (error_filter, error) = match &action {
         BulkAction::Replay {

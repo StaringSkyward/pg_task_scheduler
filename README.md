@@ -853,6 +853,11 @@ scanning retained rows (see
   batches stay applied; Continue resumes the same action rather than starting
   another one.
 
+  `resume_bulk` takes no operator. Its batches are audited under the operator who
+  started the action, whoever calls it. The admin UI lets only that operator
+  continue an action; a direct caller must apply its own rule, for example by
+  comparing `store::admin_action`'s `operator`.
+
   Each batch records its changed tasks in `queue_admin_action_tasks` in the same
   statement and skips tasks its action already changed. Rows locked elsewhere
   are skipped, so concurrent calls split the work; a `ShortBatch` therefore does

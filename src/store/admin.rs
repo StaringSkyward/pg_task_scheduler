@@ -891,6 +891,10 @@ async fn run_batches(
 /// The action lookup and each batch run in transactions whose `lock_timeout`,
 /// `statement_timeout` and `idle_in_transaction_session_timeout` are 30 s, keeping a stricter
 /// non-zero session value. `budget` only decides whether another batch starts.
+///
+/// It takes no operator: every batch is audited under the one who started the action, whoever
+/// calls this. The admin UI lets only that operator continue an action. A direct caller that needs
+/// the same rule reads [`admin_action`] and compares its `operator` first.
 pub async fn resume_bulk(
     conn: &mut AsyncPgConnection,
     action_id: i64,

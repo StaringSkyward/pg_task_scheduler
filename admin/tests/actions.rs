@@ -24,8 +24,12 @@ async fn sql(db: &TestDb, stmt: &str) {
 }
 
 fn app(db: &TestDb) -> Router {
+    app_as(db, "ops")
+}
+
+fn app_as(db: &TestDb, operator: &str) -> Router {
     router(db.pool.clone(), AdminConfig::default())
-        .layer(Extension(Operator::new("ops".into()).unwrap()))
+        .layer(Extension(Operator::new(operator.into()).unwrap()))
 }
 
 struct Res {
@@ -792,7 +796,7 @@ async fn continue_resumes_the_same_action() {
         &mut conn,
         &store::BulkAction::Cancel,
         &filter,
-        &"first".try_into().unwrap(),
+        &"ops".try_into().unwrap(),
         &"cleanup".try_into().unwrap(),
     )
     .await
@@ -826,7 +830,7 @@ async fn continue_resumes_the_same_action() {
         r.body
     );
     assert_eq!(
-        db.scalar("SELECT count(*) AS n FROM queue_admin_actions WHERE operator = 'first'")
+        db.scalar("SELECT count(*) AS n FROM queue_admin_actions WHERE operator = 'ops'")
             .await,
         1
     );
@@ -839,6 +843,93 @@ async fn continue_resumes_the_same_action() {
     );
     let r = post(app(&db), "/bulk", &[("action_id", "999999")]).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    db.cleanup().await;
+}
+
+/// Every batch of an action is audited under the operator who started it, so only that operator
+/// can run more of it. Anyone else starts an action of their own.
+#[tokio::test]
+async fn only_the_operator_who_started_an_action_can_continue_it() {
+    let db = TestDb::new().await;
+    sql(
+        &db,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name) \
+         SELECT 'k' || g, 'a' FROM generate_series(1, 600) g",
+        ),
+    )
+    .await;
+    let mut conn = db.pool.get().await.unwrap();
+    let filter = store::BulkFilter {
+        task_name: pg_task_scheduler::TaskName::try_from("a").unwrap(),
+        queue: None,
+    };
+    let id = store::start_bulk(
+        &mut conn,
+        &store::BulkAction::Cancel,
+        &filter,
+        &"alice".try_into().unwrap(),
+        &"cleanup".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
+    store::resume_bulk(&mut conn, id, Duration::ZERO)
+        .await
+        .unwrap();
+    let members =
+        format!("SELECT count(*) AS n FROM queue_admin_action_tasks WHERE action_id = {id}");
+    let cancelled = "SELECT count(*) AS n FROM queue_tasks WHERE status = 'cancelled'";
+    assert_eq!(db.scalar(&members).await, 500);
+    let action_id = id.to_string();
+
+    // Names compare exactly, so neither another operator nor a near match gets through.
+    for other in ["bob", "Alice", "alice "] {
+        let r = post(app_as(&db, other), "/bulk", &[("action_id", &action_id)]).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{other:?}: {}", r.body);
+        assert!(r.body.contains("started by alice"), "{}", r.body);
+        assert_eq!(db.scalar(&members).await, 500);
+        assert_eq!(db.scalar(cancelled).await, 500);
+    }
+
+    let r = post(app_as(&db, "alice"), "/bulk", &[("action_id", &action_id)]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        r.body.contains("<p id=\"bulk-result\">100 cancelled</p>"),
+        "{}",
+        r.body
+    );
+    assert_eq!(db.scalar(&members).await, 600);
+    assert_eq!(
+        db.scalar(
+            "SELECT count(*) AS n FROM queue_admin_actions \
+             WHERE operator = 'alice' AND reason = 'cleanup' AND task_name = 'a'"
+        )
+        .await,
+        1
+    );
+
+    // Bob's own confirmed action is audited under Bob.
+    queued(&db, "a", "default", "later").await;
+    let r = post(
+        app_as(&db, "bob"),
+        "/bulk",
+        &[
+            ("action", "cancel"),
+            ("task_name", "a"),
+            ("confirm_name", "a"),
+            ("reason", "mine"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        db.scalar(
+            "SELECT count(*) AS n FROM queue_admin_action_tasks m \
+             JOIN queue_admin_actions a ON a.id = m.action_id WHERE a.operator = 'bob'"
+        )
+        .await,
+        1
+    );
     db.cleanup().await;
 }
 
