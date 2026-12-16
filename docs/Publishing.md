@@ -145,8 +145,9 @@ it was a judgement call made during the work, open to change.
 - **Source:** call.
 - **Decision:** Plain `0.1.0`, with no `-alpha` suffix. The README says the
   crate is in early alpha.
-- **Why:** Under Cargo's semver rules, any 0.x release may break the API, and
-  `cargo add` skips pre-release versions by default.
+- **Why:** Under Cargo's semver rules a new 0.x minor version may break the API,
+  so `0.1.0` already promises little, and `cargo add` skips pre-release versions
+  by default. Patch releases are different; see §13.
 
 ### 12. The README describes the first release, not its history
 
@@ -166,20 +167,66 @@ it was a judgement call made during the work, open to change.
   marked superseded. A database built by an unreleased version must be dropped
   and recreated; there is no upgrade path from it.
 
+### 13. Patch releases are compatible; published migrations are frozen
+
+- **Source:** call.
+- **Decision:**
+  - The README tells users to depend on `"0.1"`, and Cargo treats every `0.1.x`
+    as a compatible update of that. So a `0.1.x` release must compile against
+    existing code and run on the schema that `0.1.0` created.
+  - Everything else waits for `0.2.0` or later: a changed or removed public item,
+    a schema change the crate needs, a new major version of Diesel or
+    diesel-async, a higher minimum Rust or PostgreSQL version, or a change to
+    documented behaviour. `#[doc(hidden)]` items are outside the promise.
+  - Once `0.1.0` is published, `0001`–`0003` are never edited again. Each later
+    schema change is a new numbered migration. A patch release can ship one only
+    if the crate also works without it, such as an index.
+  - A release with upgrade steps adds them to the README's
+    [Upgrading](../README.md#upgrading) section, which is packaged with the crate.
+- **Why:** `cargo update` installs a patch release without asking. A patch that
+  broke the build, or needed a migration nobody had applied, would break a
+  working deployment.
+- **Expected behaviour:** an application on `"0.1"` can run `cargo update` and
+  redeploy without touching its code or its database. An existing installation
+  upgrades by applying the migrations after its last one, then deploying.
+  Editing migrations in place, as reviews 01 to 2026-11-30 did, ends with this
+  release.
+
 ## Release steps
 
-1. Check that the core crate packages and builds from its packaged sources:
-   `cargo publish --dry-run -p pg_task_scheduler`.
-2. Require CI's `consumer` job to pass on the release commit. It packages the
-   core crate with `--locked`, builds a lockfile-free consumer from the unpacked
-   package on Rust 1.88 using exactly the README's Install dependencies and
-   verbatim Enqueue and Worker samples, then runs its task against PostgreSQL
-   14. The same check is runnable locally with `.github/consumer/run.sh`.
-3. Tag the release and push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
+Work from a clean checkout of the release commit. Steps 1 to 3
+change nothing outside it. Steps 4 and 5 are public, and a published version
+can be yanked but not replaced.
+
+1. Package the core crate into an empty directory and check the archive:
+
+   ```sh
+   rm -rf target/package
+   cargo +1.88 package -p pg_task_scheduler --locked
+   tar -tzf target/package/pg_task_scheduler-0.1.0.crate
+   tar -xzOf target/package/pg_task_scheduler-0.1.0.crate \
+     pg_task_scheduler-0.1.0/Cargo.lock | cargo audit --file -
+   sha256sum target/package/pg_task_scheduler-0.1.0.crate
+   ```
+
+   The list must hold `src`, `migrations`, `README.md` and `LICENSE` (§3). Record
+   the commit and the checksum.
+2. Run `.github/consumer/run.sh` against each supported PostgreSQL version. It
+   refuses a checkout with uncommitted files, and an archive whose version or
+   recorded commit is not the one checked out. It then builds a lockfile-free
+   consumer from the unpacked archive on Rust 1.88, using exactly the README's
+   Install dependencies and verbatim samples, and runs its task to `done`. Also
+   require CI's `consumer` (PostgreSQL 14 and 18), `audit`, `msrv` and `test`
+   jobs to pass on the release commit.
+3. Run `cargo publish --dry-run --locked -p pg_task_scheduler`.
+4. Tag the release and push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
    The README's migrations link and both READMEs' git instructions for the
-   admin crate point at it, so they work on release day.
-4. Publish it: `cargo publish -p pg_task_scheduler`.
-5. For the next release, bump:
+   admin crate point at it. Open that migrations link before going on: the
+   published README cannot be corrected without a new release.
+5. Publish it: `cargo publish --locked -p pg_task_scheduler`. Then add the
+   published version to a fresh project from crates.io and run the README's
+   Enqueue and Worker samples once.
+6. For the next release, first decide patch or minor by §13, then bump:
    - both crates' `version`;
    - the admin crate's `pg_task_scheduler` dependency version;
    - every `v0.1.0` in `README.md` and `admin/README.md`.

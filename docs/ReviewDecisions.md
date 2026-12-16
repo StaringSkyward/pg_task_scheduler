@@ -5060,3 +5060,40 @@ stays untouched (entry 130).
 - **Expected behaviour:** `cargo audit` exits 0 on both lockfiles with those two
   warnings, and exits 1 on the previous lockfiles. A new advisory, or a yanked
   crate, fails the next CI run. Rust 1.88 still builds the workspace.
+
+### 145. The consumer check tests the archive built from its own commit
+
+- **Finding:** `.github/consumer/run.sh` unpacked the first
+  `target/package/pg_task_scheduler-*.crate` it found. An older version sorts
+  first, and an archive of the same version from another commit looks the same,
+  so the check could pass on code that was not being released.
+- **Source:** call.
+- **Decision:** `archive.py` picks the archive named for the exact version that
+  `cargo pkgid` reports, and reads `.cargo_vcs_info.json` inside it before
+  anything is extracted. The recorded commit must be `HEAD`, with no uncommitted
+  changes. `run.sh` refuses a checkout with uncommitted or untracked files,
+  because the README and consumer sources come from it. CI empties
+  `target/package` first and runs the job on PostgreSQL 14 and 18. The consumer
+  still starts without a lockfile.
+- **Why:** a release check has to test the bytes that will be released.
+- **Expected behaviour:** an old archive next to the current one is ignored. An
+  archive from another commit, from a dirty tree, or with no recorded commit
+  stops the check with a message naming the problem
+  (`.github/consumer/test_archive.py`, which CI runs). The verified archive
+  processes a task to `done` on Rust 1.88.
+
+### 147. Patch releases keep their promise to `"0.1"`
+
+- **Finding:** `docs/Publishing.md` said any 0.x release may break the API, and
+  the README said the schema may change between 0.x releases. The README also
+  tells users to depend on `"0.1"`, which lets Cargo install any `0.1.x`.
+- **Source:** call.
+- **Decision:** `0.1.x` releases stay compatible with existing code and the
+  existing schema. Breaking changes wait for `0.2.0` or later. Published
+  migrations are frozen, and later schema changes are new numbered migrations.
+  The README's Upgrading section and
+  [Publishing §13](Publishing.md#13-patch-releases-are-compatible-published-migrations-are-frozen)
+  give the same list of what needs a minor release.
+- **Why:** `cargo update` installs a patch release without asking.
+- **Expected behaviour:** docs only. An installation upgrades by applying the
+  migrations after its last one, then deploying.
