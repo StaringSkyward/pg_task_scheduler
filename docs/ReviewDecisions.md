@@ -1,6 +1,6 @@
 # Review Decisions and Expected Behaviour
 
-This records what was decided about each finding of the fourteen
+This records what was decided about each finding of the fifteen
 whole-repository reviews made before the first release, and what each decision
 looks like from outside. Most of the reviews are kept out of the repository, so
 each entry restates its finding.
@@ -41,6 +41,10 @@ each entry restates its finding.
 - **Review 2026-12-16** was run at `876ce13`, main after PR #10 merged, and
   triaged in docs/plans/2026-12-16-release-readiness.md. Entries 134–147 follow
   its findings 1–14 in order.
+- **The beta review of 2026-12-16** was run at `2f07695`, main after PR #11 merged
+  (docs/reviews/whole-repo-review-20261215-002.md), and planned in
+  docs/plans/2026-12-16-beta-readiness.md. Entries 148–152 follow its findings 1–5
+  in order; entry 153 is the recovery exercise it asked for.
 
 It describes the code as shipped. Each entry has a source: **(user)** means the
 user decided it; **(call)** means it was a judgement call, open to change.
@@ -49,7 +53,7 @@ affects. Where a later review changed an entry, that entry ends with a
 **Changed by review 02**, **Changed by review 03** or **Changed by review 04**
 line that says what is different now and links to the later entry. An entry
 that entry 47 changed has a **Changed by entry 47** line in the same way. A
-**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94, 96, 106, 113, 116, 119, 120, 134 or 144) says what that entry
+**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94, 96, 106, 113, 116, 119, 120, 134, 144, 148, 149, 150 or 151) says what that entry
 changed; when it changes one bullet only, it may sit inside that bullet instead
 of ending the entry.
 
@@ -3363,6 +3367,7 @@ version of this repository must be dropped and recreated.
     (`worker::a_failing_reap_keeps_health_degraded_until_a_reap_succeeds`).
   - A retention backlog does not starve the reaper
     (`worker::cleanup_backlog_does_not_starve_reaper`, now with its own loop).
+- **Changed by entry 150:** the tests run 8 at a time.
 
 ### 85. A bulk action is a rolling sweep below the highest visible id
 
@@ -5098,6 +5103,8 @@ stays untouched (entry 130).
   overview's replay links for an LF and a CRLF error, confirmed each, and pressed
   Run again. All four actions replayed the previewed task. The same script
   against `876ce13` replayed the CRLF task from the LF preview.
+- **Changed by entry 148:** the same forms now carry the queue and the task name
+  encoded too.
 
 ### 139. One setting sizes outbox cleanup, and the README says how
 
@@ -5127,6 +5134,8 @@ stays untouched (entry 130).
   run and emit commands; every pending command survives, old and new; and a
   lease that expires meanwhile is recovered
   (`worker::an_aged_outbox_drains_under_load_and_leases_still_recover`).
+- **Changed by entry 149:** the formula no longer divides by the number of
+  schedulers, and that test runs two of them.
 
 ### 140. A count that was cut short never reads as an exact zero
 
@@ -5258,6 +5267,8 @@ stays untouched (entry 130).
     (`role_grants::a_producer_cannot_perform_worker_transitions`).
   - The admin role cannot alter the schema, delete a task or change the audit
     (admin `role_grants::the_admin_role_cannot_alter_the_schema_or_the_audit`).
+- **Changed by entry 151:** the admin recipe names the schema of every object, so it
+  works from a session on any search path.
 
 ### 145. The consumer check tests the archive built from its own commit
 
@@ -5324,3 +5335,127 @@ stays untouched (entry 130).
 - **Why:** `cargo update` installs a patch release without asking.
 - **Expected behaviour:** docs only. An installation upgrades by applying the
   migrations after its last one, then deploying.
+
+## Beta review 2026-12-16: findings
+
+### 148. The forms carry queue and task names encoded
+
+- **Finding:** queue and task names may contain line breaks, and a browser submits
+  every line break in a form field as CRLF. The bulk confirm page, Run again,
+  Continue, pause and resume posted queue names as they were. With one matching
+  task on each of `alpha\nbeta` and `alpha\r\nbeta`, Chrome previewed the first
+  queue and cancelled the task on the second. Entry 138 had fixed this for the
+  error field only.
+- **Source:** call.
+- **Decision:**
+  - Every form posts `queue_base64` and `task_name_base64` (standard base64 of the
+    UTF-8 bytes), as it already posted `error_base64`.
+  - A bulk form also posts `queue_filter=any` or `queue_filter=exact`, so "all
+    queues" is said and never inferred. A raw `queue` or `task_name`, a missing or
+    unknown choice, or an encoding that does not decode is refused with a 400
+    before anything changes.
+  - Pages show a line break in a queue name as `\n` or `\r`, and a backslash as
+    `\\`. Links keep the names in the URL, where percent-encoding is exact.
+  - Ruling: a task name with a line break gets no bulk action, on the link as well
+    as on the form. The operator types the name to confirm, and a browser's text
+    box cannot hold a line break.
+  - Ruling: the confirm page shows the task name as it is, since it can hold no
+    line break, so a backslash is not doubled there.
+- **Why:** a confirmed action must change what the page previewed. Encoding is
+  exact for any name, including ones added before this fix.
+- **Expected behaviour:**
+  - Cancel, replay, Run again and Continue change only the previewed queue, for
+    names that differ only in LF, CRLF or CR and for Unicode ones, and so does
+    each audit row (`actions::a_browser_bulk_action_changes_only_the_previewed_queue`).
+  - Pause and resume change only the queue of their row
+    (`actions::a_browser_pauses_and_resumes_only_the_queue_of_its_row`).
+  - A form without one clear queue changes nothing
+    (`actions::a_form_without_one_clear_queue_changes_nothing`).
+- **Checked in a browser:** on 2026-12-16, headless Chrome 159 drove
+  `pg-task-admin` through cancel, replay, Run again, pause and resume for six queue
+  names, all queues, an exact error, and Continue by the same and by another
+  operator. All 115 checks of the changed rows and audit entries passed.
+
+### 149. Outbox cleanup is sized for schedulers whose passes overlap
+
+- **Finding:** the sizing guide divided the outbox batch by the number of
+  schedulers. Each scheduler keeps its own cursor and reads the same ordered
+  window before it skips locked rows, so schedulers that clean at the same moment
+  spend their batches on the same rows.
+- **Source:** call.
+- **Decision:** `batch_size` starts at 2 × peak commands per second across the
+  schema × `reaper_interval` in seconds, the same on every scheduler: 10,000 for
+  250 commands a second, even with four instances. The README, `Retention::batch_size`
+  and the retention pass say so. The cleanup statements are unchanged. The README
+  also says the overdue query's 100,000 means "at least".
+- **Why:** with four overlapping schedulers, 200 newly overdue rows a pass and a
+  batch of 100, every pass left 100 rows more than the last. A batch of 400 drained
+  the backlog.
+- **Expected behaviour:**
+  - With every scheduler overlapping, the documented batch drains an aged backlog
+    under continuing arrivals and deletes no pending row
+    (`maintenance::the_documented_outbox_batch_drains_when_every_scheduler_overlaps`).
+    Ruling: only the documented batch is asserted. Asserting that the small one
+    falls behind would require schedulers to keep duplicating work.
+  - Two schedulers drain an aged outbox while tasks go on emitting commands, every
+    unacknowledged command survives, and a lease that expires meanwhile is recovered
+    (`worker::an_aged_outbox_drains_under_load_and_leases_still_recover`).
+
+### 150. The tests run eight at a time
+
+- **Finding:** the default test run did not repeat. At 14 threads the review saw
+  two failures against PostgreSQL's default 100 connections: the listener test was
+  refused a connection ("too many clients"), and in
+  `worker::healthy_task_in_a_batch_with_a_bad_payload_runs` the healthy task was not
+  done within 20 s.
+- **Source:** call.
+- **Decision:**
+  - Cargo and nextest run 8 tests at a time. `claim_loop` stays exclusive in
+    nextest.
+  - When the second test times out, it prints the task and attempt rows, the
+    worker's health, the pool's state and PostgreSQL's waits. Its assertions and
+    its deadline are unchanged.
+  - Ruling: a worker still does not retry a finalizer whose connection is refused.
+    The reaper recovers that task after the lease, as documented; the cost is one
+    lease of delay and a second run.
+- **Why:** both failures had one cause. In a captured stall, the claim committed and
+  4 ms later the server refused two connections: one to finish the healthy task, one
+  to dead-letter the bad one. Both tasks then stayed `running` until their 60 s
+  lease.
+- **Also fixed:** in the first matrix, one run on PostgreSQL 14 failed at
+  `bulk::dropped_bulk_replay_releases_locks_and_keeps_prior_batches`. The test asked
+  "is this row locked?" by locking it. A replay batch that ran at that moment skipped
+  the row (`SKIP LOCKED`) and finished, so the lock it was waiting for was never
+  held. The probe now waits until the replay's session is blocked. The code under
+  test was right.
+- **Expected behaviour:** `cargo test --workspace --all-features` passes three times
+  in a row on PostgreSQL 14 and on 18, then `cargo nextest run` once on each. On
+  2026-12-16, at `37d436d`, all eight runs passed: 642 tests a run with Cargo and 632
+  with nextest, 66 to 73 sessions at most, and no connection refused.
+
+### 151. The admin grants name their schema
+
+- **Finding:** the admin README's recipe granted on unqualified names, and told
+  users of a dedicated schema to change `SCHEMA public` and set the role's
+  `search_path`. Run from a session on the default path, it stopped at
+  `function queue_is_identifier(text) does not exist`. The test set the path for
+  both the granting session and the role, so it passed.
+- **Source:** call.
+- **Decision:** every function and table in the recipe, the `cron` ones included, is
+  written `public.name`. A dedicated schema means replacing `public` everywhere, then
+  `ALTER ROLE task_admin SET search_path`, which applies from the role's next login.
+- **Expected behaviour:** `admin/tests/role_grants.rs` reads the recipe, puts the test's
+  schema in place of `public`, runs it from a fresh session on the default path, and
+  logs in as the role with nothing else setting its path. Every page and action works,
+  with and without `cron`, on PostgreSQL 14 and 18.
+
+### 152. The docs build without the pool features
+
+- **Finding:** `SchedulerPool`'s docs linked to diesel-async's `PoolableConnection`,
+  which exists only when one of its pool features is on. Documentation built by someone
+  who implements their own pool, without default features, had a broken link.
+- **Source:** call.
+- **Decision:** name it as code, not a link. The warning about abandoned transactions
+  is unchanged. CI builds the core docs with warnings denied, once without default
+  features and once with all of them.
+- **Expected behaviour:** both builds pass (CI's `docs` job).
