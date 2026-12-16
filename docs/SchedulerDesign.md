@@ -120,8 +120,9 @@ The claim and due indexes lead with `queue`:
 | `queue_tasks_failed_name_idx (task_name, status, completed_at DESC, id DESC) WHERE dead/cancelled` | bulk replay; Failed and Cancelled lists filtered by name |
 
 The last two are partial on `dead`/`cancelled`, so enqueue, claim and completion
-never maintain them. `queue_task_attempts` has no index beyond its primary key,
-`queue_task_attempts_task_idx` and `queue_task_attempts_started_idx`: closing an
+never maintain them. `queue_task_attempts` has no index beyond its primary key
+`(task_id, lock_token)`, which serves every lookup by task, and
+`queue_task_attempts_started_idx`: closing an
 attempt sets `finished_at`, `outcome` and `error`, and an index on any of them
 would make every close a non-HOT update that writes all of the table's indexes (`performance::attempt_close_stays_hot_eligible`). The overview's
 failed-attempt groups read the newest attempts through

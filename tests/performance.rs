@@ -861,8 +861,10 @@ async fn attempt_close_stays_hot_eligible() {
     .get_results::<IndexDef>(&mut conn)
     .await
     .unwrap();
-    assert!(
-        defs.len() >= 3,
+    // The primary key and queue_task_attempts_started_idx.
+    assert_eq!(
+        defs.len(),
+        2,
         "{:?}",
         defs.iter().map(|d| &d.def).collect::<Vec<_>>()
     );

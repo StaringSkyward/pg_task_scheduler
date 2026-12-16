@@ -63,7 +63,7 @@ migration 0001 for entry 89's payload relation and entry 91's attempt-close CHEC
 migration 0001 for entries 106 and 119's outbox relations, 0002 for entry 113's rejection relation and 0003
 for entry 122's schedule audit columns. Review 2026-12-15 edited migration 0001
 for entry 126's `queue_installation` relation. Review 2026-12-16 edited migration 0003 for entry 141's
-index. A database built by an earlier
+index and 0001 for entry 146's. A database built by an earlier
 version of this repository must be dropped and recreated.
 
 ## Review 01: findings
@@ -5279,6 +5279,35 @@ stays untouched (entry 130).
   stops the check with a message naming the problem
   (`.github/consumer/test_archive.py`, which CI runs). The verified archive
   processes a task to `done` on Rust 1.88.
+
+### 146. `queue_task_attempts_task_idx` is gone; the primary key does its work
+
+- **Finding:** `queue_task_attempts` had an index on `(task_id, attempt_no)`
+  beside its primary key on `(task_id, lock_token)`. No query filters or sorts by
+  `attempt_no`, yet every claim wrote both.
+- **Source:** call.
+- **Decision:** remove the index. Migration `0001` is unreleased and was edited
+  in place.
+- **Why:** measured on PostgreSQL 18.3 with 300,000 finished tasks and 600,000
+  attempts, both schemas side by side:
+
+  | | with | without |
+  | --- | --- | --- |
+  | attempts indexes (heap 57 MB) | 48 MB | 30 MB |
+  | claim and complete, median of 5 rounds of 20,000 tasks | 2,253 tasks/s | 2,271 tasks/s |
+  | WAL per claimed and completed task, round 0 | 1,717 bytes | 1,631 bytes |
+  | retention delete of 10,000 tasks, 3 rounds | 239 to 257 ms | 222 to 234 ms |
+  | one task's history; the same, paged | 0.006; 0.007 ms | 0.006; 0.007 ms |
+  | delete cascade from one task | 0.009 ms | 0.010 ms |
+
+  Throughput differs by less than its noise (2,001 to 3,265 tasks/s between
+  rounds). The gain is storage and WAL, and no read is slower. Without the index
+  the cascade's foreign-key lookup uses the primary key; nothing else had used
+  the index.
+- **Expected behaviour:** a page of a long history reads one page of the primary
+  key (`performance::task_history_pages_read_one_page_of_a_long_history`), and
+  closing an attempt stays eligible for a HOT update
+  (`performance::attempt_close_stays_hot_eligible`).
 
 ### 147. Patch releases keep their promise to `"0.1"`
 

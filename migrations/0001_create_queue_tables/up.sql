@@ -180,9 +180,7 @@ CREATE TABLE queue_task_attempts (
         CHECK ((error IS NOT NULL) = coalesce(outcome IN ('retry', 'dead', 'lease_expired', 'cancelled'), false))
 );
 
-CREATE INDEX queue_task_attempts_task_idx
-    ON queue_task_attempts (task_id, attempt_no);
-
+-- Lookups by task (history, the delete cascade) use the primary key, which leads with task_id.
 CREATE INDEX queue_task_attempts_started_idx
     ON queue_task_attempts (started_at DESC);
 
