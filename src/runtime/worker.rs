@@ -90,14 +90,25 @@ impl<P: SchedulerPool> Scheduler<P> {
     ///
     /// It has no error path. Startup and claim failures surface through
     /// [`Scheduler::health`] (`Degraded`, with `last_error`) while the runtime keeps retrying.
-    pub async fn run_until_shutdown(self, cancel: CancellationToken) {
-        let Scheduler {
-            pool,
-            registry,
-            config,
-            health_tx,
-        } = self;
-        let health = StoppedOnDrop(Arc::new(HealthTracker::new(health_tx)));
+    ///
+    /// Health is `Stopped` once the returned future has finished or been dropped, even if it was
+    /// never polled.
+    pub fn run_until_shutdown(
+        self,
+        cancel: CancellationToken,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        // Made before the future exists: an `async fn` would make it at the first poll.
+        let health = StoppedOnDrop(Arc::new(HealthTracker::new(self.health_tx)));
+        Self::run(self.pool, self.registry, self.config, health, cancel)
+    }
+
+    async fn run(
+        pool: P,
+        registry: Registry,
+        config: Config,
+        health: StoppedOnDrop,
+        cancel: CancellationToken,
+    ) {
         let config = Arc::new(config);
         let names = registry.task_names();
         let queues: Vec<_> = config
@@ -467,10 +478,12 @@ async fn claim_cycle<P: SchedulerPool>(
             continue;
         };
         let sent = Instant::now();
+        // `bounded` commits before it returns the batch, so no handler runs on a lease that a
+        // rollback could hand out again; a failed commit drops the batch.
         let batch = timed(
             "claim",
             bounded(&mut conn, config.stall_timeout, async |c| {
-                store::claim(
+                store::claim_in_transaction(
                     c,
                     &config.worker_id,
                     &queue.name,
@@ -1274,7 +1287,9 @@ async fn retention_loop<P: SchedulerPool>(pool: P, config: Arc<Config>, cancel: 
 
 /// Drain task-retention batches until no status batch is full, then clean one bounded outbox
 /// window in a separate transaction. The outbox cursor carries across passes, so an old pending
-/// backlog is walked past a window per pass. Outbox cleanup gets its own commit boundary: its
+/// backlog is walked past a window per pass. That one window also limits the rate: at most
+/// `retention.batch_size` rows per `reaper_interval` (1,000 per 20 s by default, 50 a second),
+/// less the pending and locked rows in it. Outbox cleanup gets its own commit boundary: its
 /// failure is counted and logged but never rolls back task deletes or aborts the task drain.
 async fn retention_pass<P: SchedulerPool>(
     pool: &P,

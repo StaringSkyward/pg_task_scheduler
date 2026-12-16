@@ -1,5 +1,5 @@
-//! Bounded, keyset-paged task lists and task detail for the admin pages. Every list returns at
-//! most `limit` rows through an index. A filter that matches few rows, such as an exact error, or
+//! Bounded, keyset-paged task lists for the admin pages, and one task with its full history. Every
+//! list returns at most `limit` rows through an index. A filter that matches few rows, such as an exact error, or
 //! a missing one, can scan many index entries to fill a page.
 
 use std::num::NonZeroU32;
@@ -261,7 +261,7 @@ pub const FAILED_BY_NAME: &str = select!(
 );
 
 /// The `limit + 1` rows fetched so the page can tell whether more follow. Cannot overflow.
-fn lookahead(limit: NonZeroU32) -> i64 {
+pub(super) fn lookahead(limit: NonZeroU32) -> i64 {
     i64::from(limit.get()) + 1
 }
 
@@ -274,11 +274,11 @@ fn rows(raw: Vec<Row>) -> Result<Vec<TaskRow>, SchedulerError> {
 }
 
 /// Keep `limit` of the `limit + 1` fetched rows; `next` is set iff one was left over.
-fn page<C>(
-    mut items: Vec<TaskRow>,
+pub(super) fn page<T, C>(
+    mut items: Vec<T>,
     limit: NonZeroU32,
-    cursor: impl Fn(&TaskRow, usize) -> Result<C, SchedulerError>,
-) -> Result<Page<TaskRow, C>, SchedulerError> {
+    cursor: impl Fn(&T, usize) -> Result<C, SchedulerError>,
+) -> Result<Page<T, C>, SchedulerError> {
     let limit = usize::try_from(limit.get())
         .map_err(|_| SchedulerError::Invariant("page limit does not fit in usize"))?;
     let more = items.len() > limit;
@@ -479,7 +479,9 @@ pub struct TaskDetail {
 }
 
 /// The task with this id and its history, if it exists. Each action's `affected` counts at most
-/// `count_cap` tasks.
+/// `count_cap` tasks. This reads the whole history, which releases and replays can make long;
+/// [`attempts_page`](super::attempts_page) and [`task_actions_page`](super::task_actions_page)
+/// read it a page at a time.
 pub async fn task_detail(
     conn: &mut AsyncPgConnection,
     id: TaskId,

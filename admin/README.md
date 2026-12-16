@@ -250,34 +250,39 @@ attempts, write audit rows and the tasks each action changed, delete a replayed
 task's error, and add or remove pauses:
 
 ```sql
-CREATE ROLE pg_task_admin LOGIN PASSWORD '...';
-GRANT USAGE ON SCHEMA public TO pg_task_admin;   -- the schema holding the queue tables
+CREATE ROLE task_admin LOGIN PASSWORD '...';
+GRANT USAGE ON SCHEMA public TO task_admin;   -- the schema holding the queue tables
 -- every write's identifier and non-blank CHECKs call these; PUBLIC has them by default
-GRANT EXECUTE ON FUNCTION queue_is_identifier(text), queue_is_nonblank(text) TO pg_task_admin;
+GRANT EXECUTE ON FUNCTION queue_is_identifier(text), queue_is_nonblank(text) TO task_admin;
 -- pages
 GRANT SELECT ON queue_tasks, queue_task_payloads, queue_task_errors,
                 queue_task_attempts, queue_admin_actions, queue_admin_action_tasks,
                 queue_workers, queue_worker_statuses, queue_worker_labels,
                 queue_worker_errors, queue_worker_queues, queue_worker_queue_finishes,
-                queue_worker_task_names, queue_pauses TO pg_task_admin;
+                queue_worker_task_names, queue_pauses TO task_admin;
 -- actions: cancel and replay; cancel closes the attempt (an upsert); replay deletes
 -- the task's error; audit rows and the tasks each action changed; pause and resume
-GRANT UPDATE ON queue_tasks TO pg_task_admin;
-GRANT INSERT, UPDATE ON queue_task_attempts TO pg_task_admin;
-GRANT INSERT ON queue_admin_actions, queue_admin_action_tasks TO pg_task_admin;
-GRANT DELETE ON queue_task_errors TO pg_task_admin;
-GRANT INSERT, DELETE ON queue_pauses TO pg_task_admin;
+GRANT UPDATE ON queue_tasks TO task_admin;
+GRANT INSERT, UPDATE ON queue_task_attempts TO task_admin;
+GRANT INSERT ON queue_admin_actions, queue_admin_action_tasks TO task_admin;
+GRANT DELETE ON queue_task_errors TO task_admin;
+GRANT INSERT, DELETE ON queue_pauses TO task_admin;
 -- only with the `cron` feature (/api/jobs): list, with each job's rejection; pause,
 -- resume and delete lock the job row (FOR UPDATE needs UPDATE), then add or remove
 -- its pause or delete it (the cascade removes the cursor and the rejection), and
 -- write the audit row granted above
-GRANT SELECT, UPDATE, DELETE ON scheduler_jobs TO pg_task_admin;
-GRANT SELECT ON scheduler_job_cursors, scheduler_job_rejections TO pg_task_admin;
-GRANT SELECT, INSERT, DELETE ON scheduler_job_pauses TO pg_task_admin;
+GRANT SELECT, UPDATE, DELETE ON scheduler_jobs TO task_admin;
+GRANT SELECT ON scheduler_job_cursors, scheduler_job_rejections TO task_admin;
+GRANT SELECT, INSERT, DELETE ON scheduler_job_pauses TO task_admin;
 ```
 
+If the queue has [a schema of its own](../README.md#database-roles), put its name
+in place of `public` and let the role find it:
+`ALTER ROLE task_admin SET search_path = task_queue;`.
+
 These grants are checked by `admin/tests/role_grants.rs`, which reads this
-recipe and runs every page and action as such a role.
+recipe and runs every page and action as such a role. It also checks that the role
+cannot alter the schema, delete a task, or change or delete an audit row.
 A role with only the `SELECT` grants can view the pages but not act.
 
 Reads (the pages, the JSON API's reads, the bulk confirm page's count and
@@ -314,7 +319,7 @@ keys, which map onto it. Unknown TOML keys are an error.
 | `public_origin` | `public_origin` | none | The exact browser-facing origin that an `Origin`-only request must equal, regardless of proxy use. A bare `http://` or `https://` origin with a valid host and optional port, and no userinfo, trailing slash, path, query or fragment; must match `Origin` exactly. |
 | `refresh_seconds` | `refresh_seconds` | 10 | Page auto-refresh; 0 turns it off. |
 | `overview_cache` | `overview_cache_seconds` | 5 s | The overview is computed at most once per this, shared by every viewer. |
-| `page_size` | (none) | 50 | Rows per list page; positive. |
+| `page_size` | (none) | 50 | Rows per list page, and per page of a task's attempts and of its actions; positive. |
 | `statement_timeout` | `statement_timeout_seconds` | 5 s | Limit on each read statement and lock wait, on idle time inside a read's transaction, and on each wait for a pool connection; a stricter host setting is kept. 0 means no bound and keeps the host's settings; a positive value rounds up to whole milliseconds. |
 | `overview.window` | `window_seconds` | 1 h | How far back the Done and Dead columns and the failure groups look. |
 | `overview.count_cap` | `count_cap` | 10,000 | Most rows any count reads (positive); larger counts show as `10,000+`. Also caps the bulk confirm count. |
@@ -339,7 +344,7 @@ Standalone-only keys:
 A full file:
 
 ```toml
-database_url = "postgres://pg_task_admin:...@db/app"
+database_url = "postgres://task_admin:...@db/app"
 bind = "127.0.0.1:8080"
 pool_size = 4
 base_path = ""
@@ -377,7 +382,7 @@ strings, so any name works, `/`, `&` and `#` included.
 | `GET /tasks/:id` | A task, its payload, every attempt, and its admin actions. An invalid key is shown as stored, with why it is invalid. |
 | `POST /tasks/:id/cancel`, `/tasks/:id/replay` | Form posts with a `reason`; redirect back to the task. |
 | `POST /queues/pause`, `/queues/resume` | Form posts with `queue` and `reason`; redirect to the overview. |
-| `GET /bulk?action=cancel\|replay&task_name=…[&queue=…][&error_filter=any\|missing\|exact[&error=…]]`, `POST /bulk` | Confirm page with the capped match count, then one budgeted run. The error filter is for `replay` only, and `error` is only for `exact` (400 otherwise); a cancel with a `missing` or `exact` filter is 400. When the budget ran out, Continue posts only the `action_id` and runs more batches of the same action; otherwise Run again starts a new action with the same filters (rows locked by other work are skipped). |
+| `GET /bulk?action=cancel\|replay&task_name=…[&queue=…][&error_filter=any\|missing\|exact[&error=…]]`, `POST /bulk` | Confirm page with the capped match count, then one budgeted run. The error filter is for `replay` only, and `error` is only for `exact` (400 otherwise); a cancel with a `missing` or `exact` filter is 400. The forms post the error as `error_base64` (base64 of its UTF-8 text) instead of `error`, because a browser rewrites line breaks in form values; a posted `error`, or an `error_base64` that does not decode, is 400 and starts nothing. When the budget ran out, Continue posts only the `action_id` and runs more batches of the same action, for the operator who started it only (403 for anyone else, with nothing changed); otherwise Run again starts a new action with the same filters (rows locked by other work are skipped). |
 | `GET /api/tasks/:id` | The task as JSON. `task_key` is `{"valid": "<key>"}`, or `{"invalid": {"text": "...", "error": "..."}}` when the stored key breaks the identifier rule (possible only in a database whose identifier CHECK was dropped by hand): its text, and why it is invalid. `payload` is `{"json": <arguments>}`, or `{"unreadable": {"text": "...", "error": "..."}}` when the stored payload does not parse: its text as PostgreSQL prints it, and why it does not parse. |
 | `POST /api/tasks/:id/replay` | JSON body `{"reason": "…"}`; 204, 400 if the reason is blank, or 409 if the task is not dead or cancelled. |
 | `GET /api/jobs` | Cron schedules (`cron` feature only). |

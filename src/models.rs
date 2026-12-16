@@ -578,7 +578,9 @@ pub struct Retention {
     pub dead: Duration,
     /// Published outbox rows are kept this long after creation, once published. Default 7 days.
     pub outbox_published: Duration,
-    /// Most rows one delete statement removes. Default 1000.
+    /// Most rows one delete statement removes. Default 1000. It also limits how many outbox
+    /// rows one retention pass looks at, so with the default `reaper_interval` of 20 s each
+    /// scheduler clears at most 50 a second: raise it if tasks emit commands faster.
     pub batch_size: NonZeroU32,
 }
 
@@ -733,6 +735,9 @@ impl LeaseDuration {
 
 /// How many attempts a task gets before it is marked `dead`; at least 1. Build one
 /// with `MaxAttempts::try_from(5u32)`. The default is 3.
+///
+/// A claim spends an attempt before its handler starts, so a task whose leases keep expiring can
+/// go `dead` without its handler ever running. A shutdown release gives its attempt back.
 //
 // Private `NonZeroI32` with the invariant `>= 1`, enforced by every constructor — so the
 // stored-`i32` conversion is total.

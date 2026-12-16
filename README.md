@@ -5,8 +5,9 @@ using Diesel, `diesel-async`, and Tokio. PostgreSQL is the system of record for
 task state, scheduling, retries, ownership, and completion. Immediate tasks,
 scheduled tasks, and retries all use the same `due_at` mechanism.
 
-**Status: early alpha.** The API and the database schema may change between 0.x
-releases.
+**Status: early alpha.** The API and the database schema may change in a new minor
+release (0.2.0, 0.3.0). Patch releases (0.1.x) stay compatible; see
+[Upgrading](#upgrading).
 
 Requires PostgreSQL 14 or later, Rust 1.88 or later, Tokio, Diesel 2.3 and
 `diesel-async` 0.9. The migrations require a UTF8 database, and fail at once in
@@ -18,9 +19,11 @@ workers and the admin UI.
 
 ## Install
 
-1. Add the direct dependencies. `deadpool` is the default pool. For `bb8` or `mobc`, set
-   `default-features = false, features = ["bb8"]` (or `"mobc"`) on
-   `pg_task_scheduler` and use the same feature on `diesel-async`:
+1. Add the direct dependencies. `deadpool` is the default pool. For `bb8`, set
+   `default-features = false, features = ["bb8"]` on `pg_task_scheduler` and
+   use the same feature on `diesel-async`. Any other pool needs its own
+   `SchedulerPool` implementation, which must discard a connection returned with
+   an open transaction (see that trait's docs):
 
    ```toml
    [dependencies]
@@ -37,12 +40,13 @@ workers and the admin UI.
 
 2. Apply the packaged `migrations/` in order, as the role that owns the schema.
    The [Database Schema](#database-schema) section has the Diesel CLI recipe.
-3. Run producers and workers as that owning role. This is the supported setup in
-   0.1.0; a restricted runtime role is untested. The admin crate has its own
-   grant recipe (see [admin/README.md](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/admin/README.md)).
+3. In production, give producers, workers and the outbox relay roles of their own
+   that cannot change the schema (see [Database roles](#database-roles)). Running
+   everything as the owning role also works.
 4. Run connections at `READ COMMITTED` (see [Enqueue](#enqueue)).
-5. Set `search_path` to the schema the migrations were applied to, for example
-   with `options=-c%20search_path%3Dapp` in the connection URL.
+5. Set `search_path` to the schema the migrations were applied to, on each role
+   (see [Database roles](#database-roles)) or with
+   `options=-c%20search_path%3Dapp` in the connection URL.
 6. Set `tcp_user_timeout` and keepalives on every connection, for example
    `postgres://user:password@host/app?options=-c%20search_path%3Dapp&tcp_user_timeout=30&keepalives=1&keepalives_idle=30`.
    `tcp_user_timeout` is in seconds and applies on Linux only. libpq-based tools
@@ -77,14 +81,24 @@ workers and the admin UI.
   per task row. Replaying a dead or cancelled task, or reusing a key after
   retention, runs the handler again, so a write must check what it changed
   instead of assuming it happens once.
-- **At-least-once external effects:** a worker can perform a remote effect and
-  crash before recording completion, and the retry performs it again. A
-  non-idempotent effect needs deduplication on the receiving side, keyed to the
-  logical effect (for example by `task_key`). Fencing by `lock_token` does not
-  replace it: it only rejects a stale write from an earlier owner, and a retry
-  carries a newer token, so it passes the fence. Tokens are ordered per task
-  row, and a `task_key` can be reused after retention, so scope a remote fence
-  to the task id.
+- **External effects can happen zero, one or several times:** `max_attempts`
+  limits attempts, not effects. A claim spends an attempt before its handler
+  starts, so a worker that dies in between, or a lease that expires, can use up
+  the budget with the handler never run: the task is `dead` with no effect. A
+  worker can also perform a remote effect and crash before recording completion,
+  and a retry then performs it again. A release at shutdown gives its attempt
+  back, so a handler can start more than `max_attempts` times.
+  - Deduplicate a non-idempotent effect on the receiving side, keyed to the
+    logical effect (for example by `task_key`). Fencing by `lock_token` does not
+    replace this: it only rejects a stale write from an earlier owner, and a
+    retry carries a newer token, so it passes the fence. Tokens are ordered per
+    task row, and a `task_key` can be reused after retention, so scope a remote
+    fence to the task id.
+  - Watch for `dead` tasks, and replay the ones whose effect must happen (see
+    [Operations](#operations)). Nothing retries a `dead` task by itself.
+  - Once a completion commits with its [outbox](#transactional-outbox) command,
+    the task is `done` and will not run again. Delivering the command is then
+    your relay's job: it delivers at least once, for as long as it keeps running.
 - **Best-effort priority:** `FOR UPDATE SKIP LOCKED` can skip a locked
   high-priority task and run a lower one. Priority applies within a queue; use
   queues to isolate work that must not starve.
@@ -132,9 +146,6 @@ must not insert or transition tasks, attempts or outbox rows. Producers in other
 languages are unsupported in 0.1.0, and the crate does not validate rows written
 behind its back.
 
-Roles that write the queue tables need EXECUTE on `queue_is_identifier(text)`,
-which PUBLIC has by default.
-
 For a Diesel host, run this from the host crate's root after adding the dependency.
 It locates the packaged source with Cargo, and copies `0001` and `0003` (required by
 the core crate) into ordered host migrations. Uncomment the `0002` lines when using
@@ -159,6 +170,122 @@ cp "$crate_dir/migrations/0003_admin/up.sql" \
 export DATABASE_URL='postgres://user:password@localhost/app?options=-c%20search_path%3Dapp'
 diesel migration run
 ```
+
+## Database roles
+
+Keep the queue in a schema of its own, owned by a role that only runs migrations.
+Then a compromised or buggy application cannot drop a table, and a producer cannot
+mark a task done. As a superuser, create the schema and the roles; keep only the
+ones you use:
+
+```sql
+CREATE ROLE task_migrator LOGIN PASSWORD '...';
+CREATE ROLE task_producer LOGIN PASSWORD '...';
+CREATE ROLE task_worker LOGIN PASSWORD '...';
+CREATE ROLE task_relay LOGIN PASSWORD '...';
+CREATE SCHEMA task_queue AUTHORIZATION task_migrator;
+-- the crate's SQL names no schema, so each role must find this one
+ALTER ROLE task_migrator SET search_path = task_queue;
+ALTER ROLE task_producer SET search_path = task_queue;
+ALTER ROLE task_worker SET search_path = task_queue;
+ALTER ROLE task_relay SET search_path = task_queue;
+```
+
+If a role also uses your application's tables, list both schemas
+(`SET search_path = app, task_queue`). Every schema on the path must be one that
+only trusted roles can create objects in: an object there could stand in for the
+queue's. In PostgreSQL 14, and in databases upgraded from it, any role can create
+objects in `public`.
+
+Apply the migrations as `task_migrator`, then, still as that role, grant:
+
+```sql
+GRANT USAGE ON SCHEMA task_queue TO task_producer, task_worker, task_relay;
+-- the identifier CHECKs call this (PUBLIC can by default)
+GRANT EXECUTE ON FUNCTION queue_is_identifier(text) TO task_producer, task_worker;
+
+-- producer: enqueue, and read back the task a repeated key names. It can set only
+-- these columns, so a new task always starts queued and unclaimed
+GRANT SELECT ON queue_tasks, queue_task_payloads TO task_producer;
+GRANT INSERT (task_key, task_name, priority, due_at, max_attempts, queue)
+    ON queue_tasks TO task_producer;
+GRANT INSERT ON queue_task_payloads TO task_producer;
+
+-- worker: claim, heartbeat, finish, reap, and delete old tasks
+GRANT SELECT ON queue_installation, queue_pauses, queue_task_payloads TO task_worker;
+GRANT SELECT, UPDATE, DELETE ON queue_tasks TO task_worker;
+GRANT SELECT, INSERT, UPDATE ON queue_task_attempts, queue_task_errors TO task_worker;
+-- worker: emit outbox commands, and delete old published ones
+GRANT SELECT, INSERT, UPDATE, DELETE ON queue_outbox TO task_worker;
+GRANT INSERT ON queue_outbox_topics, queue_outbox_payloads TO task_worker;
+GRANT SELECT, INSERT ON queue_outbox_pending TO task_worker;
+-- worker: its own rows in the worker registry
+GRANT SELECT, INSERT, UPDATE, DELETE ON queue_workers, queue_worker_labels,
+    queue_worker_errors, queue_worker_queues, queue_worker_queue_finishes TO task_worker;
+GRANT SELECT, INSERT, UPDATE ON queue_worker_statuses TO task_worker;
+GRANT SELECT, INSERT, DELETE ON queue_worker_task_names TO task_worker;
+
+-- relay: poll (FOR UPDATE needs UPDATE), then delete the pending row
+GRANT SELECT ON queue_outbox, queue_outbox_topics, queue_outbox_payloads TO task_relay;
+GRANT SELECT, UPDATE, DELETE ON queue_outbox_pending TO task_relay;
+```
+
+With the `cron` feature, a worker also creates each schedule's tasks:
+
+```sql
+GRANT EXECUTE ON FUNCTION queue_is_nonblank(text) TO task_worker;
+GRANT INSERT (task_key, task_name, due_at, max_attempts, queue) ON queue_tasks TO task_worker;
+GRANT INSERT ON queue_task_payloads TO task_worker;
+GRANT SELECT, UPDATE ON scheduler_jobs, scheduler_job_cursors TO task_worker;
+GRANT SELECT ON scheduler_job_pauses TO task_worker;
+GRANT SELECT, INSERT ON scheduler_job_rejections TO task_worker;
+-- if it also defines schedules, with `jobs::ensure_job`
+GRANT INSERT ON scheduler_jobs, scheduler_job_cursors, scheduler_job_pauses TO task_worker;
+GRANT DELETE ON scheduler_job_rejections TO task_worker;
+```
+
+- **Nothing is needed on sequences:** the ids are identity columns.
+- **A process with two jobs needs both sets.** A handler that enqueues follow-up
+  tasks needs the producer's grants on the worker's role. A handler's role also
+  needs whatever your own tables require.
+- **Operators' actions are separate.** `store::cancel`, `queue::replay`, bulk
+  actions and pauses write the audit tables, which none of these roles can. They
+  need the admin UI's role: see
+  [its recipe](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/admin/README.md#database-role).
+  That role can cancel or replay any task, so keep the admin endpoint on a private
+  address, behind authentication and TLS.
+- **Wakeups are not access-controlled.** `NOTIFY queue_available` is open to every
+  role of the database. It carries no data, and a false wakeup costs one claim.
+- **After an upgrade** with new migrations, run the grants again from that version's
+  README.
+
+`tests/role_grants.rs` reads this section, runs each role's work with it, and checks
+that the runtime roles cannot alter the schema and that a producer cannot perform a
+worker's transitions.
+
+## Upgrading
+
+`pg_task_scheduler = "0.1"` accepts every `0.1.x`, so `cargo update` can move you to
+a newer patch release at any time. Each change therefore ships in one of two ways:
+
+| Release | Can contain | What you do |
+| --- | --- | --- |
+| Patch (`0.1.x`) | Fixes and additions that compile against your code and run on the schema you already have. It can include a migration only if the crate also works without it, such as an index. | Update. Apply any new migration when it suits you. |
+| Minor (`0.2.0` or later) | Anything else: a changed or removed public item, a schema change the crate needs, a new major version of Diesel or diesel-async, a higher minimum Rust or PostgreSQL version, or a change to documented behaviour. | Change the version requirement and follow that release's upgrade steps. |
+
+Published migrations never change. Later schema changes arrive as new numbered
+directories in `migrations/`, so an existing database needs only the ones after the
+last it applied. To upgrade:
+
+1. Read this section at the new version's tag. It lists each release that has
+   upgrade steps. 0.1.0 is the first release, so there are none yet.
+2. Copy the new migration directories into your own migrations, as you did for
+   `0001`.
+3. Apply them, then deploy the new version, unless the release's steps give another
+   order.
+
+A database created from an unreleased commit has no upgrade path: drop it and
+install `0001` onwards.
 
 ## Enqueue
 
@@ -610,7 +737,9 @@ DELETE FROM queue_outbox_pending WHERE outbox_id = ANY($1)
 ```
 
 A crash before that commit leaves the commands pending, so delivery is at least
-once and receivers must deduplicate by `command_key`. Publication time is not
+once and receivers must deduplicate by `command_key`. The scheduler never delivers
+or retries a command: its task is already `done`, so if the relay stops, commands
+wait in `queue_outbox_pending` until it runs again. Monitor the relay's lag. Publication time is not
 recorded. Once published, a row is kept for `Retention::outbox_published` after
 its creation; pending rows are never deleted by retention.
 
@@ -671,6 +800,17 @@ no tasks, only a valid name. `store::paused_queues` lists the pauses.
   [Operations](#operations)). Keep (instances × pool size) under PostgreSQL's
   `max_connections`, with room to spare.
 - A `claim_batch_size` above a queue's limit gains nothing.
+- If your tasks emit outbox commands, size `Retention::batch_size` for them. Task
+  cleanup runs until nothing expired is left, but outbox cleanup looks at only one
+  batch per pass: by default 1,000 rows every 20 s (`reaper_interval`), or 50 rows
+  a second for each scheduler on the schema. Pending rows past the retention
+  period and rows locked elsewhere use up part of that. Above that rate the table
+  grows for ever. Choose `batch_size` ≥ 2 × commands per second ×
+  `reaper_interval` in seconds ÷ schedulers: for 250 commands a second on one
+  scheduler, 10,000. In our measurement (PostgreSQL 18, 1 KB payloads) a batch of
+  10,000 took 0.2 to 0.4 s and one of 50,000 took 1 to 1.6 s; a batch must finish
+  within `stall_timeout` (30 s). Raise `batch_size` rather than shorten
+  `reaper_interval`, which also sets how often leases are reaped.
 - A claim whose worker registers few names, among a deep backlog of due tasks
   with other names, scans past those tasks, and `next_due_in` pays the same.
   Give handler sets that do not overlap their own queues (see
@@ -689,7 +829,23 @@ Poll `store::queue_stats` on a timer and publish the values as gauges (see
 | `tasks_dead_total`, `leases_lost_total`, `leases_expired_total` | handler bugs, or a lease too short for the work | fix the handler or raise `lease_duration` |
 | `tasks_released_total` | rises at deploys, which is expected | outside deploys, look for restart loops |
 | one task name released at every deploy, with `running` above zero between deploys | probably hung: releases never count attempts | add a timeout in the handler |
+| overdue outbox rows (the query below) growing | published rows are outliving their retention: outbox cleanup cannot keep up | raise `Retention::batch_size` (see [Sizing workers](#sizing-workers)) |
 | `tasks_cancelled_total` | an operator cancelled running tasks | expected after a cancel; `queue_admin_actions` says who and why |
+
+Overdue outbox rows are published commands past `Retention::outbox_published`
+(7 days here). This is a different fault from relay lag, which is the age of the
+oldest row in `queue_outbox_pending`, so alert on each separately:
+
+```sql
+SELECT count(*) FROM (
+    SELECT 1 FROM queue_outbox o
+    WHERE o.created_at < now() - interval '7 days'
+      AND NOT EXISTS (SELECT 1 FROM queue_outbox_pending p WHERE p.outbox_id = o.id)
+    LIMIT 100000
+) overdue
+```
+
+Up to about one `batch_size` is normal, as rows expire between passes.
 
 The admin UI's overview turns the same signals into a status per queue, without
 scanning retained rows (see
@@ -746,7 +902,8 @@ scanning retained rows (see
   and counted in `pg_task_scheduler_cleanup_failures_total`; it does not change
   health. Outbox cleanup runs in its own transaction, separate from the task
   deletes, so a failing outbox cleanup never rolls back task deletes, and its
-  scan is bounded to one `batch_size` window advanced by a cursor. Retention
+  scan is bounded to one `batch_size` window per pass, advanced by a cursor (see
+  [Sizing workers](#sizing-workers) for the rate this allows). Retention
   covers the whole schema: every scheduler on it deletes from the
   same tables. So schedulers sharing a schema must use the same `Retention`, and
   the shortest one sets every producer's idempotency horizon.
@@ -814,6 +971,11 @@ scanning retained rows (see
   batches stay applied; Continue resumes the same action rather than starting
   another one.
 
+  `resume_bulk` takes no operator. Its batches are audited under the operator who
+  started the action, whoever calls it. The admin UI lets only that operator
+  continue an action; a direct caller must apply its own rule, for example by
+  comparing `store::admin_action`'s `operator`.
+
   Each batch records its changed tasks in `queue_admin_action_tasks` in the same
   statement and skips tasks its action already changed. Rows locked elsewhere
   are skipped, so concurrent calls split the work; a `ShortBatch` therefore does
@@ -823,13 +985,16 @@ scanning retained rows (see
   reads every queued and running row through their partial indexes (never the
   retained done, dead and cancelled rows) and filters by name: an index on the
   name there would tax every enqueue.
-- **Inspection:** `store::task`, `store::attempts`, and `store::queue_stats`
+- **Inspection:** `store::task` and `store::queue_stats`
   (counts of queued, running, done and dead tasks, due count, oldest due age,
   depth by queue, name and priority with due count and oldest due age, and
-  outbox backlog). The admin UI's read APIs (`store::overview`,
+  outbox backlog). `store::attempts`, `store::task_actions` and
+  `store::task_detail` read one task's whole history, which has no limit:
+  releases and replays add to it until retention deletes the task. The admin
+  UI's read APIs (`store::overview`,
   `store::queued_page`, `store::running_page`, `store::done_page`,
-  `store::failed_page`, `store::task_detail`, `store::workers`,
-  `store::admin_actions`) return at most a page, a count cap or one row per
+  `store::failed_page`, `store::attempts_page`, `store::task_actions_page`,
+  `store::workers`, `store::admin_actions`) return at most a page, a count cap or one row per
   queue or worker, and read through indexes rather than scanning retained rows
   as `queue_stats` does. A sparse filter, such as an exact error, can still scan
   many index entries to fill a page.
@@ -848,7 +1013,7 @@ scanning retained rows (see
   materialize loop that exits unexpectedly (panics or returns early) degrades
   health with its error at once, without waiting for shutdown.
   Status becomes stopped when `run_until_shutdown` returns or its future is
-  dropped; once stopped, a late loop exit cannot overwrite the status.
+  dropped, even before its first poll; once stopped, a late loop exit cannot overwrite the status.
 - **Timeouts:** set `statement_timeout` and `lock_timeout` on pool connections.
   Queue statements are short. The worker's heartbeat bounds its own
   transaction by the time left on its lease, but never raises a stricter
@@ -1052,7 +1217,6 @@ depends on what is wrong:
 | --- | --- | --- |
 | `deadpool` | yes | Deadpool implementation of `SchedulerPool` |
 | `bb8` | no | bb8 implementation of `SchedulerPool` |
-| `mobc` | no | mobc implementation of `SchedulerPool` |
 | `cron` | no | Recurring schedules as a queue producer |
 
 ## Tests

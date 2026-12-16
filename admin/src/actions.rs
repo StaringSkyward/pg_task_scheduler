@@ -14,6 +14,8 @@ use axum::response::Redirect;
 use axum::response::Response;
 use axum::routing::get;
 use axum::routing::post;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use pg_task_scheduler::ActionReason;
 use pg_task_scheduler::IdentifierError;
 use pg_task_scheduler::QueueName;
@@ -188,7 +190,8 @@ async fn queue<P: SchedulerPool>(
 }
 
 /// Query (GET) and form (POST) fields of the bulk page; an empty `queue` means "any", and
-/// `error_filter` and `error` read as `pages::error_filter`. A POST with an `action_id`
+/// `error_filter` and `error` read as `pages::error_filter`. A form sends the error as
+/// `error_base64` instead: see [`BulkParams::decode_error`]. A POST with an `action_id`
 /// (Continue) resumes that action, and the other fields are ignored.
 #[derive(Deserialize, Default)]
 struct BulkParams {
@@ -205,9 +208,37 @@ struct BulkParams {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
+    error_base64: Option<String>,
+    #[serde(default)]
     confirm_name: String,
     #[serde(default)]
     reason: String,
+}
+
+impl BulkParams {
+    /// The exact error as the forms carry it. A browser rewrites every line break in a form
+    /// value to CRLF, so a raw error could come back as a different failure group's.
+    fn encoded_error(&self) -> Option<String> {
+        self.error.as_ref().map(|e| BASE64.encode(e))
+    }
+
+    /// Read a posted form's `error_base64` into `error`, once, or give the 400 message. A posted
+    /// raw `error` is refused, because its line breaks cannot be trusted.
+    fn decode_error(&mut self) -> Result<(), &'static str> {
+        if self.error.is_some() {
+            return Err("A form sends its error as error_base64. Open the action again.");
+        }
+        if let Some(encoded) = self.error_base64.take() {
+            let error = BASE64
+                .decode(encoded)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .filter(|e| !e.contains('\0'))
+                .ok_or("Invalid error_base64.")?;
+            self.error = Some(error);
+        }
+        Ok(())
+    }
 }
 
 struct Bulk {
@@ -217,6 +248,9 @@ struct Bulk {
 
 /// The form as the action it asks for, or the 400 message.
 fn parse(p: &BulkParams) -> Result<Bulk, &'static str> {
+    if p.error_base64.is_some() {
+        return Err("error_base64 is only for a posted form.");
+    }
     let error = error_filter(p.error_filter.as_deref(), p.error.as_deref())?;
     let action = match (p.action.as_str(), error) {
         ("cancel", ErrorFilter::Any) => BulkAction::Cancel,
@@ -323,12 +357,12 @@ async fn confirm<P: SchedulerPool>(
 async fn bulk<P: SchedulerPool>(
     State(state): State<AppState<P>>,
     op: Operator,
-    Form(p): Form<BulkParams>,
+    Form(mut p): Form<BulkParams>,
 ) -> Response {
     if !p.action_id.is_empty() {
-        return resume(&state, &p.action_id).await;
+        return resume(&state, &op, &p.action_id).await;
     }
-    let b = match parse(&p) {
+    let b = match p.decode_error().and_then(|()| parse(&p)) {
         Ok(b) => b,
         Err(m) => return fail(&state, StatusCode::BAD_REQUEST, m),
     };
@@ -386,7 +420,8 @@ fn bulk_failure(
 }
 
 /// Continue: more batches of the bulk action `id`, under its own filter, operator and reason.
-async fn resume<P: SchedulerPool>(state: &AppState<P>, id: &str) -> Response {
+/// Its audit row names the operator who started it, so nobody else can run more of it.
+async fn resume<P: SchedulerPool>(state: &AppState<P>, op: &Operator, id: &str) -> Response {
     let Ok(id) = id.parse::<i64>() else {
         return fail(state, StatusCode::BAD_REQUEST, "Invalid action id.");
     };
@@ -411,12 +446,23 @@ async fn resume<P: SchedulerPool>(state: &AppState<P>, id: &str) -> Response {
                 queue,
                 ..
             },
+        operator,
         reason,
         ..
     }) = found
     else {
         return not_found();
     };
+    if operator != op.as_str() {
+        return fail(
+            state,
+            StatusCode::FORBIDDEN,
+            format!(
+                "Action {id} was started by {operator}, and only they can continue it. \
+                 Start your own bulk action from the overview instead."
+            ),
+        );
+    }
     // The action's own fields, for the Run again form a short batch offers (no mode is `any`).
     let (error_filter, error) = match &action {
         BulkAction::Replay {

@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use chrono::DateTime;
 use chrono::Utc;
 use diesel::pg::data_types::PgInterval;
@@ -5,6 +7,9 @@ use diesel::sql_types;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 
+use super::browse::Page;
+use super::browse::lookahead;
+use super::browse::page;
 use crate::error::SchedulerError;
 use crate::ids::LockToken;
 use crate::ids::QueueName;
@@ -118,7 +123,22 @@ pub async fn task(
     .transpose()
 }
 
-/// Attempt history of a task, oldest claim first.
+impl TryFrom<AttemptRow> for Attempt {
+    type Error = SchedulerError;
+    fn try_from(r: AttemptRow) -> Result<Self, SchedulerError> {
+        Ok(Attempt {
+            attempt_no: AttemptNo::from_db_i32(r.attempt_no)
+                .map_err(|_| SchedulerError::Invariant("stored attempt_no is not positive"))?,
+            lock_token: r.lock_token,
+            worker_id: r.worker_id,
+            started_at: r.started_at,
+            state: AttemptState::from_columns(r.finished_at, r.outcome.as_deref(), r.error)?,
+        })
+    }
+}
+
+/// Attempt history of a task, oldest claim first. This reads all of it: releases and replays
+/// have no limit, so it can be long. [`attempts_page`] reads it a page at a time.
 pub async fn attempts(
     conn: &mut AsyncPgConnection,
     id: TaskId,
@@ -131,17 +151,35 @@ pub async fn attempts(
     .get_results::<AttemptRow>(conn)
     .await?
     .into_iter()
-    .map(|r| {
-        Ok(Attempt {
-            attempt_no: AttemptNo::from_db_i32(r.attempt_no)
-                .map_err(|_| SchedulerError::Invariant("stored attempt_no is not positive"))?,
-            lock_token: r.lock_token,
-            worker_id: r.worker_id,
-            started_at: r.started_at,
-            state: AttemptState::from_columns(r.finished_at, r.outcome.as_deref(), r.error)?,
-        })
-    })
+    .map(Attempt::try_from)
     .collect()
+}
+
+// Binds: $1 task id, $2 lock_token (`i64::MAX` = first page), $3 limit.
+#[doc(hidden)]
+pub const ATTEMPTS_PAGE: &str = "\
+    SELECT attempt_no, lock_token, worker_id, started_at, finished_at, outcome, error \
+    FROM queue_task_attempts WHERE task_id = $1 AND lock_token < $2 \
+    ORDER BY lock_token DESC LIMIT $3";
+
+/// A task's attempts, newest claim first. The cursor is the last attempt's lock token, which
+/// never repeats for a task; `attempt_no` restarts at each replay.
+pub async fn attempts_page(
+    conn: &mut AsyncPgConnection,
+    id: TaskId,
+    after: Option<LockToken>,
+    limit: NonZeroU32,
+) -> Result<Page<Attempt, LockToken>, SchedulerError> {
+    let items = diesel::sql_query(ATTEMPTS_PAGE)
+        .bind::<sql_types::BigInt, _>(id)
+        .bind::<sql_types::BigInt, _>(after.unwrap_or(LockToken(i64::MAX)))
+        .bind::<sql_types::BigInt, _>(lookahead(limit))
+        .get_results::<AttemptRow>(conn)
+        .await?
+        .into_iter()
+        .map(Attempt::try_from)
+        .collect::<Result<_, _>>()?;
+    page(items, limit, |a, _| Ok(a.lock_token))
 }
 
 #[derive(diesel::QueryableByName)]

@@ -34,11 +34,27 @@ jobs:
       - name: Check on the MSRV
         run: cargo +1.88 check --workspace --all-features --locked
 
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.22.2 --locked
+      # .cargo/audit.toml also denies unsound and yanked crates.
+      - name: Audit the workspace lockfile
+        run: cargo audit
+      - name: Audit the example app lockfile
+        run: cargo audit --file example-app/Cargo.lock
+
   consumer:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['14', '18']
     services:
       postgres:
-        image: postgres:14
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: password
@@ -55,8 +71,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libpq-dev postgresql-client
-      - name: Package the core crate
-        run: cargo +1.88 package -p pg_task_scheduler --locked
+      - name: Test the archive check
+        run: python3 .github/consumer/test_archive.py
+      - name: Package the core crate into a clean directory
+        run: |
+          rm -rf target/package
+          cargo +1.88 package -p pg_task_scheduler --locked
       - name: Build and run the README consumer
         run: bash .github/consumer/run.sh
 

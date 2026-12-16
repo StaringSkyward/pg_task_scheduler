@@ -11,7 +11,7 @@
   <input type="hidden" name="task_name" value="{{ p.task_name }}">
   <input type="hidden" name="queue" value="{{ p.queue }}">
   {% if let Some(f) = p.error_filter %}<input type="hidden" name="error_filter" value="{{ f }}">{% endif %}
-  {% if let Some(e) = p.error %}<input type="hidden" name="error" value="{{ e }}">{% endif %}
+  {% if let Some(e) = p.encoded_error() %}<input type="hidden" name="error_base64" value="{{ e }}">{% endif %}
   <p><label>Type the task name to confirm <input name="confirm_name" required autocomplete="off"></label></p>
   <p><label>Reason <input name="reason" required></label></p>
   <button type="submit"{% if p.action == "cancel" %} class="danger"{% endif %}>{{ verb }} all</button>

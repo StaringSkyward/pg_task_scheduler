@@ -17,6 +17,7 @@ use axum::http::Request;
 use axum::http::StatusCode;
 use axum::http::header;
 use common::TestDb;
+use common::url_for_role;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::SimpleAsyncConnection;
@@ -81,8 +82,12 @@ fn fenced_sql(section: &[&str]) -> Result<String, String> {
     Ok(section[start + 1..start + 1 + end].join("\n"))
 }
 
+/// The documented role. The harness's own starts with it, so a name PostgreSQL refuses (one
+/// starting with `pg_`) fails here too.
+const ADMIN_ROLE: &str = "task_admin";
+
 /// The only non-GRANT statement the recipe may contain; the harness creates its own role.
-const CREATE_ROLE_PLACEHOLDER: &str = "CREATE ROLE pg_task_admin LOGIN PASSWORD '...'";
+const CREATE_ROLE_PLACEHOLDER: &str = "CREATE ROLE task_admin LOGIN PASSWORD '...'";
 
 /// Remove line comments without touching quoted text. If a line has a quote before a `--`,
 /// the line is left alone: the statement validator then rejects it as ambiguous.
@@ -147,7 +152,7 @@ fn render(grants: &[String], role: &str, schema: &str) -> String {
     grants
         .iter()
         .map(|s| {
-            s.replace("pg_task_admin", role)
+            s.replace(ADMIN_ROLE, role)
                 .replace("SCHEMA public", &format!("SCHEMA \"{schema}\""))
         })
         .collect::<Vec<_>>()
@@ -175,12 +180,6 @@ fn select_grants(role: &str, schema: &str) -> Result<String, String> {
         })
         .collect();
     Ok(render(&grants, role, schema))
-}
-
-fn url_for_role(url: &str, role: &str, password: &str) -> String {
-    let (scheme, rest) = url.split_once("://").expect("DATABASE_URL has a scheme");
-    let host = rest.split_once('@').map_or(rest, |(_, host)| host);
-    format!("{scheme}://{role}:{password}@{host}")
 }
 
 /// A pool whose sessions run as `role` against the test schema, like the standalone server.
@@ -283,7 +282,7 @@ impl Harness {
         let db = TestDb::bare().await;
         let mut harness = Harness {
             url: common::database_url(),
-            role: format!("pgts_admin_{}", Uuid::new_v4().simple()),
+            role: format!("{ADMIN_ROLE}_{}", Uuid::new_v4().simple()),
             password: Uuid::new_v4().simple().to_string(),
             role_created: false,
             role_pool: None,
@@ -676,7 +675,7 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
             ("task_name", "bulk-exact"),
             ("queue", ""),
             ("error_filter", "exact"),
-            ("error", "known"),
+            ("error_base64", "a25vd24="), // "known"
             ("confirm_name", "bulk-exact"),
             ("reason", "smoke"),
         ],
@@ -764,6 +763,32 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
     h.cleanup().await.expect("cleanup");
 }
 
+/// The full recipe lets the role act on the queue, never change its schema or rewrite the audit.
+#[tokio::test]
+async fn the_admin_role_cannot_alter_the_schema_or_the_audit() {
+    let harness = Harness::new(false).await;
+    let pool = harness.role_pool.clone().unwrap();
+    for sql in [
+        "CREATE TABLE extra (id INT)",
+        "ALTER TABLE queue_tasks ADD COLUMN extra INT",
+        "DROP INDEX queue_tasks_claim_idx",
+        "TRUNCATE queue_pauses",
+        "UPDATE queue_installation SET id = gen_random_uuid()",
+        "UPDATE queue_admin_actions SET operator = 'someone else'",
+        "DELETE FROM queue_admin_actions",
+        "DELETE FROM queue_admin_action_tasks",
+        "DELETE FROM queue_tasks",
+    ] {
+        let mut conn = pool.get().await.unwrap();
+        let error = conn.batch_execute(sql).await.expect_err(sql).to_string();
+        assert!(
+            error.contains("permission denied") || error.contains("must be owner"),
+            "{sql}: {error}"
+        );
+    }
+    harness.cleanup().await.unwrap();
+}
+
 #[tokio::test]
 async fn select_only_role_views_pages_and_cannot_mutate() {
     let h = Harness::new(true).await;
@@ -824,14 +849,14 @@ mod parsing_tests {
 
     #[test]
     fn unclosed_fence_is_an_error() {
-        let markdown = "## Database role\n```sql\nGRANT SELECT ON queue_tasks TO pg_task_admin;\n";
+        let markdown = "## Database role\n```sql\nGRANT SELECT ON queue_tasks TO task_admin;\n";
         let err = parse_recipe(markdown).unwrap_err();
         assert!(err.contains("unclosed"), "{err}");
     }
 
     #[test]
     fn missing_opening_fence_is_an_error() {
-        let markdown = "## Database role\nGRANT SELECT ON queue_tasks TO pg_task_admin;\n```\n";
+        let markdown = "## Database role\nGRANT SELECT ON queue_tasks TO task_admin;\n```\n";
         let err = parse_recipe(markdown).unwrap_err();
         assert!(err.contains("no ```sql"), "{err}");
     }
@@ -853,7 +878,7 @@ mod parsing_tests {
     #[test]
     fn same_line_non_grant_statement_is_rejected() {
         let markdown = "## Database role\n```sql\n\
-            GRANT SELECT ON queue_tasks TO pg_task_admin; DELETE FROM queue_tasks;\n\
+            GRANT SELECT ON queue_tasks TO task_admin; DELETE FROM queue_tasks;\n\
             ```\n";
         let err = parse_recipe(markdown).unwrap_err();
         assert!(err.contains("non-GRANT"), "{err}");
@@ -863,7 +888,7 @@ mod parsing_tests {
     fn escape_string_comment_trick_is_rejected() {
         let markdown = r#"## Database role
 ```sql
-GRANT SELECT ON queue_tasks TO pg_task_admin WHERE note = E'it\'s -- fine'; DELETE FROM queue_tasks;
+GRANT SELECT ON queue_tasks TO task_admin WHERE note = E'it\'s -- fine'; DELETE FROM queue_tasks;
 ```
 "#;
         let err = parse_recipe(markdown).unwrap_err();
@@ -874,7 +899,7 @@ GRANT SELECT ON queue_tasks TO pg_task_admin WHERE note = E'it\'s -- fine'; DELE
     fn quoted_identifier_comment_trick_is_rejected() {
         let markdown = r#"## Database role
 ```sql
-GRANT SELECT ON "queue--tasks" TO pg_task_admin; DELETE FROM queue_tasks;
+GRANT SELECT ON "queue--tasks" TO task_admin; DELETE FROM queue_tasks;
 ```
 "#;
         let err = parse_recipe(markdown).unwrap_err();
@@ -885,10 +910,10 @@ GRANT SELECT ON "queue--tasks" TO pg_task_admin; DELETE FROM queue_tasks;
     fn comments_and_the_create_role_placeholder_are_accepted() {
         let markdown = "## Database role\n\
             ```sql\n\
-            CREATE ROLE pg_task_admin LOGIN PASSWORD '...';\n\
-            GRANT USAGE ON SCHEMA public TO pg_task_admin; -- inline comment\n\
+            CREATE ROLE task_admin LOGIN PASSWORD '...';\n\
+            GRANT USAGE ON SCHEMA public TO task_admin; -- inline comment\n\
             -- a full-line comment\n\
-            GRANT SELECT ON queue_tasks TO pg_task_admin;\n\
+            GRANT SELECT ON queue_tasks TO task_admin;\n\
             ```\n\
             ## Next\n";
         let grants = parse_recipe(markdown).unwrap();
@@ -899,7 +924,7 @@ GRANT SELECT ON "queue--tasks" TO pg_task_admin; DELETE FROM queue_tasks;
     fn other_create_role_is_rejected() {
         let markdown = "## Database role\n```sql\n\
             CREATE ROLE someone_else LOGIN;\n\
-            GRANT SELECT ON queue_tasks TO pg_task_admin;\n\
+            GRANT SELECT ON queue_tasks TO task_admin;\n\
             ```\n";
         let err = parse_recipe(markdown).unwrap_err();
         assert!(err.contains("non-GRANT"), "{err}");

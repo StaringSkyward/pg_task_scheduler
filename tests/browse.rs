@@ -323,6 +323,74 @@ async fn task_detail_has_attempts_and_actions() {
     db.cleanup().await;
 }
 
+/// Following the cursors visits a long history exactly once, newest first, whatever the page
+/// size: attempt numbers repeat after a replay, and bulk and single actions interleave.
+#[tokio::test]
+async fn task_history_pages_visit_every_entry_once() {
+    let db = TestDb::new().await;
+    sql(&db, &common::long_history(40)).await;
+    let mut conn = db.pool.get().await.unwrap();
+    let id = id_of(&db, "long").await;
+    let cap = nz(10);
+    let mut attempts = store::attempts(&mut conn, id).await.unwrap();
+    attempts.reverse();
+    let tokens: Vec<_> = attempts.iter().map(|a| a.lock_token.0).collect();
+    assert_eq!(tokens, (1..=40).rev().collect::<Vec<_>>());
+    let actions = store::task_actions(&mut conn, id, cap).await.unwrap();
+    assert_eq!(actions.len(), 40);
+
+    // 40 is a multiple of 8 (the last page is full) and not of 7; 100 holds everything.
+    for size in [1, 7, 8, 100] {
+        let limit = nz(size);
+        let (mut seen, mut after) = (Vec::new(), None);
+        loop {
+            let page = store::attempts_page(&mut conn, id, after, limit)
+                .await
+                .unwrap();
+            assert!(!page.items.is_empty() && page.items.len() <= size as usize);
+            seen.extend(page.items);
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            format!("{seen:?}"),
+            format!("{attempts:?}"),
+            "page size {size}"
+        );
+
+        let (mut seen, mut after) = (Vec::new(), None);
+        loop {
+            let page = store::task_actions_page(&mut conn, id, after, limit, cap)
+                .await
+                .unwrap();
+            assert!(!page.items.is_empty() && page.items.len() <= size as usize);
+            seen.extend(page.items);
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            format!("{seen:?}"),
+            format!("{actions:?}"),
+            "page size {size}"
+        );
+    }
+    // A task with no history, and the largest limit.
+    let none = TaskId(id.0 + 1000);
+    let p = store::attempts_page(&mut conn, none, None, nz(u32::MAX))
+        .await
+        .unwrap();
+    assert!(p.items.is_empty() && p.next.is_none());
+    let p = store::task_actions_page(&mut conn, none, None, nz(u32::MAX), cap)
+        .await
+        .unwrap();
+    assert!(p.items.is_empty() && p.next.is_none());
+    db.cleanup().await;
+}
+
 /// Page boundaries fall inside a same-priority group: the `priority = p` keyset branch.
 #[tokio::test]
 async fn queued_page_resumes_inside_equal_priority_group() {

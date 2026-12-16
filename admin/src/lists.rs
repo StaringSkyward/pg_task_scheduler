@@ -15,12 +15,14 @@ use pg_task_scheduler::AttemptClose;
 use pg_task_scheduler::AttemptRun;
 use pg_task_scheduler::AttemptState;
 use pg_task_scheduler::FailureOutcome;
+use pg_task_scheduler::LockToken;
 use pg_task_scheduler::QueueName;
 use pg_task_scheduler::SchedulerPool;
 use pg_task_scheduler::StoredTaskKey;
 use pg_task_scheduler::TaskId;
 use pg_task_scheduler::TaskName;
 use pg_task_scheduler::TaskState;
+use pg_task_scheduler::TaskView;
 use pg_task_scheduler::store::ErrorFilter;
 use pg_task_scheduler::store::FailedFilter;
 use pg_task_scheduler::store::FailedStatus;
@@ -576,7 +578,7 @@ struct ActionRow {
 struct TaskPage {
     base: String,
     refresh: u64,
-    t: store::TaskDetail,
+    t: TaskView,
     status: &'static str,
     key: String,
     key_error: Option<String>,
@@ -588,17 +590,42 @@ struct TaskPage {
     locked_until: String,
     payload: String,
     attempts: Vec<AttemptRow>,
+    older_attempts: Option<String>,
     actions: Vec<ActionRow>,
+    older_actions: Option<String>,
 }
 
-async fn task<P: SchedulerPool>(State(state): State<AppState<P>>, Path(id): Path<i64>) -> Response {
+/// Where each history table starts: after this attempt's lock token, after this action's id.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct TaskQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempts_before: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actions_before: Option<i64>,
+}
+
+async fn task<P: SchedulerPool>(
+    State(state): State<AppState<P>>,
+    Path(id): Path<i64>,
+    Query(q): Query<TaskQuery>,
+) -> Response {
     let config = &state.config;
     let cap = config.overview.count_cap;
+    let limit = config.page_size;
     let r = db::read(&state.pool, config.statement_timeout, move |c| {
-        Box::pin(async move { store::task_detail(c, TaskId(id), cap).await })
+        Box::pin(async move {
+            let id = TaskId(id);
+            let Some(task) = store::task(c, id).await? else {
+                return Ok(None);
+            };
+            let after = q.attempts_before.map(LockToken);
+            let attempts = store::attempts_page(c, id, after, limit).await?;
+            let actions = store::task_actions_page(c, id, q.actions_before, limit, cap).await?;
+            Ok(Some((task, attempts, actions)))
+        })
     })
     .await;
-    let d = match r {
+    let (v, attempts, actions) = match r {
         Err(e) => return unavailable("Task unavailable", config, e.to_string()),
         Ok(None) => {
             return render(
@@ -611,9 +638,10 @@ async fn task<P: SchedulerPool>(State(state): State<AppState<P>>, Path(id): Path
                 StatusCode::NOT_FOUND,
             );
         }
-        Ok(Some(d)) => d,
+        Ok(Some(found)) => found,
     };
-    let v = &d.task;
+    // Each link moves one table and keeps the other's place.
+    let older = |q: TaskQuery| format!("{}/tasks/{id}?{}", config.base_path, query(&[], &q));
     let none = || String::from("—");
     let (key, key_error) = match &v.task_key {
         StoredTaskKey::Valid(k) => (k.as_str().to_owned(), None),
@@ -640,8 +668,20 @@ async fn task<P: SchedulerPool>(State(state): State<AppState<P>>, Path(id): Path
         locked_by,
         locked_until,
         payload: payload_text(&v.payload),
-        attempts: d
-            .attempts
+        older_attempts: attempts.next.map(|token| {
+            older(TaskQuery {
+                attempts_before: Some(token.0),
+                ..q
+            })
+        }),
+        older_actions: actions.next.map(|id| {
+            older(TaskQuery {
+                actions_before: Some(id),
+                ..q
+            })
+        }),
+        attempts: attempts
+            .items
             .iter()
             .map(|a| {
                 let (finished, run_time, outcome, error) = match &a.state {
@@ -679,8 +719,8 @@ async fn task<P: SchedulerPool>(State(state): State<AppState<P>>, Path(id): Path
                 }
             })
             .collect(),
-        actions: d
-            .actions
+        actions: actions
+            .items
             .iter()
             .map(|a| ActionRow {
                 at: ts(a.at),
@@ -690,7 +730,7 @@ async fn task<P: SchedulerPool>(State(state): State<AppState<P>>, Path(id): Path
                 affected: count(a.affected),
             })
             .collect(),
-        t: d,
+        t: v,
     };
     render(page, StatusCode::OK)
 }

@@ -33,8 +33,9 @@ croner = { version = "2", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 serde = { version = "1", features = ["derive"] }
 # The default parser can read a finite f64 back one ULP off, so a handler would decode a different
-# number than was enqueued, and idempotency would treat adjacent values as equal.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+# number than was enqueued, and idempotency would treat adjacent values as equal. 1.0.157 is the
+# first release with no known RustSec advisory (RUSTSEC-2026-0649, -0650 and -0659).
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 metrics = "0.24"
@@ -46,7 +47,6 @@ futures = "0.3"
 default = ["deadpool"]
 deadpool = ["diesel-async/deadpool"]
 bb8 = ["diesel-async/bb8"]
-mobc = ["diesel-async/mobc"]
 cron = ["dep:croner"]
 
 [dev-dependencies]

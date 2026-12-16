@@ -31,7 +31,11 @@ use crate::models::text_enum;
 use crate::store::Count;
 use crate::store::bounds::ACTION_TIMEOUT;
 use crate::store::bounds::bounded;
+use crate::store::bounds::require_autocommit;
 use crate::store::bounds::set_timeouts;
+use crate::store::browse::Page;
+use crate::store::browse::lookahead;
+use crate::store::browse::page;
 
 /// What an operator did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,7 +369,9 @@ impl TryFrom<ActionRow> for AdminAction {
 
 // Binds: $1 count cap. A bulk action's `affected` counts its membership rows, reading at most
 // the cap (capped when it reaches it, the admin UI's convention). A single action affects one.
-const SELECT_ACTIONS: &str = "\
+macro_rules! select_actions {
+    () => {
+        "\
     SELECT a.id, a.action, a.task_id, \
            a.task_name, a.queue, a.error_filter, a.last_error_filter, a.max_task_id, \
            a.job_id, a.schedule_name, \
@@ -373,7 +379,10 @@ const SELECT_ACTIONS: &str = "\
            CASE WHEN a.task_id IS NULL THEN c.n >= $1 ELSE false END AS capped, \
            a.operator, a.reason, a.at \
     FROM queue_admin_actions a CROSS JOIN LATERAL (SELECT count(*) AS n FROM \
-        (SELECT 1 FROM queue_admin_action_tasks m WHERE m.action_id = a.id LIMIT $1) s) c";
+        (SELECT 1 FROM queue_admin_action_tasks m WHERE m.action_id = a.id LIMIT $1) s) c"
+    };
+}
+const SELECT_ACTIONS: &str = select_actions!();
 
 fn rows(rows: Vec<ActionRow>) -> Result<Vec<AdminAction>, SchedulerError> {
     rows.into_iter().map(AdminAction::try_from).collect()
@@ -414,7 +423,8 @@ pub async fn admin_action(
 }
 
 /// Every action that changed the task, single or bulk, newest first. Each `affected` counts at
-/// most `count_cap` tasks.
+/// most `count_cap` tasks. This reads the whole history; [`task_actions_page`] reads it a page
+/// at a time.
 pub async fn task_actions(
     conn: &mut AsyncPgConnection,
     task_id: TaskId,
@@ -433,6 +443,44 @@ pub async fn task_actions(
         .get_results::<ActionRow>(conn)
         .await?,
     )
+}
+
+// Binds: $1 count cap, $2 task id, $3 action id (`i64::MAX` = first page), $4 limit. Each branch
+// stops at the limit, and only the actions kept are counted. A branch means `task_id = $2 AND id <
+// $3`, spelled so that only the (task_id, id) index gives its order: with the plain form the planner
+// can walk the primary key instead, past every other task's newer actions.
+#[doc(hidden)]
+pub const TASK_ACTIONS_PAGE: &str = concat!(
+    select_actions!(),
+    " WHERE a.id IN (SELECT id FROM (\
+         (SELECT id FROM queue_admin_actions \
+          WHERE (task_id, id) < ($2, $3) AND task_id >= $2 \
+          ORDER BY task_id DESC, id DESC LIMIT $4) \
+         UNION ALL \
+         (SELECT action_id FROM queue_admin_action_tasks \
+          WHERE (task_id, action_id) < ($2, $3) AND task_id >= $2 \
+          ORDER BY task_id DESC, action_id DESC LIMIT $4)) s ORDER BY id DESC LIMIT $4) ORDER BY a.id DESC"
+);
+
+/// The actions that changed the task, single or bulk, newest first. The cursor is the last
+/// action's id. Each `affected` counts at most `count_cap` tasks.
+pub async fn task_actions_page(
+    conn: &mut AsyncPgConnection,
+    task_id: TaskId,
+    after: Option<i64>,
+    limit: NonZeroU32,
+    count_cap: NonZeroU32,
+) -> Result<Page<AdminAction, i64>, SchedulerError> {
+    let items = rows(
+        diesel::sql_query(TASK_ACTIONS_PAGE)
+            .bind::<sql_types::BigInt, _>(i64::from(count_cap.get()))
+            .bind::<sql_types::BigInt, _>(task_id)
+            .bind::<sql_types::BigInt, _>(after.unwrap_or(i64::MAX))
+            .bind::<sql_types::BigInt, _>(lookahead(limit))
+            .get_results::<ActionRow>(conn)
+            .await?,
+    )?;
+    page(items, limit, |a, _| Ok(a.id))
 }
 
 /// How long a single cancel retries a row another transaction holds before reporting `Busy`.
@@ -726,18 +774,6 @@ pub const REPLAY_BATCH_APPLY: &str = r#"
     SELECT count(*) AS n FROM (SELECT id, pg_notify('queue_available', '') FROM replayed) notified
 "#;
 
-fn require_autocommit(conn: &mut AsyncPgConnection) -> Result<(), SchedulerError> {
-    if AnsiTransactionManager::transaction_manager_status_mut(conn)
-        .transaction_depth()?
-        .is_some()
-    {
-        return Err(SchedulerError::Config(
-            "bulk actions require an autocommit connection".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Record a bulk action and return its id, without running a batch.
 ///
 /// `start_bulk` records `max_task_id`: the highest task id visible to its statement. Each batch,
@@ -764,7 +800,7 @@ pub async fn start_bulk(
     operator: &OperatorName,
     reason: &ActionReason,
 ) -> Result<i64, SchedulerError> {
-    require_autocommit(conn)?;
+    require_autocommit(conn, "bulk actions require")?;
     let (kind, (mode, text)) = match action {
         BulkAction::Replay { error } => {
             let (mode, text) = error.binds();
@@ -902,12 +938,16 @@ async fn run_batches(
 /// The action lookup and each batch run in transactions whose `lock_timeout`,
 /// `statement_timeout` and `idle_in_transaction_session_timeout` are 30 s, keeping a stricter
 /// non-zero session value. `budget` only decides whether another batch starts.
+///
+/// It takes no operator: every batch is audited under the one who started the action, whoever
+/// calls this. The admin UI lets only that operator continue an action. A direct caller that needs
+/// the same rule reads [`admin_action`] and compares its `operator` first.
 pub async fn resume_bulk(
     conn: &mut AsyncPgConnection,
     action_id: i64,
     budget: Duration,
 ) -> Result<Option<BulkOutcome>, SchedulerError> {
-    require_autocommit(conn)?;
+    require_autocommit(conn, "bulk actions require")?;
     // Only the target is read; a cap of 1 keeps its count to one index probe.
     let found = bounded(conn, ACTION_TIMEOUT, async |c| {
         admin_action(c, action_id, NonZeroU32::MIN).await

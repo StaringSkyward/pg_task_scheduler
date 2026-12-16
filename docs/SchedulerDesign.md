@@ -120,8 +120,9 @@ The claim and due indexes lead with `queue`:
 | `queue_tasks_failed_name_idx (task_name, status, completed_at DESC, id DESC) WHERE dead/cancelled` | bulk replay; Failed and Cancelled lists filtered by name |
 
 The last two are partial on `dead`/`cancelled`, so enqueue, claim and completion
-never maintain them. `queue_task_attempts` has no index beyond its primary key,
-`queue_task_attempts_task_idx` and `queue_task_attempts_started_idx`: closing an
+never maintain them. `queue_task_attempts` has no index beyond its primary key
+`(task_id, lock_token)`, which serves every lookup by task, and
+`queue_task_attempts_started_idx`: closing an
 attempt sets `finished_at`, `outcome` and `error`, and an index on any of them
 would make every close a non-HOT update that writes all of the table's indexes (`performance::attempt_close_stays_hot_eligible`). The overview's
 failed-attempt groups read the newest attempts through
@@ -135,8 +136,7 @@ failure, release, the reaper and an operator's cancel close it with
 `finished_at`, an `outcome` (`done | retry | dead | lease_expired | released |
 cancelled`), and `error`. Rows cascade when their task is deleted by retention.
 
-The primary key is `(task_id, lock_token)`, with an index on
-`(task_id, attempt_no)`. Two CHECKs hold the row's shape: `attempt_no >= 1`, and
+The primary key is `(task_id, lock_token)`. Two CHECKs hold the row's shape: `attempt_no >= 1`, and
 `(finished_at IS NULL) = (outcome IS NULL)`, so an attempt is open with neither
 or closed with both. A third CHECK, `queue_task_attempts_error_on_failure`,
 allows an `error` only on `retry`, `dead`, `lease_expired` and `cancelled`, so an
@@ -373,7 +373,7 @@ in a caller's transaction can be later. Lease expiries use `clock_timestamp()`.
 
 | Choice | Reason |
 | --- | --- |
-| Attempts are keyed by `(task_id, lock_token)`, with an index on `(task_id, attempt_no)` | Replay resets `attempts`, so the next claim reuses `attempt_no = 1`; `lock_token` never repeats. |
+| Attempts are keyed by `(task_id, lock_token)` | Replay resets `attempts`, so the next claim reuses `attempt_no = 1`; a committed claim's `lock_token` never repeats. |
 | A claim adds `task_name = ANY($registered)` | A worker claims only names it can execute. |
 | A `queue` column; each claim reads one queue; per-queue handler limits; the claim and due indexes lead with `queue` | Priority alone lets sustained high-priority work starve the rest. Separate queues with their own limits keep one kind of work from taking another's handlers. |
 | Enqueue notifies only when it inserted a row | A duplicate adds no work. |
@@ -410,7 +410,11 @@ back to `queued` while attempts remain, and to `dead` once `attempts` has
 reached `max_attempts`. Two CHECKs on `queue_tasks` keep the budget honest:
 `attempts <= max_attempts`, and `status <> 'queued' OR attempts < max_attempts`
 (the claim's predicate depends on it; a queued row with no attempts left would
-never run and never be cleaned up). Code never writes `status` outside these transitions.
+never run and never be cleaned up). The budget counts claims, not handler runs: a
+claim spends an attempt before dispatch, so expired leases can take a task to
+`dead` with no handler ever started, and a shutdown release gives its attempt
+back. Remote effects can therefore happen zero, one or several times
+([External Effects](Concurrency.md#external-effects)). Code never writes `status` outside these transitions.
 Cancel and replay are admin operations; workers never cancel. A cancelled
 running task's worker finds out at its next heartbeat, when the guarded
 statement matches no row.
@@ -423,7 +427,7 @@ transaction (nested transactions become savepoints).
 | Operation | Function | Notes |
 | --- | --- | --- |
 | Enqueue | `queue::enqueue::<T>(conn, key, args, opts)` | `INSERT … ON CONFLICT (task_key) DO NOTHING`, then a SELECT of the existing row. It is returned when the task name is the same and the stored payload, decoded as `T::Args` as the worker decodes it, equals `args` by `PartialEq` (equal `HashSet`s match in any serialization order; with `Args = Value`, `1` and `1.0` still conflict). `queue` is not compared, like priority. Anything else, including a stored payload that does not decode, returns `SchedulerError::IdempotencyConflict`. If that row is gone (cleanup deleted it in between), the insert runs again, for at most 3 passes, then `SchedulerError::Contention`. A key starting with `schedule:` is `SchedulerError::ReservedTaskKey`, and `args` whose JSON text the claim's parser rejects (nesting deeper than 128, for example) are `SchedulerError::Serde`, both before any SQL. Before the insert, `SELECT $1::jsonb::text` returns the payload as PostgreSQL will store it, and that text is decoded as `T::Args`, as the worker decodes it: a decode failure (a bare `f64` NaN, stored as `null`) is `Serde`, and a value that differs from the arguments (`T::Args: PartialEq`; JSONB normalizes numbers, so `1e18` comes back as an integer) is `SchedulerError::PayloadNotPreserved`. Before that, `queue::typed_payload` decodes the JSON the producer sends and rejects a value that differs the same way, so `Some(f64::INFINITY)` (written as `null`, decoded as `None`) is `PayloadNotPreserved` before any SQL. Nothing is written either way. |
-| Claim | `store::claim(conn, worker, queue, names, limit, lease)` | One writable CTE: `SKIP LOCKED` candidates → `running`, `attempts + 1`, `lock_token + 1`, `locked_until = clock_timestamp() + lease` → attempt rows inserted → rows returned, `payload` as text. Each row is then converted on its own, and the call returns a `ClaimBatch`: `ready` holds the typed claims, and `poisoned` each row whose attempt number, `task_key`, payload or `max_attempts` fails, still leased and untouched. `claim` runs no dead-letter statement. Returns nothing while the queue has a `queue_pauses` row. |
+| Claim | `store::claim(conn, worker, queue, names, limit, lease)` | One writable CTE: `SKIP LOCKED` candidates → `running`, `attempts + 1`, `lock_token + 1`, `locked_until = clock_timestamp() + lease` → attempt rows inserted → rows returned, `payload` as text. Each row is then converted on its own, and the call returns a `ClaimBatch`: `ready` holds the typed claims, and `poisoned` each row whose attempt number, `task_key`, payload or `max_attempts` fails, still leased and untouched. `claim` runs no dead-letter statement. Returns nothing while the queue has a `queue_pauses` row. Requires an autocommit connection: `SchedulerError::Config` inside a diesel-async transaction. |
 | Dead-letter | `store::dead_letter(conn, &poisoned)` | Fails a `PoisonedClaim` permanently by its ownership key, through the same lock-then-check path as permanent failure, with its reason (for example `invalid payload: …`) as the error. `LostOwnership` once the lease has expired or moved on. The worker calls it on a task of its own after dispatching the batch's ready rows, one such task at a time per scheduler (rows claimed while it runs are left to the reaper); a row it misses stays `running` until the reaper requeues it, and a later claim poisons it again until its attempts run out. |
 | Heartbeat | `store::heartbeat(conn, lease, duration)` | In one transaction, locks the row, then extends `locked_until` from `clock_timestamp()`. |
 | Lock for DB work | `store::lock_owned(conn, lease)` | `SELECT … FOR UPDATE` with the ownership predicate. |
@@ -436,7 +440,7 @@ transaction (nested transactions become savepoints).
 | Replay | `queue::replay(conn, id, operator, reason)` | `dead` or `cancelled` → `queued`, due now, with the same `task_key`: `attempts = 0`, `lock_token + 1` (which fences a very late worker), `last_error` cleared, with an audit row and its membership row. One transaction containing the transition/audit/notification statement, followed by the error deletion statement. A genuinely new effect needs a new `task_key`, not a replay. |
 | Cancel | `store::cancel(conn, id, operator, reason)` | `queued` or `running` → `cancelled`: lock fields cleared, `completed_at` set, open attempt closed as `cancelled`, audit row and membership row. One statement that locks the row `SKIP LOCKED`; a row held elsewhere is retried every 100 ms for 2 s, then `Busy`. Terminal or missing: `NotCancellable`. |
 | Bulk cancel / replay | `store::start_bulk`, then `store::resume_bulk` | By task name (and optionally queue; replay by an `ErrorFilter`: any `last_error`, none, or exactly a text, where `''` is not none). One audit row with `max_task_id = max(id)` at the start; then batches of 500 `SKIP LOCKED` rows with `id ≤ max_task_id` that the action has not changed yet. Each batch, cancel or replay, is one READ COMMITTED transaction: a lock statement, then an apply statement that rechecks eligibility and membership in a later snapshot, makes the transition, inserts a membership row per changed task and, for replay, clears the errors (its `cleared` CTE) and sends one `NOTIFY`. So an action changes each task at most once. `BulkOutcome::stopped` says why it stopped: `ShortBatch` (a batch came back short, so the matches ran out or locked rows were skipped) or `BudgetSpent` (a full batch ended after the 10 s budget). |
-| Resume a bulk action | `store::resume_bulk(conn, action_id, budget)` | More batches of that bulk replay or cancel, with its filter, bound, operator and reason, and no new audit row. `None` if no bulk action has that id. |
+| Resume a bulk action | `store::resume_bulk(conn, action_id, budget)` | More batches of that bulk replay or cancel, with its filter, bound, operator and reason, and no new audit row. The caller decides who may do this. `None` if no bulk action has that id. |
 | Pause / resume | `store::pause_queue`, `store::resume_queue` | Pause inserts the audit action and then the `queue_pauses` row in one transaction, and rolls back when the queue is already paused, so an audit row exists only when the state changed. Resume deletes the row and writes its audit row. Resume sends `NOTIFY queue_available`. |
 | Cleanup | `store::cleanup(conn, &retention)` | One bounded delete per terminal status (so `completed_at` is an index condition): `done`, then `dead`, then `cancelled` (kept for `Retention.dead`), each up to its own `batch_size`, so a backlog in one status never starves the others; then one of published outbox rows. `CleanupSummary` reports each count. A retention over 5 years is `SchedulerError::Config` before any delete. The deletes commit separately, so a database error mid-call leaves the earlier ones committed. |
 

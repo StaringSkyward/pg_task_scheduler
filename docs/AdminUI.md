@@ -648,7 +648,8 @@ changed and why.
 - **Source:** spec §3, §5.1.7 (call: exact set left to the builder).
 - **Decision:** `0003` adds `queue_tasks_failed_idx` and
   `queue_tasks_failed_name_idx` (partial on `dead`/`cancelled`),
-  `queue_admin_actions_task_idx` and `queue_admin_action_tasks_task_idx`.
+  `queue_admin_actions_task_idx` and `queue_admin_action_tasks_task_idx`, each on
+  the task id then the action id.
   `queue_tasks_terminal_cleanup_idx`, created by
   `0001`, includes `cancelled`. Nothing on queued or running rows, and nothing
   on `queue_task_attempts` (§3.12).
@@ -1190,6 +1191,12 @@ changed and why.
   match exactly, including case and spaces.
 - **Changed by review 01:** the button used to appear only when more remained
   ([Review decisions, entry 12](ReviewDecisions.md#12-a-bulk-result-says-why-it-stopped)).
+- **Changed by review 2026-12-16:** only the operator who started an action can
+  Continue it
+  ([Review decisions, entry 142](ReviewDecisions.md#142-only-the-operator-who-started-a-bulk-action-continues-it)).
+- **Changed by review 2026-12-16:** the forms send the exact error as
+  `error_base64`, because a browser rewrites line breaks in form values
+  ([Review decisions, entry 138](ReviewDecisions.md#138-the-bulk-forms-carry-the-exact-error-encoded)).
 - **Changed by review 09:** Continue used to re-post the filters, which started
   a new action ([Review decisions, entry 73](ReviewDecisions.md#73-admin-actions-record-the-tasks-they-changed-continue-resumes-an-action)).
 
@@ -1484,6 +1491,11 @@ changed and why.
   attempt with outcome `retry` and a `cancel` action
   (`browse::task_detail_has_attempts_and_actions`). An unknown id is a 404 page
   (`pages::task_page_shows_attempts_and_404s`).
+- **Changed by review 2026-12-16:** attempts and actions are each shown
+  `page_size` at a time, newest first, with "Older attempts" and "Older
+  actions" links that keep each other's place; before, the page loaded the
+  whole history, attempts oldest first
+  ([Review decisions, entry 141](ReviewDecisions.md#141-the-task-page-reads-a-page-of-history-not-all-of-it)).
 - **Changed by review 03:** a payload that does not parse is shown as its
   stored text, followed by `Unreadable payload:` and the parse error; before,
   the whole page failed to load

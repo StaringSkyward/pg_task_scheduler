@@ -24,8 +24,12 @@ async fn sql(db: &TestDb, stmt: &str) {
 }
 
 fn app(db: &TestDb) -> Router {
+    app_as(db, "ops")
+}
+
+fn app_as(db: &TestDb, operator: &str) -> Router {
     router(db.pool.clone(), AdminConfig::default())
-        .layer(Extension(Operator::new("ops".into()).unwrap()))
+        .layer(Extension(Operator::new(operator.into()).unwrap()))
 }
 
 struct Res {
@@ -380,9 +384,11 @@ async fn bulk_cancel_runs_and_offers_rerun() {
         "{}",
         c.body
     );
+    // The page shows the error, and its form carries it encoded.
+    assert!(c.body.contains("boom &lt;b&gt;"), "{}", c.body);
     assert!(
-        c.body.contains("value=\"boom &lt;b&gt;\"")
-            || c.body.contains("value=\"boom &#60;b&#62;\""),
+        c.body
+            .contains("name=\"error_base64\" value=\"Ym9vbSA8Yj4=\""),
         "{}",
         c.body
     );
@@ -400,7 +406,7 @@ async fn bulk_cancel_runs_and_offers_rerun() {
             ("task_name", "other"),
             ("queue", "default"),
             ("error_filter", "exact"),
-            ("error", "boom <b>"),
+            ("error_base64", "Ym9vbSA8Yj4="),
             ("confirm_name", "other"),
             ("reason", "again"),
         ],
@@ -413,8 +419,8 @@ async fn bulk_cancel_runs_and_offers_rerun() {
         r.body
     );
     assert!(
-        r.body.contains("name=\"error\" value=\"boom &lt;b&gt;\"")
-            || r.body.contains("name=\"error\" value=\"boom &#60;b&#62;\""),
+        r.body
+            .contains("name=\"error_base64\" value=\"Ym9vbSA8Yj4=\""),
         "{}",
         r.body
     );
@@ -790,7 +796,7 @@ async fn continue_resumes_the_same_action() {
         &mut conn,
         &store::BulkAction::Cancel,
         &filter,
-        &"first".try_into().unwrap(),
+        &"ops".try_into().unwrap(),
         &"cleanup".try_into().unwrap(),
     )
     .await
@@ -824,7 +830,7 @@ async fn continue_resumes_the_same_action() {
         r.body
     );
     assert_eq!(
-        db.scalar("SELECT count(*) AS n FROM queue_admin_actions WHERE operator = 'first'")
+        db.scalar("SELECT count(*) AS n FROM queue_admin_actions WHERE operator = 'ops'")
             .await,
         1
     );
@@ -837,6 +843,93 @@ async fn continue_resumes_the_same_action() {
     );
     let r = post(app(&db), "/bulk", &[("action_id", "999999")]).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    db.cleanup().await;
+}
+
+/// Every batch of an action is audited under the operator who started it, so only that operator
+/// can run more of it. Anyone else starts an action of their own.
+#[tokio::test]
+async fn only_the_operator_who_started_an_action_can_continue_it() {
+    let db = TestDb::new().await;
+    sql(
+        &db,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name) \
+         SELECT 'k' || g, 'a' FROM generate_series(1, 600) g",
+        ),
+    )
+    .await;
+    let mut conn = db.pool.get().await.unwrap();
+    let filter = store::BulkFilter {
+        task_name: pg_task_scheduler::TaskName::try_from("a").unwrap(),
+        queue: None,
+    };
+    let id = store::start_bulk(
+        &mut conn,
+        &store::BulkAction::Cancel,
+        &filter,
+        &"alice".try_into().unwrap(),
+        &"cleanup".try_into().unwrap(),
+    )
+    .await
+    .unwrap();
+    store::resume_bulk(&mut conn, id, Duration::ZERO)
+        .await
+        .unwrap();
+    let members =
+        format!("SELECT count(*) AS n FROM queue_admin_action_tasks WHERE action_id = {id}");
+    let cancelled = "SELECT count(*) AS n FROM queue_tasks WHERE status = 'cancelled'";
+    assert_eq!(db.scalar(&members).await, 500);
+    let action_id = id.to_string();
+
+    // Names compare exactly, so neither another operator nor a near match gets through.
+    for other in ["bob", "Alice", "alice "] {
+        let r = post(app_as(&db, other), "/bulk", &[("action_id", &action_id)]).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{other:?}: {}", r.body);
+        assert!(r.body.contains("started by alice"), "{}", r.body);
+        assert_eq!(db.scalar(&members).await, 500);
+        assert_eq!(db.scalar(cancelled).await, 500);
+    }
+
+    let r = post(app_as(&db, "alice"), "/bulk", &[("action_id", &action_id)]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        r.body.contains("<p id=\"bulk-result\">100 cancelled</p>"),
+        "{}",
+        r.body
+    );
+    assert_eq!(db.scalar(&members).await, 600);
+    assert_eq!(
+        db.scalar(
+            "SELECT count(*) AS n FROM queue_admin_actions \
+             WHERE operator = 'alice' AND reason = 'cleanup' AND task_name = 'a'"
+        )
+        .await,
+        1
+    );
+
+    // Bob's own confirmed action is audited under Bob.
+    queued(&db, "a", "default", "later").await;
+    let r = post(
+        app_as(&db, "bob"),
+        "/bulk",
+        &[
+            ("action", "cancel"),
+            ("task_name", "a"),
+            ("confirm_name", "a"),
+            ("reason", "mine"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        db.scalar(
+            "SELECT count(*) AS n FROM queue_admin_action_tasks m \
+             JOIN queue_admin_actions a ON a.id = m.action_id WHERE a.operator = 'bob'"
+        )
+        .await,
+        1
+    );
     db.cleanup().await;
 }
 
@@ -929,5 +1022,214 @@ async fn overview_offers_resume_and_replay_all() {
         "{}",
         page.body
     );
+    db.cleanup().await;
+}
+
+/// The fields a browser submits for the page's last form: its hidden inputs, and `typed`. The HTML
+/// parser reads CRLF and CR in the page source as LF, and form submission then sends every line
+/// break as CRLF, so a raw line break in a hidden value never arrives as it was rendered.
+fn browser_fields(body: &str, typed: &[(&str, &str)]) -> Vec<(String, String)> {
+    let attr = |tag: &str, name: &str| {
+        let start = format!("{name}=\"");
+        let value = tag.split_once(&start)?.1.split_once('"')?.0;
+        Some(
+            value
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#x27;", "'")
+                .replace("&amp;", "&")
+                .replace('\n', "\r\n"),
+        )
+    };
+    let form = body.rsplit_once("<form").expect("a form").1;
+    form.split("<input ")
+        .skip(1)
+        .filter(|tag| tag.starts_with("type=\"hidden\""))
+        .map(|tag| (attr(tag, "name").unwrap(), attr(tag, "value").unwrap()))
+        .chain(typed.iter().map(|(k, v)| ((*k).into(), (*v).into())))
+        .collect()
+}
+
+/// Submit the page's last form as a browser would.
+async fn submit(app: Router, page: &Res, typed: &[(&str, &str)]) -> Res {
+    let fields = browser_fields(&page.body, typed);
+    let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (&**k, &**v)).collect();
+    post(app, "/bulk", &fields).await
+}
+
+/// One dead `a` task per error, in order; returns their ids.
+async fn dead_with_errors(db: &TestDb, errors: &[&str]) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for (i, error) in errors.iter().enumerate() {
+        let id = queued(db, "a", "default", &format!("k{i}")).await;
+        kill(db, id, error).await;
+        ids.push(id);
+    }
+    ids
+}
+
+/// Make task `id` dead with the stored error `error`.
+async fn kill(db: &TestDb, id: i64, error: &str) {
+    let mut conn = db.pool.get().await.unwrap();
+    diesel_async::RunQueryDsl::execute(
+        diesel::sql_query(
+            "WITH dead AS (UPDATE queue_tasks SET status = 'dead', completed_at = now(), \
+                 attempts = max_attempts WHERE id = $1 RETURNING id) \
+             INSERT INTO queue_task_errors (task_id, last_error) SELECT id, $2 FROM dead",
+        )
+        .bind::<diesel::sql_types::BigInt, _>(id)
+        .bind::<diesel::sql_types::Text, _>(error),
+        &mut conn,
+    )
+    .await
+    .unwrap();
+}
+
+/// The exact error filter and the changed tasks of the newest action.
+async fn newest_audit(db: &TestDb) -> (Option<String>, Vec<i64>) {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        filter: Option<String>,
+        #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::BigInt>)]
+        ids: Vec<i64>,
+    }
+    let mut conn = db.pool.get().await.unwrap();
+    let row = diesel_async::RunQueryDsl::get_result::<Row>(
+        diesel::sql_query(
+            "SELECT last_error_filter AS filter, \
+                 ARRAY(SELECT task_id FROM queue_admin_action_tasks m \
+                       WHERE m.action_id = a.id ORDER BY task_id) AS ids \
+             FROM queue_admin_actions a ORDER BY id DESC LIMIT 1",
+        ),
+        &mut conn,
+    )
+    .await
+    .unwrap();
+    (row.filter, row.ids)
+}
+
+/// Errors that differ only in their line breaks are different groups. The confirm page and Run
+/// again must each replay the group that was previewed, through a browser's form submission.
+#[tokio::test]
+async fn a_browser_replays_exactly_the_previewed_error() {
+    let errors = ["x\ny", "x\r\ny", "x\ry", "naïve — 错误 🦀 \"<&'>", ""];
+    let db = TestDb::new().await;
+    let ids = dead_with_errors(&db, &errors).await;
+    for (&id, error) in ids.iter().zip(errors) {
+        let query = serde_urlencoded::to_string([
+            ("action", "replay"),
+            ("task_name", "a"),
+            ("error_filter", "exact"),
+            ("error", error),
+        ])
+        .unwrap();
+        let confirm = get(app(&db), &format!("/bulk?{query}")).await;
+        assert!(
+            confirm
+                .body
+                .contains("<strong class=\"match-count\">1</strong>"),
+            "{error:?}: {}",
+            confirm.body
+        );
+
+        let typed = [("confirm_name", "a"), ("reason", "r")];
+        let first = submit(app(&db), &confirm, &typed).await;
+        assert_eq!(first.status, StatusCode::OK, "{error:?}: {}", first.body);
+        assert_eq!(
+            newest_audit(&db).await,
+            (Some(error.to_owned()), vec![id]),
+            "{error:?}"
+        );
+        assert_eq!(status_of(&db, id).await, "queued", "{error:?}");
+
+        kill(&db, id, error).await;
+        let again = submit(app(&db), &first, &[]).await;
+        assert_eq!(again.status, StatusCode::OK, "{error:?}: {}", again.body);
+        assert_eq!(
+            newest_audit(&db).await,
+            (Some(error.to_owned()), vec![id]),
+            "run again {error:?}"
+        );
+        assert_eq!(status_of(&db, id).await, "queued", "run again {error:?}");
+        // Dead again for the later errors' turns: it must not match any of them.
+        kill(&db, id, error).await;
+    }
+    db.cleanup().await;
+}
+
+/// `missing` and no filter at all keep their meaning through the form: neither carries an error.
+#[tokio::test]
+async fn a_browser_keeps_missing_and_unrestricted_filters_apart() {
+    let db = TestDb::new().await;
+    let ids = dead_with_errors(&db, &["", "x"]).await;
+    let none = queued(&db, "a", "default", "none").await;
+    sql(
+        &db,
+        &format!(
+            "UPDATE queue_tasks SET status = 'dead', completed_at = now(), \
+             attempts = max_attempts WHERE id = {none}"
+        ),
+    )
+    .await;
+    let typed = [("confirm_name", "a"), ("reason", "r")];
+    let page = get(
+        app(&db),
+        "/bulk?action=replay&task_name=a&error_filter=missing",
+    )
+    .await;
+    submit(app(&db), &page, &typed).await;
+    assert_eq!(newest_audit(&db).await, (None, vec![none]));
+    let page = get(app(&db), "/bulk?action=replay&task_name=a").await;
+    submit(app(&db), &page, &typed).await;
+    assert_eq!(newest_audit(&db).await, (None, ids));
+    db.cleanup().await;
+}
+
+/// A posted error that is not the form's encoding is a 400, and no action starts.
+#[tokio::test]
+async fn a_malformed_posted_error_starts_nothing() {
+    let db = TestDb::new().await;
+    let ids = dead_with_errors(&db, &["x"]).await;
+    for (field, value) in [
+        ("error", "x"),             // A browser may have changed its line breaks.
+        ("error_base64", "e"),      // Too short.
+        ("error_base64", "%%%%"),   // Not the alphabet.
+        ("error_base64", "eA"),     // Unpadded.
+        ("error_base64", "eA==\n"), // Trailing text.
+        ("error_base64", "/w=="),   // 0xFF: not UTF-8.
+        ("error_base64", "eAB4"),   // Holds a NUL, which PostgreSQL text cannot.
+    ] {
+        let r = post(
+            app(&db),
+            "/bulk",
+            &[
+                ("action", "replay"),
+                ("task_name", "a"),
+                ("error_filter", "exact"),
+                (field, value),
+                ("confirm_name", "a"),
+                ("reason", "r"),
+            ],
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{value:?}: {}", r.body);
+    }
+    // The encoded field belongs to the form; on the confirm link it is refused, not ignored.
+    let r = get(
+        app(&db),
+        "/bulk?action=replay&task_name=a&error_base64=eA%3D%3D",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(
+        db.scalar("SELECT count(*) AS n FROM queue_admin_actions")
+            .await,
+        0
+    );
+    assert_eq!(status_of(&db, ids[0]).await, "dead");
     db.cleanup().await;
 }

@@ -57,7 +57,8 @@ CREATE TABLE queue_admin_actions (
             AND job_id IS NULL AND schedule_name IS NULL)
     )
 );
-CREATE INDEX queue_admin_actions_task_idx ON queue_admin_actions (task_id) WHERE task_id IS NOT NULL;
+-- Both task indexes end in the action id, so a page of a task's actions reads only that page.
+CREATE INDEX queue_admin_actions_task_idx ON queue_admin_actions (task_id, id) WHERE task_id IS NOT NULL;
 
 -- One row per task a bulk replay or cancel changed, written in the statement that changes it.
 -- The composite key proves the action is bulk. No FK to the task: the audit outlives task

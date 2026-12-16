@@ -1,6 +1,6 @@
 # Review Decisions and Expected Behaviour
 
-This records what was decided about each finding of the thirteen
+This records what was decided about each finding of the fourteen
 whole-repository reviews made before the first release, and what each decision
 looks like from outside. Most of the reviews are kept out of the repository, so
 each entry restates its finding.
@@ -38,6 +38,9 @@ each entry restates its finding.
   findings 1–5 in order; findings 6–10 are recorded as deferred. Entries
   131–133 follow its 15 December follow-up items (must-fix 1, should-fix 2 and
   3), triaged in docs/plans/2026-12-15-followup-review-fixes.md.
+- **Review 2026-12-16** was run at `876ce13`, main after PR #10 merged, and
+  triaged in docs/plans/2026-12-16-release-readiness.md. Entries 134–147 follow
+  its findings 1–14 in order.
 
 It describes the code as shipped. Each entry has a source: **(user)** means the
 user decided it; **(call)** means it was a judgement call, open to change.
@@ -46,7 +49,7 @@ affects. Where a later review changed an entry, that entry ends with a
 **Changed by review 02**, **Changed by review 03** or **Changed by review 04**
 line that says what is different now and links to the later entry. An entry
 that entry 47 changed has a **Changed by entry 47** line in the same way. A
-**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94, 96, 106, 113, 116, 119 or 120) says what that entry
+**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94, 96, 106, 113, 116, 119, 120, 134 or 144) says what that entry
 changed; when it changes one bullet only, it may sit inside that bullet instead
 of ending the entry.
 
@@ -59,7 +62,8 @@ changed none. Review 10 edited migration 0002 for entry 87's job cursor foreign 
 migration 0001 for entry 89's payload relation and entry 91's attempt-close CHECK. Review 2026-11-30 edited
 migration 0001 for entries 106 and 119's outbox relations, 0002 for entry 113's rejection relation and 0003
 for entry 122's schedule audit columns. Review 2026-12-15 edited migration 0001
-for entry 126's `queue_installation` relation. A database built by an earlier
+for entry 126's `queue_installation` relation. Review 2026-12-16 edited migration 0003 for entry 141's
+index and 0001 for entry 146's. A database built by an earlier
 version of this repository must be dropped and recreated.
 
 ## Review 01: findings
@@ -1199,8 +1203,7 @@ version of this repository must be dropped and recreated.
   - **Acquisition:** the lease keeper takes the pool connection itself, in its
     cancellable future, so a wait for one is dropped with the keeper. Only the
     transaction is spawned, and it owns the connection. `SchedulerPool::Conn`
-    gains a `'static` bound, which the deadpool, bb8 and mobc adapters already
-    meet.
+    gains a `'static` bound, which the deadpool and bb8 adapters already meet.
   - **Bounded wait:** the transaction first sets `lock_timeout` and
     `statement_timeout`, local to the transaction, both to the time left until
     the local deadline, in milliseconds rounded up and at least 1 (0 would mean
@@ -3521,11 +3524,9 @@ version of this repository must be dropped and recreated.
   so the contract assumes a connection whose transaction future was dropped
   never returns to its pool inside that transaction. For deadpool the test
   below found the pool handed out a different backend, so it discarded the
-  connection. For bb8 and mobc the same follows from diesel-async's recycle
-  check (`has_broken` and `is_broken`, which look at the transaction manager's
-  status); this is cited, not tested. If a pool did reuse the connection, the
-  test instead requires its transaction depth to be `None` and `SELECT 1` to
-  succeed.
+  connection, and the same test covers bb8. An earlier version of this entry
+  assumed, untested, that mobc's recycling did the same. It does not, and its
+  adapter is gone. **Changed by entry 134.**
 - **Expected behaviour:**
   - `stall_timeout` of zero is rejected by `build()`, and one over 5 years is
     too (`runtime::builder::tests::build_rejects_zero_stall_timeout` and
@@ -3543,7 +3544,8 @@ version of this repository must be dropped and recreated.
     (`runtime::worker::tests::readiness_wait_ends_at_its_cap`, a unit test in
     `src/runtime/worker.rs`; it needs tokio's `test-util` as a dev feature).
   - A connection whose transaction future was dropped is not reused inside that
-    transaction (`transitions::a_dropped_transaction_is_not_reused`).
+    transaction (`transitions::a_dropped_transaction_is_not_reused`, and
+    `transitions::a_dropped_transaction_is_not_reused_by_bb8`).
   - The materializer still sets its bounds inside its transaction
     (`materialize::materializer_transaction_ends_itself_when_left_idle`).
 
@@ -4010,6 +4012,8 @@ version of this repository must be dropped and recreated.
   (`role_grants::documented_admin_role_runs_all_pages_and_actions`), and the
   SELECT-only role reads pages but fails mutations cleanly
   (`role_grants::select_only_role_views_pages_and_cannot_mutate`).
+- **Changed by entry 144:** the documented role is `task_admin`; PostgreSQL
+  refuses a role name that starts with `pg_`.
 
 ### 101. A failed Continue keeps the failure page and the action
 
@@ -4713,6 +4717,8 @@ version of this repository must be dropped and recreated.
 - **Why:** one list a host can check before its first deploy.
 - **Expected behaviour:** unchanged code; the consumer check still builds the
   README's samples.
+- **Changed by entry 144:** README's "Database roles" has tested grants for
+  restricted producer, worker and relay roles.
 
 ## Review 2026-12-15: findings
 
@@ -4943,3 +4949,378 @@ cursor counters) are deferred, with their earlier skips recorded in entries
 the user approved keeping the existing 6NF waivers in `docs/SchedulerDesign.md`
 (entries 24 and 119). The `SlotUsage` DTO refactor left over from finding 5
 stays untouched (entry 130).
+
+## Review 2026-12-16: findings
+
+### 134. Only pools that discard an abandoned transaction are supported
+
+- **Finding:** the worker drops transaction futures at shutdown and on a lost
+  lease, so a connection can return to its pool with a transaction open.
+  diesel-async 0.9.2's mobc adapter then hands it to the next borrower. Its
+  `validate` returns `conn.is_broken()`, but mobc reads `true` as "keep", so the
+  check is inverted: it keeps connections with an abandoned transaction and
+  discards healthy ones. The next borrower's enqueue joins that transaction and
+  is lost with no error. Entry 88 had assumed, untested, that mobc was safe.
+- **Source:** call (the plan's proposed default).
+- **Decision:** 0.1.0 has no `mobc` feature or adapter. `deadpool` and `bb8`
+  stay. `SchedulerPool`'s docs state the requirement for a custom pool: discard
+  a returned connection whose `PoolableConnection::is_broken` is true, because a
+  ping succeeds inside an open transaction. `mobc` can come back once the same
+  test passes for it.
+- **Why:** a lost write with no error is worse than one pool fewer.
+- **Expected behaviour:** with a one-connection pool, a transaction that has
+  written a task and is dropped while it waits for a lock leaves nothing behind.
+  The next borrower gets a connection with no open transaction, its enqueue is
+  visible from another connection at once, and the abandoned task is absent
+  (`transitions::a_dropped_transaction_is_not_reused` for Deadpool,
+  `transitions::a_dropped_transaction_is_not_reused_by_bb8`). Against the
+  removed mobc adapter the same test failed on the enqueue's visibility.
+  `features = ["mobc"]` is an unknown-feature error from Cargo.
+
+### 135. A public claim must commit on its own
+
+- **Finding:** `store::claim` ran inside a caller's transaction. Rolling that
+  back also rolls back `lock_token + 1`, so the task's next claim issues the
+  same token. A caller that kept the first `TaskLease` held one that matched the
+  second claim, if the same worker made both, and could complete it.
+- **Source:** call (the plan's proposed default).
+- **Decision:**
+  - `store::claim` returns `SchedulerError::Config` before its statement runs
+    when diesel-async reports an open transaction. It shares
+    `bounds::require_autocommit` with `start_bulk` and `resume_bulk`.
+  - The check cannot see a `BEGIN` sent as raw SQL. The docs call that
+    unsupported.
+  - The worker calls `claim_in_transaction`, which is `pub(crate)`, inside
+    `bounded`, and dispatches only after it commits. The statement and its
+    decoder are unchanged and still exist once.
+  - Enqueue, completion and the other transitions still join a caller's
+    transaction.
+- **Ruling:** three tests need a claim held uncommitted to build their
+  interleaving. They use fixtures in `tests/common/mod.rs`
+  (`claim_in_transaction`, `claim_and_fail_in_transaction`) that run the
+  production `CLAIM` text as SQL and return no lease. The crate has no public
+  bypass.
+- **Why:** nothing outside the transaction can tell that a lease was rolled
+  back, so the only safe lease is a committed one.
+- **Expected behaviour:**
+  - A claim inside a transaction is a `Config` error naming autocommit. The task
+    stays `queued` with its token and attempt count unchanged and no attempt
+    row, even when the outer transaction commits, and a committed claim then
+    works (`claim::claim_inside_a_transaction_is_rejected_and_changes_nothing`).
+  - An expired lease cannot complete a later claim by the same worker
+    (`claim::an_expired_lease_cannot_complete_the_same_workers_later_claim`).
+  - The replay races and the reaper-snapshot interleaving are still covered
+    (`bulk::resume_bulk_skips_a_locked_candidate_then_replays_it`,
+    `bulk::resume_bulk_runs_batches_read_committed_under_a_repeatable_read_default`,
+    `transitions::replay_clears_an_error_committed_while_it_waits_for_the_task`,
+    `maintenance::a_reaper_resumed_after_a_reclaim_closes_the_new_attempt`).
+
+### 136. A retry budget bounds attempts, not effects
+
+- **Finding:** the README and the concurrency guide promised "at-least-once"
+  external effects. That is not what a bounded retry budget gives. A claim
+  spends an attempt before its handler starts, so a lease that expires can leave
+  a task `dead` with no handler ever started.
+- **Source:** call (the plan's proposed default: keep bounded retries).
+- **Decision:** docs, and a stronger test. No retry policy changes, and the
+  atomic PostgreSQL write guarantees stand. The README, `docs/Concurrency.md` and
+  `docs/SchedulerDesign.md` now say that a remote effect can happen zero, one or
+  several times. The guide has a table of each case and whether it spends the
+  attempt. All three name what the application must do: deduplicate at the
+  receiver, monitor and replay `dead` tasks, and run the relay, which owns
+  delivery once a completion commits with its outbox command.
+- **Why:** an operator who believes "at least once" will not watch for tasks that
+  died without running.
+- **Expected behaviour:** a task with `max_attempts` 1 whose only lease expires
+  goes `dead`, with exactly one attempt, closed as `lease_expired`, and cannot be
+  claimed again (`maintenance::reaper_kills_exhausted_task`). A shutdown release
+  gives its attempt back, so releases never exhaust the budget.
+
+### 137. Dependencies are audited on every change
+
+- **Finding:** both lockfiles held `serde_json` 1.0.150 (RUSTSEC-2026-0649,
+  -0650 and -0659) and `ctutils` 0.4.2 (RUSTSEC-2026-0385): four vulnerability
+  reports. `anyhow` 1.0.102 (RUSTSEC-2026-0190) and `tokio` 1.52.3
+  (RUSTSEC-2026-0386) had unsoundness warnings, and `pin-project-lite` 0.2.17
+  was yanked, as was `chacha20` 0.10.0 in the example's lockfile. Nothing in CI
+  would have said so.
+- **Source:** call.
+- **Decision:**
+  - The core crate requires `serde_json` 1.0.157 or later, because a library's
+    lockfile does not reach its users. `float_roundtrip` stays (entry 48).
+  - Both lockfiles move to `serde_json` 1.0.157, `ctutils` 0.4.9, `tokio`
+    1.54.2, `anyhow` 1.0.105 and `pin-project-lite` 0.2.19, and the example's
+    `chacha20` to 0.10.2. Nothing else moves.
+  - CI's `audit` job runs `cargo audit` on both. `.cargo/audit.toml` makes an
+    unsound or yanked crate an error, not only a vulnerability. The release
+    steps audit the packaged lockfile too.
+- **Reviewed and left as warnings:**
+  - `chrono` (RUSTSEC-2026-0543, unmaintained): the advisory reports no defect.
+    Diesel's `Timestamptz` support and this crate's public API both use its
+    types, so replacing it is an API change to plan, not a patch.
+  - `basic-toml` (RUSTSEC-2026-0374, unmaintained): only `askama`'s derive macro
+    uses it, at build time, for an `askama.toml` that this repository does not
+    have. It reaches the admin crate and the example, not the published crate.
+    Turning off `askama`'s default `config` feature would remove it.
+- **Expected behaviour:** `cargo audit` exits 0 on both lockfiles with those two
+  warnings, and exits 1 on the previous lockfiles. A new advisory, or a yanked
+  crate, fails the next CI run. Rust 1.88 still builds the workspace.
+
+### 138. The bulk forms carry the exact error, encoded
+
+- **Finding:** the confirm and Run again forms put the raw error in a hidden
+  field. A browser submits every line break in a form value as CRLF, so after
+  previewing the group whose error has a bare LF, the operator replayed the group
+  whose error has CRLF.
+- **Source:** call.
+- **Decision:**
+  - Both forms send `error_base64`, the base64 of the error's UTF-8 bytes, next
+    to the unchanged `error_filter`. The page still shows the error as text.
+  - A post decodes it once, before it selects anything. A value that is not
+    padded standard base64, not UTF-8, or that holds a NUL is 400.
+  - A posted raw `error` is 400 too, because its line breaks cannot be trusted.
+    The confirm link still takes `error`, since percent-encoding in a URL is
+    exact, and refuses `error_base64` there.
+  - `missing`, `exact` with an empty error, and no filter stay three different
+    requests.
+- **Why:** a bulk action must change what its preview counted.
+- **Expected behaviour:**
+  - For errors that differ only in LF, CRLF or CR, and for Unicode, quoted and
+    empty ones, the confirmed replay and Run again each change only the previewed
+    task, and the audit stores that exact error and that task
+    (`actions::a_browser_replays_exactly_the_previewed_error`, which applies the
+    browser's line-break rules to the rendered form).
+  - Missing and unrestricted filters stay apart
+    (`actions::a_browser_keeps_missing_and_unrestricted_filters_apart`).
+  - A malformed or raw posted error starts no action
+    (`actions::a_malformed_posted_error_starts_nothing`).
+- **Checked in a browser:** on 2026-12-16, headless Chrome 159 followed the
+  overview's replay links for an LF and a CRLF error, confirmed each, and pressed
+  Run again. All four actions replayed the previewed task. The same script
+  against `876ce13` replayed the CRLF task from the LF preview.
+
+### 139. One setting sizes outbox cleanup, and the README says how
+
+- **Finding:** a retention pass deletes expired tasks until none is left, but
+  looks at one `batch_size` window of the outbox: by default 1,000 rows per
+  20 s, 50 a second for each scheduler. Pending and locked rows use up part of
+  it. Tasks that emit commands faster than that grow the outbox without end, and
+  nothing said so or showed it.
+- **Source:** call.
+- **Decision:** document the limit (the sizing guide, `Retention::batch_size`,
+  the retention pass) with a formula, and give a query for overdue published
+  rows, apart from relay lag. No extra windows per pass: raising `batch_size`
+  is enough. The default is unchanged.
+- **Why:** measured on PostgreSQL 18.3 with an aged backlog of 200,000 rows of
+  1 KB (a tenth of them pending), while one scheduler ran about 190 tasks a
+  second, each emitting a command, for 100 s:
+
+  | `batch_size` | published rows deleted | p99 completion | slowest lease recovery |
+  | --- | --- | --- | --- |
+  | 1,000 (default) | 5,400 | 17 ms | 18.0 s |
+  | 10,000 | 45,000 | 17 ms | 17.9 s |
+
+  Lease recovery waits for the next reap, up to `reaper_interval` (20 s), and
+  has a loop of its own. One outbox batch of 10,000 took 0.3 to 0.4 s and one of
+  50,000 took 1.6 s; task batches of those sizes took 0.2 s and 1 s.
+- **Expected behaviour:** an aged backlog of eight windows drains while tasks
+  run and emit commands; every pending command survives, old and new; and a
+  lease that expires meanwhile is recovered
+  (`worker::an_aged_outbox_drains_under_load_and_leases_still_recover`).
+
+### 140. A count that was cut short never reads as an exact zero
+
+- **Finding:** a failure group found by one scan got a plain zero for the other
+  scan's count, with `capped: false`. With `count_cap` reached, a task whose
+  retries lay beyond the attempt scan showed `0` failed attempts, not "unknown,
+  at least 0".
+- **Source:** call.
+- **Decision:** each missing count starts at zero with its own scan's cap flag:
+  the dead scan's for `dead`, the attempt scan's for `failed_attempts`.
+- **Expected behaviour:**
+  - A retry beyond a capped attempt scan shows `0+` on the overview, and a
+    complete scan with no retries shows `0`
+    (`pages::a_failed_attempt_count_cut_short_at_zero_shows_0_plus`).
+  - The flags follow their own scans in both directions: a dead task beyond a
+    capped dead scan is also "at least zero" while its retry count is exact
+    (`overview::a_missing_count_is_zero_only_when_its_own_scan_was_complete`).
+
+### 141. The task page reads a page of history, not all of it
+
+- **Finding:** the task page loaded every attempt and every admin action of its
+  task. Neither has a limit (releases do not count attempts, and a task can be
+  replayed any number of times), so one long history made the page slow enough
+  to hit the statement timeout, just when an operator needed it.
+- **Source:** call.
+- **Decision:**
+  - `store::attempts_page` and `store::task_actions_page` page newest first by
+    lock token and by action id, with the list pages' `Page` and look-ahead.
+    The admin page uses them with its `page_size`, and each table has its own
+    link.
+  - `store::attempts`, `store::task_actions` and `store::task_detail` still
+    return the full history, and now say so.
+  - `queue_admin_actions_task_idx` is on `(task_id, id)`. Migration `0003` is
+    unreleased and was edited in place.
+  - `TASK_ACTIONS_PAGE` compares `(task_id, id)` as a row and orders by both.
+    With `task_id = $2 ORDER BY id DESC` the planner could walk the primary key
+    and filter by task: with the old index it discarded 40,018 rows of other
+    tasks' actions to return 35.
+- **Why:** lock tokens and action ids never repeat for a task, while
+  `attempt_no` restarts at each replay, so it cannot be a cursor. Newest first,
+  because the latest attempt is the one an operator acts on.
+- **Expected behaviour:**
+  - A task with 120 attempts and 120 actions shows the newest 50 of each;
+    paging one table leaves the other where it was
+    (`pages::a_long_task_history_is_paged`).
+  - Following the cursors visits every entry exactly once, in the full
+    history's order, for several page sizes, with repeated attempt numbers and
+    interleaved bulk and single actions
+    (`browse::task_history_pages_visit_every_entry_once`).
+  - On a 20,000-entry history in a larger audit log, no node of the custom or
+    the generic plan yields more than 102 rows, and none discards rows
+    (`performance::task_history_pages_read_one_page_of_a_long_history`).
+
+### 142. Only the operator who started a bulk action continues it
+
+- **Finding:** Continue ran more batches of an action for any signed-in
+  operator. The audit has one row per action, so tasks that Bob changed were
+  recorded under Alice.
+- **Source:** call (the plan's proposed default).
+- **Decision:** the admin compares the current operator with the stored one
+  before any new batch, exactly, including case and spaces. Anyone else gets 403
+  with a page naming who started it. They can start their own action, with its
+  own confirmation and audit row. `store::resume_bulk` still takes no operator,
+  and its docs say that a direct caller enforces its own policy.
+- **Why:** the audit answers "who did this" only if one name covers one person's
+  batches.
+- **Expected behaviour:** Alice's action that stopped after 500 of 600 tasks is
+  refused to Bob, `Alice` and `alice ` with no task or membership change. Alice
+  then finishes it under the same id, filter and reason, and Bob's own confirmed
+  action is audited under Bob
+  (`actions::only_the_operator_who_started_an_action_can_continue_it`). If the
+  operator who started an action is not available, someone else starts a new one
+  for the tasks that are left.
+
+### 143. A run that was never polled is stopped too
+
+- **Finding:** `run_until_shutdown` was an `async fn`, so the guard that latches
+  `Stopped` was made at the first poll. A future dropped before it (a `select!`
+  that resolved first, an aborted `JoinHandle`, a runtime shutting down) left
+  its health receiver at `Starting` for good.
+- **Source:** call.
+- **Decision:** `run_until_shutdown` makes the guard, then returns the future
+  that owns it. Its signature is now `-> impl Future<Output = ()> + Send +
+  'static`; callers await or spawn it as before.
+- **Expected behaviour:** the receiver ends at `Stopped` when the future is
+  - dropped, or aborted, before its first poll
+    (`runtime::builder::tests::a_run_future_dropped_before_its_first_poll_is_stopped`);
+  - aborted while running (`worker::aborted_run_stops_maintenance_and_unlistens`)
+    or dropped outside the runtime
+    (`worker::run_dropped_outside_runtime_still_unlistens`);
+  - shut down normally (`worker::worker_completes_task_and_reports_healthy`).
+
+  A late background report changes nothing
+  (`runtime::worker::tests::a_late_guard_drop_keeps_stopped`).
+
+### 144. Each process can have a PostgreSQL role that does only its work
+
+- **Finding:** the README supported only running producers and workers as the
+  role that owns the schema, so any of them could drop a table, and a producer
+  could mark a task done. Nothing said which grants a narrower role needs.
+- **Source:** call.
+- **Decision:**
+  - README's "Database roles" gives a recipe for a migrator (owner), producer,
+    worker and outbox relay on a dedicated schema, with the `cron` grants apart.
+    Each role's own `search_path` names the schema. Running as the owner still
+    works.
+  - The producer's `INSERT` on `queue_tasks` lists columns, so a new row cannot
+    start finished, running or fenced.
+  - `tests/role_grants.rs` runs the README's SQL itself, as entry 100's admin
+    test does, with a unique suffix on every name, because roles belong to the
+    whole cluster.
+  - The documented admin role is now `task_admin`. PostgreSQL reserves role
+    names that start with `pg_`, so the old recipe's `CREATE ROLE pg_task_admin`
+    always failed. Its test had skipped that line and used a name of its own; it
+    now builds its role's name from the documented one.
+- **Why:** a recipe that nothing runs goes stale, and one that grants too much
+  goes unnoticed. Removing each of the 84 privileges in turn made the tests fail
+  every time, so none is missing and none is spare. (That was a one-off check,
+  3.5 minutes long; the suite runs the recipe as a whole.)
+- **Expected behaviour:**
+  - The producer enqueues, the worker heartbeats, completes, retries, reaps,
+    cleans up, registers and (with `cron`) materializes, and the relay publishes
+    with the README's statements, each as its own role
+    (`role_grants::each_role_does_its_own_work`).
+  - No runtime role can create, alter, truncate or drop anything, or change the
+    installation id (`role_grants::runtime_roles_cannot_alter_the_schema`).
+  - A producer cannot claim, heartbeat, complete, retry, release or cancel, even
+    with a genuine lease, nor forge a finished row
+    (`role_grants::a_producer_cannot_perform_worker_transitions`).
+  - The admin role cannot alter the schema, delete a task or change the audit
+    (admin `role_grants::the_admin_role_cannot_alter_the_schema_or_the_audit`).
+
+### 145. The consumer check tests the archive built from its own commit
+
+- **Finding:** `.github/consumer/run.sh` unpacked the first
+  `target/package/pg_task_scheduler-*.crate` it found. An older version sorts
+  first, and an archive of the same version from another commit looks the same,
+  so the check could pass on code that was not being released.
+- **Source:** call.
+- **Decision:** `archive.py` picks the archive named for the exact version that
+  `cargo pkgid` reports, and reads `.cargo_vcs_info.json` inside it before
+  anything is extracted. The recorded commit must be `HEAD`, with no uncommitted
+  changes. `run.sh` refuses a checkout with uncommitted or untracked files,
+  because the README and consumer sources come from it. CI empties
+  `target/package` first and runs the job on PostgreSQL 14 and 18. The consumer
+  still starts without a lockfile.
+- **Why:** a release check has to test the bytes that will be released.
+- **Expected behaviour:** an old archive next to the current one is ignored. An
+  archive from another commit, from a dirty tree, or with no recorded commit
+  stops the check with a message naming the problem
+  (`.github/consumer/test_archive.py`, which CI runs). The verified archive
+  processes a task to `done` on Rust 1.88.
+
+### 146. `queue_task_attempts_task_idx` is gone; the primary key does its work
+
+- **Finding:** `queue_task_attempts` had an index on `(task_id, attempt_no)`
+  beside its primary key on `(task_id, lock_token)`. No query filters or sorts by
+  `attempt_no`, yet every claim wrote both.
+- **Source:** call.
+- **Decision:** remove the index. Migration `0001` is unreleased and was edited
+  in place.
+- **Why:** measured on PostgreSQL 18.3 with 300,000 finished tasks and 600,000
+  attempts, both schemas side by side:
+
+  | | with | without |
+  | --- | --- | --- |
+  | attempts indexes (heap 57 MB) | 48 MB | 30 MB |
+  | claim and complete, median of 5 rounds of 20,000 tasks | 2,253 tasks/s | 2,271 tasks/s |
+  | WAL per claimed and completed task, round 0 | 1,717 bytes | 1,631 bytes |
+  | retention delete of 10,000 tasks, 3 rounds | 239 to 257 ms | 222 to 234 ms |
+  | one task's history; the same, paged | 0.006; 0.007 ms | 0.006; 0.007 ms |
+  | delete cascade from one task | 0.009 ms | 0.010 ms |
+
+  Throughput differs by less than its noise (2,001 to 3,265 tasks/s between
+  rounds). The gain is storage and WAL, and no read is slower. Without the index
+  the cascade's foreign-key lookup uses the primary key; nothing else had used
+  the index.
+- **Expected behaviour:** a page of a long history reads one page of the primary
+  key (`performance::task_history_pages_read_one_page_of_a_long_history`), and
+  closing an attempt stays eligible for a HOT update
+  (`performance::attempt_close_stays_hot_eligible`).
+
+### 147. Patch releases keep their promise to `"0.1"`
+
+- **Finding:** `docs/Publishing.md` said any 0.x release may break the API, and
+  the README said the schema may change between 0.x releases. The README also
+  tells users to depend on `"0.1"`, which lets Cargo install any `0.1.x`.
+- **Source:** call.
+- **Decision:** `0.1.x` releases stay compatible with existing code and the
+  existing schema. Breaking changes wait for `0.2.0` or later. Published
+  migrations are frozen, and later schema changes are new numbered migrations.
+  The README's Upgrading section and
+  [Publishing §13](Publishing.md#13-patch-releases-are-compatible-published-migrations-are-frozen)
+  give the same list of what needs a minor release.
+- **Why:** `cargo update` installs a patch release without asking.
+- **Expected behaviour:** docs only. An installation upgrades by applying the
+  migrations after its last one, then deploying.

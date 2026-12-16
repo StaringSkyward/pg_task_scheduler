@@ -70,6 +70,47 @@ pub fn with_outbox(insert: &str, pending: bool) -> String {
     )
 }
 
+/// SQL for a dead `send` task with error `boom` whose one retry started 30 minutes ago, and two
+/// newer attempts that succeeded: with a count cap of 2, only the attempt scan is cut short, and
+/// the retry lies beyond it.
+pub const RETRY_BEYOND_THE_CAP: &str = "\
+    WITH t AS (INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+        VALUES ('k', 'send', 'dead', now()) RETURNING id), \
+    p AS (INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{}'::jsonb FROM t), \
+    e AS (INSERT INTO queue_task_errors (task_id, last_error) SELECT id, 'boom' FROM t) \
+    INSERT INTO queue_task_attempts \
+        (task_id, attempt_no, lock_token, worker_id, started_at, finished_at, outcome, error) \
+    SELECT id, g, g, 'w', now() - CASE g WHEN 1 THEN interval '30 minutes' ELSE interval '1 minute' END, \
+        now(), CASE g WHEN 1 THEN 'retry' ELSE 'done' END, CASE g WHEN 1 THEN 'boom' END \
+    FROM t, generate_series(1, 3) g";
+
+/// SQL for a dead `send` task, the database's first, with `n` attempts whose numbers repeat as
+/// after a replay, and `n` admin actions, every third one bulk. Attempt `g` ran on worker `w-g-`
+/// and action `g` has reason `r-g-`. A second task has its own newer attempt and action.
+pub fn long_history(n: u32) -> String {
+    format!(
+        "{}; \
+         INSERT INTO queue_task_attempts \
+             (task_id, attempt_no, lock_token, worker_id, finished_at, outcome) \
+         SELECT 1, 1 + g % 3, g, 'w-' || g || '-', now(), 'released' FROM generate_series(1, {n}) g \
+         UNION ALL SELECT 2, 1, {n} + 1, 'other', now(), 'released'; \
+         INSERT INTO queue_admin_actions \
+             (action, task_id, task_name, queue, max_task_id, error_filter, operator, reason) \
+         SELECT 'replay', CASE WHEN g % 3 > 0 THEN 1 END, 'send', 'default', \
+             CASE WHEN g % 3 = 0 THEN 1 END, CASE WHEN g % 3 = 0 THEN 'any' END, 'ops', \
+             'r-' || g || '-' \
+         FROM generate_series(1, {n}) g ORDER BY g; \
+         INSERT INTO queue_admin_actions (action, task_id, task_name, queue, operator, reason) \
+         VALUES ('cancel', 2, 'send', 'default', 'ops', 'other'); \
+         INSERT INTO queue_admin_action_tasks (action_id, action, task_id) \
+         SELECT id, 'replay', 1 FROM queue_admin_actions WHERE bulk",
+        with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+             VALUES ('long', 'send', 'dead', now()), ('other', 'send', 'dead', now())"
+        )
+    )
+}
+
 pub fn database_url() -> String {
     // Load `.env` exactly once. `std::sync::Once` gives a happens-before edge so
     // concurrent tests don't race on env mutation (relevant under edition 2024),
@@ -83,12 +124,19 @@ pub fn database_url() -> String {
         .expect("DATABASE_URL must be set (via the environment or a .env file) to run integration tests (PostgreSQL 13+)")
 }
 
+/// `url` with its user and password replaced.
+pub fn url_for_role(url: &str, role: &str, password: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("DATABASE_URL has a scheme");
+    let host = rest.split_once('@').map_or(rest, |(_, host)| host);
+    format!("{scheme}://{role}:{password}@{host}")
+}
+
 fn unique_schema() -> String {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("pgts_test_{}_{n}", std::process::id())
 }
 
-/// A pool builder whose every connection pins `search_path` to `schema`, then runs the SQL
+/// A pool manager whose every connection pins `search_path` to `schema`, then runs the SQL
 /// `setup` (may be empty).
 ///
 /// diesel-async `SetupCallback<C>`:
@@ -96,7 +144,11 @@ fn unique_schema() -> String {
 /// i.e. an `Fn` (callable repeatedly, once per established connection),
 /// `Send + Sync`, taking the URL by `&str` and returning a `Send` boxed
 /// future of `Result<AsyncPgConnection, diesel::result::ConnectionError>`.
-fn schema_pool(url: &str, schema: &str, setup: &str) -> PoolBuilder<AsyncPgConnection> {
+fn schema_manager(
+    url: &str,
+    schema: &str,
+    setup: &str,
+) -> AsyncDieselConnectionManager<AsyncPgConnection> {
     let session_setup = format!("SET search_path TO \"{schema}\"; {setup}");
     let mut config = ManagerConfig::default();
     config.custom_setup = Box::new(move |url| {
@@ -114,7 +166,12 @@ fn schema_pool(url: &str, schema: &str, setup: &str) -> PoolBuilder<AsyncPgConne
             Ok(conn)
         })
     });
-    Pool::builder(AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(url, config))
+    AsyncDieselConnectionManager::new_with_config(url, config)
+}
+
+/// A Deadpool builder on [`schema_manager`].
+fn schema_pool(url: &str, schema: &str, setup: &str) -> PoolBuilder<AsyncPgConnection> {
+    Pool::builder(schema_manager(url, schema, setup))
 }
 
 pub struct TestDb {
@@ -139,6 +196,14 @@ impl TestDb {
         db
     }
 
+    /// The schema `schema`, which need not exist yet, through the tests' own database user.
+    pub fn on_schema(schema: String) -> Self {
+        let pool = schema_pool(&database_url(), &schema, "")
+            .build()
+            .expect("pool");
+        TestDb { pool, schema }
+    }
+
     /// A schema with nothing installed; pair with [`TestDb::install`].
     pub async fn bare() -> Self {
         let url = database_url();
@@ -151,8 +216,7 @@ impl TestDb {
             .await
             .expect("create schema");
 
-        let pool = schema_pool(&url, &schema, "").build().expect("pool");
-        TestDb { pool, schema }
+        Self::on_schema(schema)
     }
 
     /// Another pool on this schema, of at most `max_size` connections. `self.pool.resize`
@@ -162,6 +226,11 @@ impl TestDb {
             .max_size(max_size)
             .build()
             .expect("pool")
+    }
+
+    /// This schema's connection manager, for building a pool other than Deadpool.
+    pub fn manager(&self) -> AsyncDieselConnectionManager<AsyncPgConnection> {
+        schema_manager(&database_url(), &self.schema, "")
     }
 
     /// Like [`TestDb::sized_pool`], but every session starts with the libpq `options` string,
@@ -575,6 +644,71 @@ pub async fn backend_pid(conn: &mut AsyncPgConnection) -> i32 {
         .await
         .expect("pg_backend_pid")
         .pid
+}
+
+#[derive(diesel::QueryableByName)]
+struct ClaimedTokenRow {
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+    id: Option<i64>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+    lock_token: Option<i64>,
+}
+
+/// Claim the next due `task_name` task of the default queue in `conn`'s open transaction, with
+/// the production statement; returns its id and lock token. `store::claim` rejects a
+/// transaction, because its lease must not outlive a rollback. This returns no lease, so a test
+/// can hold a claim uncommitted to build an interleaving.
+pub async fn claim_in_transaction(
+    conn: &mut AsyncPgConnection,
+    task_name: &str,
+    lease: std::time::Duration,
+) -> (i64, i64) {
+    let row = diesel::sql_query(pg_task_scheduler::store::CLAIM)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(vec![task_name])
+        .bind::<diesel::sql_types::BigInt, _>(1_i64)
+        .bind::<diesel::sql_types::Text, _>(pg_task_scheduler::WorkerId::generate())
+        .bind::<diesel::sql_types::Interval, _>(
+            diesel::pg::data_types::PgInterval::from_microseconds(
+                i64::try_from(lease.as_micros()).unwrap(),
+            ),
+        )
+        .bind::<diesel::sql_types::Text, _>("default")
+        .get_result::<ClaimedTokenRow>(conn)
+        .await
+        .expect("claim statement");
+    (
+        row.id.expect("a claimable task"),
+        row.lock_token.expect("a claimed row has a token"),
+    )
+}
+
+/// Claim the next due `task_name` task in `conn`'s open transaction and fail it permanently with
+/// `error`: the rows `store::claim` then `store::fail_permanently` would write.
+pub async fn claim_and_fail_in_transaction(
+    conn: &mut AsyncPgConnection,
+    task_name: &str,
+    error: &str,
+) {
+    let (id, token) =
+        claim_in_transaction(conn, task_name, std::time::Duration::from_secs(60)).await;
+    let n = diesel::sql_query(
+        "WITH failed AS ( \
+             UPDATE queue_tasks SET status = 'dead', locked_by = NULL, locked_until = NULL, \
+                 completed_at = statement_timestamp(), updated_at = statement_timestamp() \
+             WHERE id = $1 AND lock_token = $2 RETURNING id \
+         ), errors AS ( \
+             INSERT INTO queue_task_errors (task_id, last_error) SELECT id, $3 FROM failed \
+         ) \
+         UPDATE queue_task_attempts SET finished_at = statement_timestamp(), outcome = 'dead', \
+             error = $3 WHERE task_id = $1 AND lock_token = $2 AND finished_at IS NULL",
+    )
+    .bind::<diesel::sql_types::BigInt, _>(id)
+    .bind::<diesel::sql_types::BigInt, _>(token)
+    .bind::<diesel::sql_types::Text, _>(error)
+    .execute(conn)
+    .await
+    .expect("fail statement");
+    assert_eq!(n, 1, "the claimed attempt was not closed");
 }
 
 impl TestDb {

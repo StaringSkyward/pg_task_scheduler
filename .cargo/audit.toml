@@ -1,0 +1,6 @@
+# `cargo audit` fails on vulnerabilities by default; also fail on unsound and yanked crates.
+# Unmaintained crates stay warnings. The two known ones are reviewed in docs/ReviewDecisions.md,
+# entry 137.
+[output]
+deny = ["unsound", "yanked"]
+quiet = false

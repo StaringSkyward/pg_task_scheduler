@@ -22,6 +22,7 @@ use crate::models::MaxAttempts;
 use crate::models::TaskLease;
 use crate::models::interval_to_duration;
 use crate::models::pg_interval;
+use crate::store::bounds::require_autocommit;
 use crate::store::transitions::fail_owned;
 
 #[derive(diesel::QueryableByName)]
@@ -152,6 +153,14 @@ impl PoisonedClaim {
 /// Atomically claim up to `limit` due tasks of `queue` whose name is in `task_names`,
 /// leasing each for `lease` of PostgreSQL time.
 ///
+/// `claim` requires an autocommit connection. Its lease is usable as soon as it returns, so it
+/// must have committed: if an outer transaction rolled the claim back, the task's next claim
+/// would reuse the same [`LockToken`], and a kept lease of the same worker could complete it.
+/// Inside a transaction opened through diesel-async's API (`conn.transaction`,
+/// `begin_test_transaction`) it returns [`SchedulerError::Config`] before its statement runs. A
+/// `BEGIN` sent as raw SQL goes undetected; don't call `claim` inside one. [`enqueue`] and the
+/// lease transitions such as [`complete`] do take part in your transaction.
+///
 /// A missing `queue_installation` row returns [`SchedulerError::Invariant`].
 ///
 /// Rows that fail conversion come back in [`ClaimBatch::poisoned`], still leased and
@@ -160,7 +169,24 @@ impl PoisonedClaim {
 /// `running` until its lease expires, the reaper requeues it, and a later claim poisons it
 /// again until its attempts run out. [`Scheduler`](crate::Scheduler) dead-letters them for you, one batch at a time; rows
 /// claimed while it is busy are left to the reaper.
+///
+/// [`enqueue`]: crate::enqueue
+/// [`complete`]: crate::store::complete
 pub async fn claim(
+    conn: &mut AsyncPgConnection,
+    worker: &WorkerId,
+    queue: &QueueName,
+    task_names: &[TaskName],
+    limit: NonZeroU32,
+    lease: LeaseDuration,
+) -> Result<ClaimBatch, SchedulerError> {
+    require_autocommit(conn, "claim requires")?;
+    claim_in_transaction(conn, worker, queue, task_names, limit, lease).await
+}
+
+/// [`claim`] without its autocommit check, for the worker, which runs it inside `bounded`. The
+/// caller must commit before it uses the batch, and drop the batch if the commit fails.
+pub(crate) async fn claim_in_transaction(
     conn: &mut AsyncPgConnection,
     worker: &WorkerId,
     queue: &QueueName,
@@ -187,10 +213,11 @@ pub async fn claim(
         if r.id.is_none() {
             continue;
         }
-        // The claim has already committed, so a row that fails conversion must not fail the call:
-        // that would strand the whole batch running until its leases expire. JSONB accepts numbers
-        // serde_json rejects, so a raw-SQL producer can store such rows; a bad task_key needs the
-        // identifier CHECK dropped by hand. Return that one row as poisoned, and the rest as ready.
+        // A public claim has already committed, so a row that fails conversion must not fail the
+        // call: that would strand the whole batch running until its leases expire. JSONB accepts
+        // numbers serde_json rejects, so a raw-SQL producer can store such rows; a bad task_key
+        // needs the identifier CHECK dropped by hand. Return that one row as poisoned, and the
+        // rest as ready.
         match convert(r, worker)? {
             Ok(task) => batch.ready.push(task),
             Err(poisoned) => batch.poisoned.push(poisoned),

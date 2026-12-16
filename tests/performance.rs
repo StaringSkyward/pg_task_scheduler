@@ -617,6 +617,11 @@ async fn production_shaped_db() -> TestDb {
 /// A statement run repeatedly on one connection (a bulk loop, the cached prepared statements
 /// of diesel-async) can switch to its generic plan, so both must avoid a seq scan.
 async fn custom_and_generic_plans(db: &TestDb, sql: &str, args: &str) -> [String; 2] {
+    plans(db, "EXPLAIN", sql, args).await
+}
+
+/// As [`custom_and_generic_plans`], under this `EXPLAIN` command.
+async fn plans(db: &TestDb, explain: &str, sql: &str, args: &str) -> [String; 2] {
     let mut conn = db.pool.get().await.unwrap();
     conn.batch_execute(&format!("PREPARE probe AS {sql}"))
         .await
@@ -632,7 +637,7 @@ async fn custom_and_generic_plans(db: &TestDb, sql: &str, args: &str) -> [String
         } else {
             format!("({args})")
         };
-        let rows = diesel::sql_query(format!("EXPLAIN EXECUTE probe{params}"))
+        let rows = diesel::sql_query(format!("{explain} EXECUTE probe{params}"))
             .get_results::<PlanLine>(&mut conn)
             .await
             .unwrap();
@@ -784,6 +789,58 @@ async fn failed_page_by_name_generic_plan_uses_failed_name_index() {
     db.cleanup().await;
 }
 
+/// A page of a task's history reads a page of index entries, however long the history is: no plan
+/// node yields more than both branches' `limit` rows, and none reads rows to throw them away.
+#[tokio::test]
+async fn task_history_pages_read_one_page_of_a_long_history() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    conn.batch_execute(&common::long_history(20_000))
+        .await
+        .unwrap();
+    // An audit log is mostly other tasks' actions, here all newer than this history.
+    conn.batch_execute(
+        "INSERT INTO queue_admin_actions (action, task_id, task_name, queue, operator, reason) \
+         SELECT 'replay', 2 + g, 'send', 'default', 'ops', 'why' FROM generate_series(1, 40000) g; \
+         WITH a AS (INSERT INTO queue_admin_actions \
+             (action, task_name, queue, max_task_id, error_filter, operator, reason) \
+             VALUES ('replay', 'send', 'default', 50000, 'any', 'ops', 'why') RETURNING id) \
+         INSERT INTO queue_admin_action_tasks (action_id, action, task_id) \
+         SELECT id, 'replay', 2 + g FROM a, generate_series(1, 40000) g; \
+         ANALYZE queue_task_attempts; ANALYZE queue_admin_actions; \
+         ANALYZE queue_admin_action_tasks",
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let explain = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)";
+    // $1 task, $2 lock_token, $3 limit; $1 count cap, $2 task, $3 action id, $4 limit. The task
+    // with the long history, and one with a single action deep in the log.
+    let max = i64::MAX;
+    for (sql, args) in [
+        (store::ATTEMPTS_PAGE, format!("1, {max}, 51")),
+        (store::ATTEMPTS_PAGE, "1, 10000, 51".to_owned()),
+        (store::TASK_ACTIONS_PAGE, format!("10000, 1, {max}, 51")),
+        (store::TASK_ACTIONS_PAGE, "10000, 1, 10000, 51".to_owned()),
+        (store::TASK_ACTIONS_PAGE, format!("10000, 2, {max}, 51")),
+    ] {
+        for plan in plans(&db, explain, sql, &args).await {
+            // "... (actual rows=51 loops=1)"; PostgreSQL 18 prints "rows=51.00".
+            let rows = plan.lines().filter_map(|line| {
+                let n = line.split_once("actual rows=")?.1.split(' ').next()?;
+                Some(n.parse::<f64>().unwrap())
+            });
+            assert!(
+                rows.clone().count() > 0
+                    && rows.clone().all(|n| n <= 102.0)
+                    && !plan.contains("Rows Removed by Filter"),
+                "unbounded query plan for {args}:\n{plan}"
+            );
+        }
+    }
+    db.cleanup().await;
+}
+
 #[derive(diesel::QueryableByName)]
 struct IndexDef {
     #[diesel(sql_type = diesel::sql_types::Text)]
@@ -804,8 +861,10 @@ async fn attempt_close_stays_hot_eligible() {
     .get_results::<IndexDef>(&mut conn)
     .await
     .unwrap();
-    assert!(
-        defs.len() >= 3,
+    // The primary key and queue_task_attempts_started_idx.
+    assert_eq!(
+        defs.len(),
+        2,
         "{:?}",
         defs.iter().map(|d| &d.def).collect::<Vec<_>>()
     );
