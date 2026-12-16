@@ -136,8 +136,7 @@ failure, release, the reaper and an operator's cancel close it with
 `finished_at`, an `outcome` (`done | retry | dead | lease_expired | released |
 cancelled`), and `error`. Rows cascade when their task is deleted by retention.
 
-The primary key is `(task_id, lock_token)`, with an index on
-`(task_id, attempt_no)`. Two CHECKs hold the row's shape: `attempt_no >= 1`, and
+The primary key is `(task_id, lock_token)`. Two CHECKs hold the row's shape: `attempt_no >= 1`, and
 `(finished_at IS NULL) = (outcome IS NULL)`, so an attempt is open with neither
 or closed with both. A third CHECK, `queue_task_attempts_error_on_failure`,
 allows an `error` only on `retry`, `dead`, `lease_expired` and `cancelled`, so an
@@ -374,7 +373,7 @@ in a caller's transaction can be later. Lease expiries use `clock_timestamp()`.
 
 | Choice | Reason |
 | --- | --- |
-| Attempts are keyed by `(task_id, lock_token)`, with an index on `(task_id, attempt_no)` | Replay resets `attempts`, so the next claim reuses `attempt_no = 1`; a committed claim's `lock_token` never repeats. |
+| Attempts are keyed by `(task_id, lock_token)` | Replay resets `attempts`, so the next claim reuses `attempt_no = 1`; a committed claim's `lock_token` never repeats. |
 | A claim adds `task_name = ANY($registered)` | A worker claims only names it can execute. |
 | A `queue` column; each claim reads one queue; per-queue handler limits; the claim and due indexes lead with `queue` | Priority alone lets sustained high-priority work starve the rest. Separate queues with their own limits keep one kind of work from taking another's handlers. |
 | Enqueue notifies only when it inserted a row | A duplicate adds no work. |

@@ -194,7 +194,8 @@ ALTER ROLE task_relay SET search_path = task_queue;
 If a role also uses your application's tables, list both schemas
 (`SET search_path = app, task_queue`). Every schema on the path must be one that
 only trusted roles can create objects in: an object there could stand in for the
-queue's. In PostgreSQL 14 any role can create objects in `public`.
+queue's. In PostgreSQL 14, and in databases upgraded from it, any role can create
+objects in `public`.
 
 Apply the migrations as `task_migrator`, then, still as that role, grant:
 
@@ -247,7 +248,7 @@ GRANT DELETE ON scheduler_job_rejections TO task_worker;
 - **A process with two jobs needs both sets.** A handler that enqueues follow-up
   tasks needs the producer's grants on the worker's role. A handler's role also
   needs whatever your own tables require.
-- **Operators' actions are separate.** `store::cancel`, `store::replay`, bulk
+- **Operators' actions are separate.** `store::cancel`, `queue::replay`, bulk
   actions and pauses write the audit tables, which none of these roles can. They
   need the admin UI's role: see
   [its recipe](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/admin/README.md#database-role).
