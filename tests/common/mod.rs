@@ -70,6 +70,20 @@ pub fn with_outbox(insert: &str, pending: bool) -> String {
     )
 }
 
+/// SQL for a dead `send` task with error `boom` whose one retry started 30 minutes ago, and two
+/// newer attempts that succeeded: with a count cap of 2, only the attempt scan is cut short, and
+/// the retry lies beyond it.
+pub const RETRY_BEYOND_THE_CAP: &str = "\
+    WITH t AS (INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+        VALUES ('k', 'send', 'dead', now()) RETURNING id), \
+    p AS (INSERT INTO queue_task_payloads (task_id, payload) SELECT id, '{}'::jsonb FROM t), \
+    e AS (INSERT INTO queue_task_errors (task_id, last_error) SELECT id, 'boom' FROM t) \
+    INSERT INTO queue_task_attempts \
+        (task_id, attempt_no, lock_token, worker_id, started_at, finished_at, outcome, error) \
+    SELECT id, g, g, 'w', now() - CASE g WHEN 1 THEN interval '30 minutes' ELSE interval '1 minute' END, \
+        now(), CASE g WHEN 1 THEN 'retry' ELSE 'done' END, CASE g WHEN 1 THEN 'boom' END \
+    FROM t, generate_series(1, 3) g";
+
 pub fn database_url() -> String {
     // Load `.env` exactly once. `std::sync::Once` gives a happens-before edge so
     // concurrent tests don't race on env mutation (relevant under edition 2024),

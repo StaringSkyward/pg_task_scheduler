@@ -538,6 +538,35 @@ async fn failed_attempts_header_shows_covered_span() {
     db.cleanup().await;
 }
 
+/// A failure group whose retries lie beyond a capped scan shows `0+`, never an exact `0`.
+#[tokio::test]
+async fn a_failed_attempt_count_cut_short_at_zero_shows_0_plus() {
+    let db = TestDb::new().await;
+    sql(&db, common::RETRY_BEYOND_THE_CAP).await;
+    let config = AdminConfig {
+        overview: pg_task_scheduler::store::OverviewParams {
+            count_cap: std::num::NonZeroU32::new(2).unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let capped = router(db.pool.clone(), config)
+        .layer(Extension(Operator::new("ops@example".into()).unwrap()));
+    let (_, _, body) = get(capped, "/").await;
+    assert!(
+        body.contains("<td>boom</td><td>1</td><td>0+</td>"),
+        "{body}"
+    );
+    sql(
+        &db,
+        "DELETE FROM queue_task_attempts WHERE outcome = 'retry'",
+    )
+    .await;
+    let (_, _, body) = get(app(&db), "/").await;
+    assert!(body.contains("<td>boom</td><td>1</td><td>0</td>"), "{body}");
+    db.cleanup().await;
+}
+
 /// A schedule action is listed in recent actions by the schedule's name; it changed no task.
 #[cfg(feature = "cron")]
 #[tokio::test]

@@ -5094,6 +5094,23 @@ stays untouched (entry 130).
   Run again. All four actions replayed the previewed task. The same script
   against `876ce13` replayed the CRLF task from the LF preview.
 
+### 140. A count that was cut short never reads as an exact zero
+
+- **Finding:** a failure group found by one scan got a plain zero for the other
+  scan's count, with `capped: false`. With `count_cap` reached, a task whose
+  retries lay beyond the attempt scan showed `0` failed attempts, not "unknown,
+  at least 0".
+- **Source:** call.
+- **Decision:** each missing count starts at zero with its own scan's cap flag:
+  the dead scan's for `dead`, the attempt scan's for `failed_attempts`.
+- **Expected behaviour:**
+  - A retry beyond a capped attempt scan shows `0+` on the overview, and a
+    complete scan with no retries shows `0`
+    (`pages::a_failed_attempt_count_cut_short_at_zero_shows_0_plus`).
+  - The flags follow their own scans in both directions: a dead task beyond a
+    capped dead scan is also "at least zero" while its retry count is exact
+    (`overview::a_missing_count_is_zero_only_when_its_own_scan_was_complete`).
+
 ### 142. Only the operator who started a bulk action continues it
 
 - **Finding:** Continue ran more batches of an action for any signed-in

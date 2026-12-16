@@ -252,6 +252,69 @@ async fn overview_caps_failed_attempts() {
     db.cleanup().await;
 }
 
+/// A group found by one scan only takes its other count from a scan that did not find it. That
+/// count is an exact zero when the other scan was complete, and "at least zero" when it was cut
+/// short. Each case caps one scan and completes the other, so the flags cannot be swapped.
+#[tokio::test]
+async fn a_missing_count_is_zero_only_when_its_own_scan_was_complete() {
+    let capped = OverviewParams {
+        count_cap: NonZeroU32::new(2).unwrap(),
+        ..Default::default()
+    };
+    let counts = |o: &Overview, name: &str| {
+        let g = o
+            .failure_groups
+            .iter()
+            .find(|g| g.task_name.as_str() == name)
+            .unwrap_or_else(|| panic!("no group {name}: {:?}", o.failure_groups));
+        (g.dead, g.failed_attempts)
+    };
+
+    // The dead scan is complete (one row); the attempt scan stops before the retry.
+    let db = TestDb::new().await;
+    sql(&db, common::RETRY_BEYOND_THE_CAP).await;
+    let o = overview(&db, &capped).await;
+    assert_eq!(counts(&o, "send"), (c(1, false), c(0, true)));
+    let o = overview(&db, &OverviewParams::default()).await;
+    assert_eq!(counts(&o, "send"), (c(1, false), c(1, false)));
+    // With no retry at all, a complete scan is an exact zero.
+    sql(
+        &db,
+        "DELETE FROM queue_task_attempts WHERE outcome = 'retry'",
+    )
+    .await;
+    let o = overview(&db, &OverviewParams::default()).await;
+    assert_eq!(counts(&o, "send"), (c(1, false), c(0, false)));
+    db.cleanup().await;
+
+    // The attempt scan is complete (one row); the dead scan stops before the older dead task.
+    let db = TestDb::new().await;
+    sql(
+        &db,
+        &common::with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) VALUES \
+             ('old', 'send', 'dead', now() - interval '30 minutes'), \
+             ('n1', 'newer', 'dead', now()), ('n2', 'newer', 'dead', now())",
+        ),
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO queue_task_errors (task_id, last_error) SELECT id, 'boom' FROM queue_tasks; \
+         INSERT INTO queue_task_attempts \
+           (task_id, attempt_no, lock_token, worker_id, finished_at, outcome, error) \
+           SELECT id, 1, 1, 'w', now(), 'retry', 'boom' FROM queue_tasks WHERE task_key = 'old'",
+    )
+    .await;
+    let o = overview(&db, &capped).await;
+    assert_eq!(counts(&o, "send"), (c(0, true), c(1, false)));
+    assert_eq!(counts(&o, "newer"), (c(2, true), c(0, false)));
+    let o = overview(&db, &OverviewParams::default()).await;
+    assert_eq!(counts(&o, "send"), (c(1, false), c(1, false)));
+    assert_eq!(counts(&o, "newer"), (c(2, false), c(0, false)));
+    db.cleanup().await;
+}
+
 fn registration(queue: &str, names: &[&str]) -> WorkerRegistration {
     WorkerRegistration {
         worker_id: WorkerId::generate(),

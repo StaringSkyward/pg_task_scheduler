@@ -101,10 +101,11 @@ pub struct FailureGroup {
     pub task_name: TaskName,
     /// The error message; `None` if none was recorded, a different group from `Some("")`.
     pub error: Option<String>,
-    /// Tasks that went `dead` with this error within the window.
+    /// Tasks that went `dead` with this error within the window. A capped zero means the scan
+    /// was cut short before it found one.
     pub dead: Count,
     /// Attempts that failed with this error and were retried or lost their lease,
-    /// within the window.
+    /// within the window. A capped zero reads as for `dead`.
     pub failed_attempts: Count,
 }
 
@@ -384,27 +385,25 @@ async fn failure_groups(
     let mut merged: HashMap<(TaskName, Option<String>), FailureGroup> = HashMap::new();
     let tagged = dead
         .into_iter()
-        .map(|r| (r, true, dead_capped))
-        .chain(attempts.map(|r| (r, false, attempts_capped)));
-    for (r, dead, capped) in tagged {
-        let zero = Count {
-            value: 0,
-            capped: false,
-        };
+        .map(|r| (r, true))
+        .chain(attempts.map(|r| (r, false)));
+    for (r, dead) in tagged {
+        // A count its scan never reached is zero only as far as that scan went.
+        let zero = |capped| Count { value: 0, capped };
         let g = merged
             .entry((r.task_name.clone(), r.error.clone()))
             .or_insert(FailureGroup {
                 task_name: r.task_name,
                 error: r.error,
-                dead: zero,
-                failed_attempts: zero,
+                dead: zero(dead_capped),
+                failed_attempts: zero(attempts_capped),
             });
-        let count = Count { value: r.n, capped };
-        if dead {
-            g.dead = count;
+        let count = if dead {
+            &mut g.dead
         } else {
-            g.failed_attempts = count;
-        }
+            &mut g.failed_attempts
+        };
+        count.value = r.n;
     }
     let mut groups: Vec<_> = merged.into_values().collect();
     groups.sort_by(|a, b| {
