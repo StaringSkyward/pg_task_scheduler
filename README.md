@@ -803,14 +803,23 @@ no tasks, only a valid name. `store::paused_queues` lists the pauses.
 - If your tasks emit outbox commands, size `Retention::batch_size` for them. Task
   cleanup runs until nothing expired is left, but outbox cleanup looks at only one
   batch per pass: by default 1,000 rows every 20 s (`reaper_interval`), or 50 rows
-  a second for each scheduler on the schema. Pending rows past the retention
-  period and rows locked elsewhere use up part of that. Above that rate the table
-  grows for ever. Choose `batch_size` ≥ 2 × commands per second ×
-  `reaper_interval` in seconds ÷ schedulers: for 250 commands a second on one
-  scheduler, 10,000. In our measurement (PostgreSQL 18, 1 KB payloads) a batch of
-  10,000 took 0.2 to 0.4 s and one of 50,000 took 1 to 1.6 s; a batch must finish
-  within `stall_timeout` (30 s). Raise `batch_size` rather than shorten
-  `reaper_interval`, which also sets how often leases are reaped.
+  a second. Above that rate the table can grow for ever. Start with
+  `batch_size` = 2 × peak commands per second across the whole schema ×
+  `reaper_interval` in seconds, rounded up, and set it on every scheduler: for 250
+  commands a second, 10,000 each, even with four instances.
+  - Do not divide it by the number of schedulers. Each one scans for itself, so
+    schedulers that clean at the same moment look at the same rows, and all but
+    one of them delete nothing.
+  - The factor of 2 is an estimate. Pending rows past the retention period, rows
+    locked elsewhere and overlapping scans all use up part of a batch. Watch the
+    overdue count (see [Keeping queues healthy](#keeping-queues-healthy)) and
+    raise `batch_size` if it grows.
+  - A batch must finish well within `stall_timeout` (30 s), so measure it on your
+    data (`pg_task_scheduler_db_query_seconds{operation="cleanup"}`). In our
+    measurement (PostgreSQL 18, 1 KB payloads) a batch of 10,000 took 0.2 to 0.4 s
+    and one of 50,000 took 1 to 1.6 s.
+  - Raise `batch_size` rather than shorten `reaper_interval`, which also sets how
+    often leases are reaped.
 - A claim whose worker registers few names, among a deep backlog of due tasks
   with other names, scans past those tasks, and `next_due_in` pays the same.
   Give handler sets that do not overlap their own queues (see
@@ -845,7 +854,8 @@ SELECT count(*) FROM (
 ) overdue
 ```
 
-Up to about one `batch_size` is normal, as rows expire between passes.
+Up to about one `batch_size` is normal, as rows expire between passes. The query
+stops counting at 100,000, so read that value as "at least 100,000".
 
 The admin UI's overview turns the same signals into a status per queue, without
 scanning retained rows (see

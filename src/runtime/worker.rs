@@ -1289,8 +1289,10 @@ async fn retention_loop<P: SchedulerPool>(pool: P, config: Arc<Config>, cancel: 
 /// window in a separate transaction. The outbox cursor carries across passes, so an old pending
 /// backlog is walked past a window per pass. That one window also limits the rate: at most
 /// `retention.batch_size` rows per `reaper_interval` (1,000 per 20 s by default, 50 a second),
-/// less the pending and locked rows in it. Outbox cleanup gets its own commit boundary: its
-/// failure is counted and logged but never rolls back task deletes or aborts the task drain.
+/// less the pending and locked rows in it. Schedulers do not share a cursor, so passes that
+/// overlap spend their windows on the same rows: more schedulers do not raise that rate
+/// reliably. Outbox cleanup gets its own commit boundary: its failure is counted and logged but
+/// never rolls back task deletes or aborts the task drain.
 async fn retention_pass<P: SchedulerPool>(
     pool: &P,
     config: &Config,
