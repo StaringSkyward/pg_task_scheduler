@@ -5099,6 +5099,35 @@ stays untouched (entry 130).
   Run again. All four actions replayed the previewed task. The same script
   against `876ce13` replayed the CRLF task from the LF preview.
 
+### 139. One setting sizes outbox cleanup, and the README says how
+
+- **Finding:** a retention pass deletes expired tasks until none is left, but
+  looks at one `batch_size` window of the outbox: by default 1,000 rows per
+  20 s, 50 a second for each scheduler. Pending and locked rows use up part of
+  it. Tasks that emit commands faster than that grow the outbox without end, and
+  nothing said so or showed it.
+- **Source:** call.
+- **Decision:** document the limit (the sizing guide, `Retention::batch_size`,
+  the retention pass) with a formula, and give a query for overdue published
+  rows, apart from relay lag. No extra windows per pass: raising `batch_size`
+  is enough. The default is unchanged.
+- **Why:** measured on PostgreSQL 18.3 with an aged backlog of 200,000 rows of
+  1 KB (a tenth of them pending), while one scheduler ran about 190 tasks a
+  second, each emitting a command, for 100 s:
+
+  | `batch_size` | published rows deleted | p99 completion | slowest lease recovery |
+  | --- | --- | --- | --- |
+  | 1,000 (default) | 5,400 | 17 ms | 18.0 s |
+  | 10,000 | 45,000 | 17 ms | 17.9 s |
+
+  Lease recovery waits for the next reap, up to `reaper_interval` (20 s), and
+  has a loop of its own. One outbox batch of 10,000 took 0.3 to 0.4 s and one of
+  50,000 took 1.6 s; task batches of those sizes took 0.2 s and 1 s.
+- **Expected behaviour:** an aged backlog of eight windows drains while tasks
+  run and emit commands; every pending command survives, old and new; and a
+  lease that expires meanwhile is recovered
+  (`worker::an_aged_outbox_drains_under_load_and_leases_still_recover`).
+
 ### 140. A count that was cut short never reads as an exact zero
 
 - **Finding:** a failure group found by one scan got a plain zero for the other

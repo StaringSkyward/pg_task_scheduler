@@ -799,6 +799,17 @@ no tasks, only a valid name. `store::paused_queues` lists the pauses.
   [Operations](#operations)). Keep (instances × pool size) under PostgreSQL's
   `max_connections`, with room to spare.
 - A `claim_batch_size` above a queue's limit gains nothing.
+- If your tasks emit outbox commands, size `Retention::batch_size` for them. Task
+  cleanup runs until nothing expired is left, but outbox cleanup looks at only one
+  batch per pass: by default 1,000 rows every 20 s (`reaper_interval`), or 50 rows
+  a second for each scheduler on the schema. Pending rows past the retention
+  period and rows locked elsewhere use up part of that. Above that rate the table
+  grows for ever. Choose `batch_size` ≥ 2 × commands per second ×
+  `reaper_interval` in seconds ÷ schedulers: for 250 commands a second on one
+  scheduler, 10,000. In our measurement (PostgreSQL 18, 1 KB payloads) a batch of
+  10,000 took 0.2 to 0.4 s and one of 50,000 took 1 to 1.6 s; a batch must finish
+  within `stall_timeout` (30 s). Raise `batch_size` rather than shorten
+  `reaper_interval`, which also sets how often leases are reaped.
 - A claim whose worker registers few names, among a deep backlog of due tasks
   with other names, scans past those tasks, and `next_due_in` pays the same.
   Give handler sets that do not overlap their own queues (see
@@ -817,7 +828,23 @@ Poll `store::queue_stats` on a timer and publish the values as gauges (see
 | `tasks_dead_total`, `leases_lost_total`, `leases_expired_total` | handler bugs, or a lease too short for the work | fix the handler or raise `lease_duration` |
 | `tasks_released_total` | rises at deploys, which is expected | outside deploys, look for restart loops |
 | one task name released at every deploy, with `running` above zero between deploys | probably hung: releases never count attempts | add a timeout in the handler |
+| overdue outbox rows (the query below) growing | published rows are outliving their retention: outbox cleanup cannot keep up | raise `Retention::batch_size` (see [Sizing workers](#sizing-workers)) |
 | `tasks_cancelled_total` | an operator cancelled running tasks | expected after a cancel; `queue_admin_actions` says who and why |
+
+Overdue outbox rows are published commands past `Retention::outbox_published`
+(7 days here). This is a different fault from relay lag, which is the age of the
+oldest row in `queue_outbox_pending`, so alert on each separately:
+
+```sql
+SELECT count(*) FROM (
+    SELECT 1 FROM queue_outbox o
+    WHERE o.created_at < now() - interval '7 days'
+      AND NOT EXISTS (SELECT 1 FROM queue_outbox_pending p WHERE p.outbox_id = o.id)
+    LIMIT 100000
+) overdue
+```
+
+Up to about one `batch_size` is normal, as rows expire between passes.
 
 The admin UI's overview turns the same signals into a status per queue, without
 scanning retained rows (see
@@ -874,7 +901,8 @@ scanning retained rows (see
   and counted in `pg_task_scheduler_cleanup_failures_total`; it does not change
   health. Outbox cleanup runs in its own transaction, separate from the task
   deletes, so a failing outbox cleanup never rolls back task deletes, and its
-  scan is bounded to one `batch_size` window advanced by a cursor. Retention
+  scan is bounded to one `batch_size` window per pass, advanced by a cursor (see
+  [Sizing workers](#sizing-workers) for the rate this allows). Retention
   covers the whole schema: every scheduler on it deletes from the
   same tables. So schedulers sharing a schema must use the same `Retention`, and
   the shortest one sets every producer's idempotency horizon.

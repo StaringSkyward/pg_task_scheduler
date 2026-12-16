@@ -578,7 +578,9 @@ pub struct Retention {
     pub dead: Duration,
     /// Published outbox rows are kept this long after creation, once published. Default 7 days.
     pub outbox_published: Duration,
-    /// Most rows one delete statement removes. Default 1000.
+    /// Most rows one delete statement removes. Default 1000. It also limits how many outbox
+    /// rows one retention pass looks at, so with the default `reaper_interval` of 20 s each
+    /// scheduler clears at most 50 a second: raise it if tasks emit commands faster.
     pub batch_size: NonZeroU32,
 }
 

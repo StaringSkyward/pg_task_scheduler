@@ -1348,6 +1348,95 @@ async fn outbox_cleanup_failure_does_not_roll_back_task_deletes() {
     db.cleanup().await;
 }
 
+/// An aged outbox backlog of many windows drains while the worker serves a steady load whose
+/// tasks emit commands of their own. Every pending command survives, old and new, and a lease
+/// that expires meanwhile is recovered at the reaper's own pace.
+#[tokio::test]
+async fn an_aged_outbox_drains_under_load_and_leases_still_recover() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    // Alternate runs of ten pending and thirty published rows, 400 in all: at least 8 windows.
+    for (pending, rows) in [(true, "g % 40 < 10"), (false, "g % 40 >= 10")] {
+        conn.batch_execute(&common::with_outbox(
+            &format!(
+                "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+                 SELECT 1000000 + g, 'old' || g, now() - interval '9 days' + g * interval '1 second' \
+                 FROM generate_series(0, 399) g WHERE {rows}"
+            ),
+            pending,
+        ))
+        .await
+        .unwrap();
+    }
+    let pool = db.pool.clone();
+    let scheduler = Scheduler::builder(db.pool.clone())
+        .reaper_interval(ms(100))
+        .crash_retry_delay(Duration::from_secs(3600)) // it stays `queued` once recovered
+        .retention(Retention {
+            batch_size: NonZeroU32::new(50).unwrap(),
+            ..Default::default()
+        })
+        .register_task::<Job, _, _>(move |ctx, _args| {
+            let pool = pool.clone();
+            async move {
+                let command = pg_task_scheduler::OutboxCommand {
+                    command_key: format!("new{}", ctx.lease.task_id().0).try_into().unwrap(),
+                    topic: "orders".try_into().unwrap(),
+                    payload: json!({}),
+                };
+                let mut conn = pool.get().await.unwrap();
+                store::complete_with_outbox(&mut conn, &ctx.lease, &command)
+                    .await
+                    .map_err(TaskError::retry)
+            }
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+    let run = start(scheduler);
+
+    for k in 0..100 {
+        enqueue_job(&db, &format!("load{k}"), EnqueueOptions::immediate()).await;
+        if k == 20 {
+            conn.batch_execute(&common::with_payloads(
+                "INSERT INTO queue_tasks (task_key, task_name, status, attempts, locked_by, locked_until) \
+                 VALUES ('lost', 'nobody', 'running', 1, 'gone', now())",
+            ))
+            .await
+            .unwrap();
+            let recovered = until(Duration::from_secs(5), async || {
+                db.scalar(
+                    "SELECT count(*) AS n FROM queue_tasks \
+                     WHERE task_key = 'lost' AND status = 'queued'",
+                )
+                .await
+                    == 1
+            })
+            .await;
+            assert!(recovered, "cleanup held up lease recovery");
+        }
+        tokio::time::sleep(ms(5)).await;
+    }
+    let pending = async |keys: &str| {
+        db.scalar(&format!(
+            "SELECT count(*) AS n FROM queue_outbox JOIN queue_outbox_pending ON outbox_id = id \
+             WHERE command_key LIKE '{keys}%'"
+        ))
+        .await
+    };
+    let drained = until(Duration::from_secs(20), async || {
+        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE command_key LIKE 'old%'")
+            .await
+            == 100
+            && pending("new").await == 100
+    })
+    .await;
+    assert!(drained, "the published backlog did not drain under load");
+    assert_eq!(pending("old").await, 100, "a pending command was deleted");
+    run.stop().await;
+    db.cleanup().await;
+}
+
 /// Retention carries its outbox cursor across passes: a pending backlog longer than ten
 /// windows is walked past, published rows behind it are deleted, and once the scan wraps a
 /// newly published old row is found and deleted while the rest of the backlog survives.
