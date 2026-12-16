@@ -5030,3 +5030,33 @@ stays untouched (entry 130).
   goes `dead`, with exactly one attempt, closed as `lease_expired`, and cannot be
   claimed again (`maintenance::reaper_kills_exhausted_task`). A shutdown release
   gives its attempt back, so releases never exhaust the budget.
+
+### 137. Dependencies are audited on every change
+
+- **Finding:** both lockfiles held `serde_json` 1.0.150 (RUSTSEC-2026-0649,
+  -0650 and -0659) and `ctutils` 0.4.2 (RUSTSEC-2026-0385): four vulnerability
+  reports. `anyhow` 1.0.102 (RUSTSEC-2026-0190) and `tokio` 1.52.3
+  (RUSTSEC-2026-0386) had unsoundness warnings, and `pin-project-lite` 0.2.17
+  was yanked, as was `chacha20` 0.10.0 in the example's lockfile. Nothing in CI
+  would have said so.
+- **Source:** call.
+- **Decision:**
+  - The core crate requires `serde_json` 1.0.157 or later, because a library's
+    lockfile does not reach its users. `float_roundtrip` stays (entry 48).
+  - Both lockfiles move to `serde_json` 1.0.157, `ctutils` 0.4.9, `tokio`
+    1.54.2, `anyhow` 1.0.105 and `pin-project-lite` 0.2.19, and the example's
+    `chacha20` to 0.10.2. Nothing else moves.
+  - CI's `audit` job runs `cargo audit` on both. `.cargo/audit.toml` makes an
+    unsound or yanked crate an error, not only a vulnerability. The release
+    steps audit the packaged lockfile too.
+- **Reviewed and left as warnings:**
+  - `chrono` (RUSTSEC-2026-0543, unmaintained): the advisory reports no defect.
+    Diesel's `Timestamptz` support and this crate's public API both use its
+    types, so replacing it is an API change to plan, not a patch.
+  - `basic-toml` (RUSTSEC-2026-0374, unmaintained): only `askama`'s derive macro
+    uses it, at build time, for an `askama.toml` that this repository does not
+    have. It reaches the admin crate and the example, not the published crate.
+    Turning off `askama`'s default `config` feature would remove it.
+- **Expected behaviour:** `cargo audit` exits 0 on both lockfiles with those two
+  warnings, and exits 1 on the previous lockfiles. A new advisory, or a yanked
+  crate, fails the next CI run. Rust 1.88 still builds the workspace.

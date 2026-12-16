@@ -34,6 +34,18 @@ jobs:
       - name: Check on the MSRV
         run: cargo +1.88 check --workspace --all-features --locked
 
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.22.2 --locked
+      # .cargo/audit.toml also denies unsound and yanked crates.
+      - name: Audit the workspace lockfile
+        run: cargo audit
+      - name: Audit the example app lockfile
+        run: cargo audit --file example-app/Cargo.lock
+
   consumer:
     runs-on: ubuntu-latest
     services:
