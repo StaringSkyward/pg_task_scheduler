@@ -17,8 +17,8 @@ pub type PoolError = Box<dyn std::error::Error + Send + Sync>;
 /// connection to the pool with its transaction still open. A pool must never hand that
 /// connection out again: the next borrower's writes would join the abandoned transaction and
 /// be lost without an error. Discard a returned connection when diesel-async's
-/// [`PoolableConnection::is_broken`](diesel_async::pooled_connection::PoolableConnection::is_broken)
-/// is true; a ping alone succeeds inside an open transaction. The `deadpool` and `bb8` adapters
+/// `diesel_async::pooled_connection::PoolableConnection::is_broken` (there when any of its pool
+/// features is on) is true; a ping alone succeeds inside an open transaction. The `deadpool` and `bb8` adapters
 /// both do this. A custom implementation must too.
 pub trait SchedulerPool: Clone + Send + Sync + 'static {
     /// The guard / smart pointer returned by the pool. Must deref to
