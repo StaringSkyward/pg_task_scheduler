@@ -253,35 +253,47 @@ task's error, and add or remove pauses:
 CREATE ROLE task_admin LOGIN PASSWORD '...';
 GRANT USAGE ON SCHEMA public TO task_admin;   -- the schema holding the queue tables
 -- every write's identifier and non-blank CHECKs call these; PUBLIC has them by default
-GRANT EXECUTE ON FUNCTION queue_is_identifier(text), queue_is_nonblank(text) TO task_admin;
+GRANT EXECUTE ON FUNCTION public.queue_is_identifier(text),
+    public.queue_is_nonblank(text) TO task_admin;
 -- pages
-GRANT SELECT ON queue_tasks, queue_task_payloads, queue_task_errors,
-                queue_task_attempts, queue_admin_actions, queue_admin_action_tasks,
-                queue_workers, queue_worker_statuses, queue_worker_labels,
-                queue_worker_errors, queue_worker_queues, queue_worker_queue_finishes,
-                queue_worker_task_names, queue_pauses TO task_admin;
+GRANT SELECT ON public.queue_tasks, public.queue_task_payloads, public.queue_task_errors,
+    public.queue_task_attempts, public.queue_admin_actions, public.queue_admin_action_tasks,
+    public.queue_workers, public.queue_worker_statuses, public.queue_worker_labels,
+    public.queue_worker_errors, public.queue_worker_queues,
+    public.queue_worker_queue_finishes, public.queue_worker_task_names,
+    public.queue_pauses TO task_admin;
 -- actions: cancel and replay; cancel closes the attempt (an upsert); replay deletes
 -- the task's error; audit rows and the tasks each action changed; pause and resume
-GRANT UPDATE ON queue_tasks TO task_admin;
-GRANT INSERT, UPDATE ON queue_task_attempts TO task_admin;
-GRANT INSERT ON queue_admin_actions, queue_admin_action_tasks TO task_admin;
-GRANT DELETE ON queue_task_errors TO task_admin;
-GRANT INSERT, DELETE ON queue_pauses TO task_admin;
+GRANT UPDATE ON public.queue_tasks TO task_admin;
+GRANT INSERT, UPDATE ON public.queue_task_attempts TO task_admin;
+GRANT INSERT ON public.queue_admin_actions, public.queue_admin_action_tasks TO task_admin;
+GRANT DELETE ON public.queue_task_errors TO task_admin;
+GRANT INSERT, DELETE ON public.queue_pauses TO task_admin;
 -- only with the `cron` feature (/api/jobs): list, with each job's rejection; pause,
 -- resume and delete lock the job row (FOR UPDATE needs UPDATE), then add or remove
 -- its pause or delete it (the cascade removes the cursor and the rejection), and
 -- write the audit row granted above
-GRANT SELECT, UPDATE, DELETE ON scheduler_jobs TO task_admin;
-GRANT SELECT ON scheduler_job_cursors, scheduler_job_rejections TO task_admin;
-GRANT SELECT, INSERT, DELETE ON scheduler_job_pauses TO task_admin;
+GRANT SELECT, UPDATE, DELETE ON public.scheduler_jobs TO task_admin;
+GRANT SELECT ON public.scheduler_job_cursors, public.scheduler_job_rejections TO task_admin;
+GRANT SELECT, INSERT, DELETE ON public.scheduler_job_pauses TO task_admin;
 ```
 
-If the queue has [a schema of its own](../README.md#database-roles), put its name
-in place of `public` and let the role find it:
-`ALTER ROLE task_admin SET search_path = task_queue;`.
+Run it as the role that owns the queue tables, or as a superuser. Every name carries
+its schema, so your session's `search_path` does not matter.
+
+If the queue has [a schema of its own](../README.md#database-roles), replace `public`
+with its name everywhere in the recipe. The server's own SQL names no schema, so the
+role must also find the tables at login:
+
+```sql
+ALTER ROLE task_admin SET search_path = task_queue;
+```
+
+That applies to the role's next login, so restart a server that is already running.
 
 These grants are checked by `admin/tests/role_grants.rs`, which reads this
-recipe and runs every page and action as such a role. It also checks that the role
+recipe, applies it to a dedicated schema from a fresh session, and runs every page
+and action as such a role. It also checks that the role
 cannot alter the schema, delete a task, or change or delete an audit row.
 A role with only the `SELECT` grants can view the pages but not act.
 
