@@ -1190,6 +1190,9 @@ changed and why.
   match exactly, including case and spaces.
 - **Changed by review 01:** the button used to appear only when more remained
   ([Review decisions, entry 12](ReviewDecisions.md#12-a-bulk-result-says-why-it-stopped)).
+- **Changed by review 2026-12-16:** the forms send the exact error as
+  `error_base64`, because a browser rewrites line breaks in form values
+  ([Review decisions, entry 138](ReviewDecisions.md#138-the-bulk-forms-carry-the-exact-error-encoded)).
 - **Changed by review 09:** Continue used to re-post the filters, which started
   a new action ([Review decisions, entry 73](ReviewDecisions.md#73-admin-actions-record-the-tasks-they-changed-continue-resumes-an-action)).
 

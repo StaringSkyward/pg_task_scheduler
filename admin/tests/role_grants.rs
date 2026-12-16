@@ -676,7 +676,7 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
             ("task_name", "bulk-exact"),
             ("queue", ""),
             ("error_filter", "exact"),
-            ("error", "known"),
+            ("error_base64", "a25vd24="), // "known"
             ("confirm_name", "bulk-exact"),
             ("reason", "smoke"),
         ],

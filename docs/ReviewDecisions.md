@@ -5061,6 +5061,39 @@ stays untouched (entry 130).
   warnings, and exits 1 on the previous lockfiles. A new advisory, or a yanked
   crate, fails the next CI run. Rust 1.88 still builds the workspace.
 
+### 138. The bulk forms carry the exact error, encoded
+
+- **Finding:** the confirm and Run again forms put the raw error in a hidden
+  field. A browser submits every line break in a form value as CRLF, so after
+  previewing the group whose error has a bare LF, the operator replayed the group
+  whose error has CRLF.
+- **Source:** call.
+- **Decision:**
+  - Both forms send `error_base64`, the base64 of the error's UTF-8 bytes, next
+    to the unchanged `error_filter`. The page still shows the error as text.
+  - A post decodes it once, before it selects anything. A value that is not
+    padded standard base64, not UTF-8, or that holds a NUL is 400.
+  - A posted raw `error` is 400 too, because its line breaks cannot be trusted.
+    The confirm link still takes `error`, since percent-encoding in a URL is
+    exact, and refuses `error_base64` there.
+  - `missing`, `exact` with an empty error, and no filter stay three different
+    requests.
+- **Why:** a bulk action must change what its preview counted.
+- **Expected behaviour:**
+  - For errors that differ only in LF, CRLF or CR, and for Unicode, quoted and
+    empty ones, the confirmed replay and Run again each change only the previewed
+    task, and the audit stores that exact error and that task
+    (`actions::a_browser_replays_exactly_the_previewed_error`, which applies the
+    browser's line-break rules to the rendered form).
+  - Missing and unrestricted filters stay apart
+    (`actions::a_browser_keeps_missing_and_unrestricted_filters_apart`).
+  - A malformed or raw posted error starts no action
+    (`actions::a_malformed_posted_error_starts_nothing`).
+- **Checked in a browser:** on 2026-12-16, headless Chrome 159 followed the
+  overview's replay links for an LF and a CRLF error, confirmed each, and pressed
+  Run again. All four actions replayed the previewed task. The same script
+  against `876ce13` replayed the CRLF task from the LF preview.
+
 ### 145. The consumer check tests the archive built from its own commit
 
 - **Finding:** `.github/consumer/run.sh` unpacked the first
