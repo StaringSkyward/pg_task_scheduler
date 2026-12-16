@@ -124,6 +124,13 @@ pub fn database_url() -> String {
         .expect("DATABASE_URL must be set (via the environment or a .env file) to run integration tests (PostgreSQL 13+)")
 }
 
+/// `url` with its user and password replaced.
+pub fn url_for_role(url: &str, role: &str, password: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("DATABASE_URL has a scheme");
+    let host = rest.split_once('@').map_or(rest, |(_, host)| host);
+    format!("{scheme}://{role}:{password}@{host}")
+}
+
 fn unique_schema() -> String {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("pgts_test_{}_{n}", std::process::id())
@@ -189,6 +196,14 @@ impl TestDb {
         db
     }
 
+    /// The schema `schema`, which need not exist yet, through the tests' own database user.
+    pub fn on_schema(schema: String) -> Self {
+        let pool = schema_pool(&database_url(), &schema, "")
+            .build()
+            .expect("pool");
+        TestDb { pool, schema }
+    }
+
     /// A schema with nothing installed; pair with [`TestDb::install`].
     pub async fn bare() -> Self {
         let url = database_url();
@@ -201,8 +216,7 @@ impl TestDb {
             .await
             .expect("create schema");
 
-        let pool = schema_pool(&url, &schema, "").build().expect("pool");
-        TestDb { pool, schema }
+        Self::on_schema(schema)
     }
 
     /// Another pool on this schema, of at most `max_size` connections. `self.pool.resize`

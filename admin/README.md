@@ -250,34 +250,39 @@ attempts, write audit rows and the tasks each action changed, delete a replayed
 task's error, and add or remove pauses:
 
 ```sql
-CREATE ROLE pg_task_admin LOGIN PASSWORD '...';
-GRANT USAGE ON SCHEMA public TO pg_task_admin;   -- the schema holding the queue tables
+CREATE ROLE task_admin LOGIN PASSWORD '...';
+GRANT USAGE ON SCHEMA public TO task_admin;   -- the schema holding the queue tables
 -- every write's identifier and non-blank CHECKs call these; PUBLIC has them by default
-GRANT EXECUTE ON FUNCTION queue_is_identifier(text), queue_is_nonblank(text) TO pg_task_admin;
+GRANT EXECUTE ON FUNCTION queue_is_identifier(text), queue_is_nonblank(text) TO task_admin;
 -- pages
 GRANT SELECT ON queue_tasks, queue_task_payloads, queue_task_errors,
                 queue_task_attempts, queue_admin_actions, queue_admin_action_tasks,
                 queue_workers, queue_worker_statuses, queue_worker_labels,
                 queue_worker_errors, queue_worker_queues, queue_worker_queue_finishes,
-                queue_worker_task_names, queue_pauses TO pg_task_admin;
+                queue_worker_task_names, queue_pauses TO task_admin;
 -- actions: cancel and replay; cancel closes the attempt (an upsert); replay deletes
 -- the task's error; audit rows and the tasks each action changed; pause and resume
-GRANT UPDATE ON queue_tasks TO pg_task_admin;
-GRANT INSERT, UPDATE ON queue_task_attempts TO pg_task_admin;
-GRANT INSERT ON queue_admin_actions, queue_admin_action_tasks TO pg_task_admin;
-GRANT DELETE ON queue_task_errors TO pg_task_admin;
-GRANT INSERT, DELETE ON queue_pauses TO pg_task_admin;
+GRANT UPDATE ON queue_tasks TO task_admin;
+GRANT INSERT, UPDATE ON queue_task_attempts TO task_admin;
+GRANT INSERT ON queue_admin_actions, queue_admin_action_tasks TO task_admin;
+GRANT DELETE ON queue_task_errors TO task_admin;
+GRANT INSERT, DELETE ON queue_pauses TO task_admin;
 -- only with the `cron` feature (/api/jobs): list, with each job's rejection; pause,
 -- resume and delete lock the job row (FOR UPDATE needs UPDATE), then add or remove
 -- its pause or delete it (the cascade removes the cursor and the rejection), and
 -- write the audit row granted above
-GRANT SELECT, UPDATE, DELETE ON scheduler_jobs TO pg_task_admin;
-GRANT SELECT ON scheduler_job_cursors, scheduler_job_rejections TO pg_task_admin;
-GRANT SELECT, INSERT, DELETE ON scheduler_job_pauses TO pg_task_admin;
+GRANT SELECT, UPDATE, DELETE ON scheduler_jobs TO task_admin;
+GRANT SELECT ON scheduler_job_cursors, scheduler_job_rejections TO task_admin;
+GRANT SELECT, INSERT, DELETE ON scheduler_job_pauses TO task_admin;
 ```
 
+If the queue has [a schema of its own](../README.md#database-roles), put its name
+in place of `public` and let the role find it:
+`ALTER ROLE task_admin SET search_path = task_queue;`.
+
 These grants are checked by `admin/tests/role_grants.rs`, which reads this
-recipe and runs every page and action as such a role.
+recipe and runs every page and action as such a role. It also checks that the role
+cannot alter the schema, delete a task, or change or delete an audit row.
 A role with only the `SELECT` grants can view the pages but not act.
 
 Reads (the pages, the JSON API's reads, the bulk confirm page's count and
@@ -339,7 +344,7 @@ Standalone-only keys:
 A full file:
 
 ```toml
-database_url = "postgres://pg_task_admin:...@db/app"
+database_url = "postgres://task_admin:...@db/app"
 bind = "127.0.0.1:8080"
 pool_size = 4
 base_path = ""

@@ -49,7 +49,7 @@ affects. Where a later review changed an entry, that entry ends with a
 **Changed by review 02**, **Changed by review 03** or **Changed by review 04**
 line that says what is different now and links to the later entry. An entry
 that entry 47 changed has a **Changed by entry 47** line in the same way. A
-**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94, 96, 106, 113, 116, 119, 120 or 134) says what that entry
+**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94, 96, 106, 113, 116, 119, 120, 134 or 144) says what that entry
 changed; when it changes one bullet only, it may sit inside that bullet instead
 of ending the entry.
 
@@ -4012,6 +4012,8 @@ version of this repository must be dropped and recreated.
   (`role_grants::documented_admin_role_runs_all_pages_and_actions`), and the
   SELECT-only role reads pages but fails mutations cleanly
   (`role_grants::select_only_role_views_pages_and_cannot_mutate`).
+- **Changed by entry 144:** the documented role is `task_admin`; PostgreSQL
+  refuses a role name that starts with `pg_`.
 
 ### 101. A failed Continue keeps the failure page and the action
 
@@ -4715,6 +4717,8 @@ version of this repository must be dropped and recreated.
 - **Why:** one list a host can check before its first deploy.
 - **Expected behaviour:** unchanged code; the consumer check still builds the
   README's samples.
+- **Changed by entry 144:** README's "Database roles" has tested grants for
+  restricted producer, worker and relay roles.
 
 ## Review 2026-12-15: findings
 
@@ -5188,6 +5192,43 @@ stays untouched (entry 130).
 
   A late background report changes nothing
   (`runtime::worker::tests::a_late_guard_drop_keeps_stopped`).
+
+### 144. Each process can have a PostgreSQL role that does only its work
+
+- **Finding:** the README supported only running producers and workers as the
+  role that owns the schema, so any of them could drop a table, and a producer
+  could mark a task done. Nothing said which grants a narrower role needs.
+- **Source:** call.
+- **Decision:**
+  - README's "Database roles" gives a recipe for a migrator (owner), producer,
+    worker and outbox relay on a dedicated schema, with the `cron` grants apart.
+    Each role's own `search_path` names the schema. Running as the owner still
+    works.
+  - The producer's `INSERT` on `queue_tasks` lists columns, so a new row cannot
+    start finished, running or fenced.
+  - `tests/role_grants.rs` runs the README's SQL itself, as entry 100's admin
+    test does, with a unique suffix on every name, because roles belong to the
+    whole cluster.
+  - The documented admin role is now `task_admin`. PostgreSQL reserves role
+    names that start with `pg_`, so the old recipe's `CREATE ROLE pg_task_admin`
+    always failed. Its test had skipped that line and used a name of its own; it
+    now builds its role's name from the documented one.
+- **Why:** a recipe that nothing runs goes stale, and one that grants too much
+  goes unnoticed. Removing each of the 84 privileges in turn made the tests fail
+  every time, so none is missing and none is spare. (That was a one-off check,
+  3.5 minutes long; the suite runs the recipe as a whole.)
+- **Expected behaviour:**
+  - The producer enqueues, the worker heartbeats, completes, retries, reaps,
+    cleans up, registers and (with `cron`) materializes, and the relay publishes
+    with the README's statements, each as its own role
+    (`role_grants::each_role_does_its_own_work`).
+  - No runtime role can create, alter, truncate or drop anything, or change the
+    installation id (`role_grants::runtime_roles_cannot_alter_the_schema`).
+  - A producer cannot claim, heartbeat, complete, retry, release or cancel, even
+    with a genuine lease, nor forge a finished row
+    (`role_grants::a_producer_cannot_perform_worker_transitions`).
+  - The admin role cannot alter the schema, delete a task or change the audit
+    (admin `role_grants::the_admin_role_cannot_alter_the_schema_or_the_audit`).
 
 ### 145. The consumer check tests the archive built from its own commit
 
