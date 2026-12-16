@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use chrono::Utc;
 use common::TestDb;
+use diesel_async::AsyncConnection;
 use pg_task_scheduler::AttemptNo;
 use pg_task_scheduler::AttemptState;
 use pg_task_scheduler::EnqueueOptions;
 use pg_task_scheduler::LockToken;
 use pg_task_scheduler::Priority;
 use pg_task_scheduler::QueueName;
+use pg_task_scheduler::SchedulerError;
 use pg_task_scheduler::Task;
 use pg_task_scheduler::TaskId;
 use pg_task_scheduler::TaskKey;
@@ -626,5 +628,98 @@ async fn claim_returns_poisoned_rows_without_touching_them() {
     let attempts = store::attempts(&mut conn, bad).await.unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].state, AttemptState::Open);
+    db.cleanup().await;
+}
+
+/// A claim inside an outer transaction could be rolled back after its lease was handed out, and
+/// the token reused: the same worker's next claim of the task would share the kept lease. So it
+/// is rejected before its statement runs.
+#[tokio::test]
+async fn claim_inside_a_transaction_is_rejected_and_changes_nothing() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    let e = enqueue::<Email>(&mut conn, key("k"), json!({}), EnqueueOptions::immediate())
+        .await
+        .unwrap();
+    let worker = WorkerId::generate();
+
+    // Committing the outer transaction shows that the claim itself wrote nothing.
+    let rejected = conn
+        .transaction::<_, SchedulerError, _>(async |c| {
+            Ok(store::claim(c, &worker, &default_queue(), &names(), one(), lease()).await)
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&rejected, Err(SchedulerError::Config(m)) if m.contains("autocommit")),
+        "{rejected:?}"
+    );
+    let t = store::task(&mut conn, e.id()).await.unwrap().unwrap();
+    assert_eq!(t.state.status(), TaskStatus::Queued);
+    assert_eq!((t.attempts, t.lock_token), (0, LockToken(0)));
+    assert!(
+        store::attempts(&mut conn, e.id()).await.unwrap().is_empty(),
+        "a rejected claim left an attempt row"
+    );
+
+    let c = store::claim(
+        &mut conn,
+        &worker,
+        &default_queue(),
+        &names(),
+        one(),
+        lease(),
+    )
+    .await
+    .unwrap()
+    .ready
+    .pop()
+    .expect("a committed claim works after a rejected one");
+    assert_eq!(c.lease.lock_token(), LockToken(1));
+    store::complete(&mut conn, &c.lease).await.unwrap();
+    db.cleanup().await;
+}
+
+/// The committed counterpart: each committed claim has its own token, so a lease that expired
+/// is fenced off from a later claim even by the same worker.
+#[tokio::test]
+async fn an_expired_lease_cannot_complete_the_same_workers_later_claim() {
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    enqueue::<Email>(&mut conn, key("k"), json!({}), EnqueueOptions::immediate())
+        .await
+        .unwrap();
+    let worker = WorkerId::generate();
+    let mut leases = Vec::new();
+    for _ in 0..2 {
+        if let Some(expired) = leases.last() {
+            let expired: &pg_task_scheduler::TaskLease = expired;
+            db.expire_lease(expired.task_id()).await;
+            let s = store::reap_expired(&mut conn, one(), Duration::ZERO)
+                .await
+                .unwrap();
+            assert_eq!(s.requeued, 1);
+        }
+        let claimed = store::claim(
+            &mut conn,
+            &worker,
+            &default_queue(),
+            &names(),
+            one(),
+            lease(),
+        )
+        .await
+        .unwrap()
+        .ready
+        .pop()
+        .unwrap();
+        leases.push(claimed.lease);
+    }
+    let r = store::complete(&mut conn, &leases[0]).await;
+    assert!(
+        matches!(r, Err(SchedulerError::LostOwnership(id)) if id == leases[0].task_id()),
+        "{r:?}"
+    );
+    store::complete(&mut conn, &leases[1]).await.unwrap();
     db.cleanup().await;
 }

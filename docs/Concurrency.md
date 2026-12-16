@@ -81,6 +81,16 @@ The statement is atomic, so a claim and its attempt row commit together or not a
 all. Concurrent claimers skip each other's locked rows, so a queued task gets one
 owner.
 
+A lease is only safe to use once its claim has committed. Rolling a claim back
+also rolls back `lock_token + 1`, so the task's next claim issues the same token
+again, and a lease kept from the rolled-back claim would match it if the same
+worker made both. `store::claim` therefore requires an autocommit connection and
+returns `SchedulerError::Config`, changing nothing, when diesel-async reports an
+open transaction. It cannot see a transaction opened with raw SQL `BEGIN`, so
+claiming inside one is unsupported. The worker claims in a short transaction of
+its own and dispatches only after that commits. Enqueue and completion still
+join the caller's transaction.
+
 Rust then converts each claimed row on its own. A row that fails (a payload or
 count written by direct SQL that the types reject, or a key in a database whose
 identifier CHECK was dropped by hand) comes back in `ClaimBatch::poisoned`,

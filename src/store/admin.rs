@@ -31,6 +31,7 @@ use crate::models::text_enum;
 use crate::store::Count;
 use crate::store::bounds::ACTION_TIMEOUT;
 use crate::store::bounds::bounded;
+use crate::store::bounds::require_autocommit;
 use crate::store::bounds::set_timeouts;
 
 /// What an operator did.
@@ -726,18 +727,6 @@ pub const REPLAY_BATCH_APPLY: &str = r#"
     SELECT count(*) AS n FROM (SELECT id, pg_notify('queue_available', '') FROM replayed) notified
 "#;
 
-fn require_autocommit(conn: &mut AsyncPgConnection) -> Result<(), SchedulerError> {
-    if AnsiTransactionManager::transaction_manager_status_mut(conn)
-        .transaction_depth()?
-        .is_some()
-    {
-        return Err(SchedulerError::Config(
-            "bulk actions require an autocommit connection".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Record a bulk action and return its id, without running a batch.
 ///
 /// `start_bulk` records `max_task_id`: the highest task id visible to its statement. Each batch,
@@ -764,7 +753,7 @@ pub async fn start_bulk(
     operator: &OperatorName,
     reason: &ActionReason,
 ) -> Result<i64, SchedulerError> {
-    require_autocommit(conn)?;
+    require_autocommit(conn, "bulk actions require")?;
     let (kind, (mode, text)) = match action {
         BulkAction::Replay { error } => {
             let (mode, text) = error.binds();
@@ -907,7 +896,7 @@ pub async fn resume_bulk(
     action_id: i64,
     budget: Duration,
 ) -> Result<Option<BulkOutcome>, SchedulerError> {
-    require_autocommit(conn)?;
+    require_autocommit(conn, "bulk actions require")?;
     // Only the target is read; a cap of 1 keeps its count to one index probe.
     let found = bounded(conn, ACTION_TIMEOUT, async |c| {
         admin_action(c, action_id, NonZeroU32::MIN).await

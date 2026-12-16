@@ -4,12 +4,10 @@
 use std::time::Duration;
 
 use diesel::sql_types;
-#[cfg(feature = "cron")]
 use diesel_async::AnsiTransactionManager;
 use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
-#[cfg(feature = "cron")]
 use diesel_async::TransactionManager;
 
 use crate::error::SchedulerError;
@@ -62,6 +60,23 @@ where
     Fut: Future<Output = R> + Send,
 {
     type Fut = Fut;
+}
+
+/// Reject a transaction opened through diesel-async: `what` must commit on its own before its
+/// result is used. A `BEGIN` sent as raw SQL goes undetected.
+pub(crate) fn require_autocommit(
+    conn: &mut AsyncPgConnection,
+    what: &str,
+) -> Result<(), SchedulerError> {
+    if AnsiTransactionManager::transaction_manager_status_mut(conn)
+        .transaction_depth()?
+        .is_some()
+    {
+        return Err(SchedulerError::Config(format!(
+            "{what} an autocommit connection"
+        )));
+    }
+    Ok(())
 }
 
 /// Reject a caller's transaction at any isolation level but READ COMMITTED, whose per-statement

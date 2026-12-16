@@ -320,20 +320,7 @@ async fn resume_bulk_skips_a_locked_candidate_then_replays_it() {
                 )
                 .await?
             );
-            let claimed = store::claim(
-                t,
-                &WorkerId::generate(),
-                &QueueName::default(),
-                &[TaskName::try_from("a").unwrap()],
-                NonZeroU32::MIN,
-                common::lease(Duration::from_secs(60)),
-            )
-            .await
-            .unwrap()
-            .ready
-            .pop()
-            .unwrap();
-            store::fail_permanently(t, &claimed.lease, "boom").await?;
+            common::claim_and_fail_in_transaction(t, "a", "boom").await;
             failed_tx.send(()).unwrap();
             commit_rx.await.unwrap();
             Ok(())
@@ -456,20 +443,7 @@ async fn resume_bulk_runs_batches_read_committed_under_a_repeatable_read_default
                 )
                 .await?
             );
-            let claimed = store::claim(
-                t,
-                &WorkerId::generate(),
-                &QueueName::default(),
-                &[TaskName::try_from("a").unwrap()],
-                NonZeroU32::MIN,
-                common::lease(Duration::from_secs(60)),
-            )
-            .await
-            .unwrap()
-            .ready
-            .pop()
-            .unwrap();
-            store::fail_permanently(t, &claimed.lease, "boom").await?;
+            common::claim_and_fail_in_transaction(t, "a", "boom").await;
             failed_tx.send(()).unwrap();
             commit_rx.await.unwrap();
             Ok(())

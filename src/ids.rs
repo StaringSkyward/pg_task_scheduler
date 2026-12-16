@@ -107,7 +107,9 @@ fn validate_audit_text(s: &str) -> Result<(), IdentifierError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, DieselNewType)]
 pub struct TaskId(pub i64);
 
-/// Fencing token of one claim (`queue_tasks.lock_token`); never repeats for a task.
+/// Fencing token of one claim (`queue_tasks.lock_token`). It never repeats for a task's committed
+/// claims. A claim that rolls back gives its token back, which is why
+/// [`store::claim`](crate::store::claim) rejects an outer transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, DieselNewType)]
 pub struct LockToken(pub i64);
 

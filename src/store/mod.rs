@@ -108,6 +108,7 @@ pub use claim::CLAIM;
 pub use claim::ClaimBatch;
 pub use claim::PoisonedClaim;
 pub use claim::claim;
+pub(crate) use claim::claim_in_transaction;
 pub use claim::dead_letter;
 #[doc(hidden)]
 pub use claim::dead_letter_within;

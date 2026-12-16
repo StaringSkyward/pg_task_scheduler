@@ -1590,8 +1590,7 @@ async fn replay_clears_an_error_committed_while_it_waits_for_the_task() {
                 )
                 .await?
             );
-            let claimed = claim_one(t).await.unwrap();
-            store::fail_permanently(t, &claimed.lease, "boom").await?;
+            common::claim_and_fail_in_transaction(t, "email", "boom").await;
             failed_tx.send(()).unwrap();
             commit_rx.await.unwrap();
             Ok(())

@@ -4971,3 +4971,41 @@ stays untouched (entry 130).
   `transitions::a_dropped_transaction_is_not_reused_by_bb8`). Against the
   removed mobc adapter the same test failed on the enqueue's visibility.
   `features = ["mobc"]` is an unknown-feature error from Cargo.
+
+### 135. A public claim must commit on its own
+
+- **Finding:** `store::claim` ran inside a caller's transaction. Rolling that
+  back also rolls back `lock_token + 1`, so the task's next claim issues the
+  same token. A caller that kept the first `TaskLease` held one that matched the
+  second claim, if the same worker made both, and could complete it.
+- **Source:** call (the plan's proposed default).
+- **Decision:**
+  - `store::claim` returns `SchedulerError::Config` before its statement runs
+    when diesel-async reports an open transaction. It shares
+    `bounds::require_autocommit` with `start_bulk` and `resume_bulk`.
+  - The check cannot see a `BEGIN` sent as raw SQL. The docs call that
+    unsupported.
+  - The worker calls `claim_in_transaction`, which is `pub(crate)`, inside
+    `bounded`, and dispatches only after it commits. The statement and its
+    decoder are unchanged and still exist once.
+  - Enqueue, completion and the other transitions still join a caller's
+    transaction.
+- **Ruling:** three tests need a claim held uncommitted to build their
+  interleaving. They use fixtures in `tests/common/mod.rs`
+  (`claim_in_transaction`, `claim_and_fail_in_transaction`) that run the
+  production `CLAIM` text as SQL and return no lease. The crate has no public
+  bypass.
+- **Why:** nothing outside the transaction can tell that a lease was rolled
+  back, so the only safe lease is a committed one.
+- **Expected behaviour:**
+  - A claim inside a transaction is a `Config` error naming autocommit. The task
+    stays `queued` with its token and attempt count unchanged and no attempt
+    row, even when the outer transaction commits, and a committed claim then
+    works (`claim::claim_inside_a_transaction_is_rejected_and_changes_nothing`).
+  - An expired lease cannot complete a later claim by the same worker
+    (`claim::an_expired_lease_cannot_complete_the_same_workers_later_claim`).
+  - The replay races and the reaper-snapshot interleaving are still covered
+    (`bulk::resume_bulk_skips_a_locked_candidate_then_replays_it`,
+    `bulk::resume_bulk_runs_batches_read_committed_under_a_repeatable_read_default`,
+    `transitions::replay_clears_an_error_committed_while_it_waits_for_the_task`,
+    `maintenance::a_reaper_resumed_after_a_reclaim_closes_the_new_attempt`).

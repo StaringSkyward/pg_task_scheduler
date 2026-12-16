@@ -467,10 +467,12 @@ async fn claim_cycle<P: SchedulerPool>(
             continue;
         };
         let sent = Instant::now();
+        // `bounded` commits before it returns the batch, so no handler runs on a lease that a
+        // rollback could hand out again; a failed commit drops the batch.
         let batch = timed(
             "claim",
             bounded(&mut conn, config.stall_timeout, async |c| {
-                store::claim(
+                store::claim_in_transaction(
                     c,
                     &config.worker_id,
                     &queue.name,

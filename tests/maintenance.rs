@@ -285,11 +285,8 @@ async fn a_reaper_resumed_after_a_reclaim_closes_the_new_attempt() {
         .await
         .unwrap();
     assert_eq!(s.requeued, 1);
-    let second = claim_lease(&mut b, Duration::from_micros(1)).await.unwrap();
-    assert_eq!(
-        second.lease.lock_token(),
-        LockToken(first.lease.lock_token().0 + 1)
-    );
+    let (_, second) = common::claim_in_transaction(&mut b, "email", Duration::from_micros(1)).await;
+    assert_eq!(second, first.lease.lock_token().0 + 1);
 
     let pid = common::backend_pid(&mut a).await;
     a.batch_execute("SET pgts.reap_gate = 'on'").await.unwrap();

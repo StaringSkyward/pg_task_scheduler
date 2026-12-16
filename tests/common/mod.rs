@@ -591,6 +591,71 @@ pub async fn backend_pid(conn: &mut AsyncPgConnection) -> i32 {
         .pid
 }
 
+#[derive(diesel::QueryableByName)]
+struct ClaimedTokenRow {
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+    id: Option<i64>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+    lock_token: Option<i64>,
+}
+
+/// Claim the next due `task_name` task of the default queue in `conn`'s open transaction, with
+/// the production statement; returns its id and lock token. `store::claim` rejects a
+/// transaction, because its lease must not outlive a rollback. This returns no lease, so a test
+/// can hold a claim uncommitted to build an interleaving.
+pub async fn claim_in_transaction(
+    conn: &mut AsyncPgConnection,
+    task_name: &str,
+    lease: std::time::Duration,
+) -> (i64, i64) {
+    let row = diesel::sql_query(pg_task_scheduler::store::CLAIM)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(vec![task_name])
+        .bind::<diesel::sql_types::BigInt, _>(1_i64)
+        .bind::<diesel::sql_types::Text, _>(pg_task_scheduler::WorkerId::generate())
+        .bind::<diesel::sql_types::Interval, _>(
+            diesel::pg::data_types::PgInterval::from_microseconds(
+                i64::try_from(lease.as_micros()).unwrap(),
+            ),
+        )
+        .bind::<diesel::sql_types::Text, _>("default")
+        .get_result::<ClaimedTokenRow>(conn)
+        .await
+        .expect("claim statement");
+    (
+        row.id.expect("a claimable task"),
+        row.lock_token.expect("a claimed row has a token"),
+    )
+}
+
+/// Claim the next due `task_name` task in `conn`'s open transaction and fail it permanently with
+/// `error`: the rows `store::claim` then `store::fail_permanently` would write.
+pub async fn claim_and_fail_in_transaction(
+    conn: &mut AsyncPgConnection,
+    task_name: &str,
+    error: &str,
+) {
+    let (id, token) =
+        claim_in_transaction(conn, task_name, std::time::Duration::from_secs(60)).await;
+    let n = diesel::sql_query(
+        "WITH failed AS ( \
+             UPDATE queue_tasks SET status = 'dead', locked_by = NULL, locked_until = NULL, \
+                 completed_at = statement_timestamp(), updated_at = statement_timestamp() \
+             WHERE id = $1 AND lock_token = $2 RETURNING id \
+         ), errors AS ( \
+             INSERT INTO queue_task_errors (task_id, last_error) SELECT id, $3 FROM failed \
+         ) \
+         UPDATE queue_task_attempts SET finished_at = statement_timestamp(), outcome = 'dead', \
+             error = $3 WHERE task_id = $1 AND lock_token = $2 AND finished_at IS NULL",
+    )
+    .bind::<diesel::sql_types::BigInt, _>(id)
+    .bind::<diesel::sql_types::BigInt, _>(token)
+    .bind::<diesel::sql_types::Text, _>(error)
+    .execute(conn)
+    .await
+    .expect("fail statement");
+    assert_eq!(n, 1, "the claimed attempt was not closed");
+}
+
 impl TestDb {
     /// Force a running task's lease into the past.
     pub async fn expire_lease(&self, id: pg_task_scheduler::TaskId) {
