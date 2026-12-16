@@ -1,6 +1,6 @@
 # Review Decisions and Expected Behaviour
 
-This records what was decided about each finding of the thirteen
+This records what was decided about each finding of the fourteen
 whole-repository reviews made before the first release, and what each decision
 looks like from outside. Most of the reviews are kept out of the repository, so
 each entry restates its finding.
@@ -38,6 +38,9 @@ each entry restates its finding.
   findings 1–5 in order; findings 6–10 are recorded as deferred. Entries
   131–133 follow its 15 December follow-up items (must-fix 1, should-fix 2 and
   3), triaged in docs/plans/2026-12-15-followup-review-fixes.md.
+- **Review 2026-12-16** was run at `876ce13`, main after PR #10 merged, and
+  triaged in docs/plans/2026-12-16-release-readiness.md. Entries 134–147 follow
+  its findings 1–14 in order.
 
 It describes the code as shipped. Each entry has a source: **(user)** means the
 user decided it; **(call)** means it was a judgement call, open to change.
@@ -46,7 +49,7 @@ affects. Where a later review changed an entry, that entry ends with a
 **Changed by review 02**, **Changed by review 03** or **Changed by review 04**
 line that says what is different now and links to the later entry. An entry
 that entry 47 changed has a **Changed by entry 47** line in the same way. A
-**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94, 96, 106, 113, 116, 119 or 120) says what that entry
+**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94, 96, 106, 113, 116, 119, 120 or 134) says what that entry
 changed; when it changes one bullet only, it may sit inside that bullet instead
 of ending the entry.
 
@@ -1199,8 +1202,7 @@ version of this repository must be dropped and recreated.
   - **Acquisition:** the lease keeper takes the pool connection itself, in its
     cancellable future, so a wait for one is dropped with the keeper. Only the
     transaction is spawned, and it owns the connection. `SchedulerPool::Conn`
-    gains a `'static` bound, which the deadpool, bb8 and mobc adapters already
-    meet.
+    gains a `'static` bound, which the deadpool and bb8 adapters already meet.
   - **Bounded wait:** the transaction first sets `lock_timeout` and
     `statement_timeout`, local to the transaction, both to the time left until
     the local deadline, in milliseconds rounded up and at least 1 (0 would mean
@@ -3521,11 +3523,9 @@ version of this repository must be dropped and recreated.
   so the contract assumes a connection whose transaction future was dropped
   never returns to its pool inside that transaction. For deadpool the test
   below found the pool handed out a different backend, so it discarded the
-  connection. For bb8 and mobc the same follows from diesel-async's recycle
-  check (`has_broken` and `is_broken`, which look at the transaction manager's
-  status); this is cited, not tested. If a pool did reuse the connection, the
-  test instead requires its transaction depth to be `None` and `SELECT 1` to
-  succeed.
+  connection, and the same test covers bb8. An earlier version of this entry
+  assumed, untested, that mobc's recycling did the same. It does not, and its
+  adapter is gone. **Changed by entry 134.**
 - **Expected behaviour:**
   - `stall_timeout` of zero is rejected by `build()`, and one over 5 years is
     too (`runtime::builder::tests::build_rejects_zero_stall_timeout` and
@@ -3543,7 +3543,8 @@ version of this repository must be dropped and recreated.
     (`runtime::worker::tests::readiness_wait_ends_at_its_cap`, a unit test in
     `src/runtime/worker.rs`; it needs tokio's `test-util` as a dev feature).
   - A connection whose transaction future was dropped is not reused inside that
-    transaction (`transitions::a_dropped_transaction_is_not_reused`).
+    transaction (`transitions::a_dropped_transaction_is_not_reused`, and
+    `transitions::a_dropped_transaction_is_not_reused_by_bb8`).
   - The materializer still sets its bounds inside its transaction
     (`materialize::materializer_transaction_ends_itself_when_left_idle`).
 
@@ -4943,3 +4944,30 @@ cursor counters) are deferred, with their earlier skips recorded in entries
 the user approved keeping the existing 6NF waivers in `docs/SchedulerDesign.md`
 (entries 24 and 119). The `SlotUsage` DTO refactor left over from finding 5
 stays untouched (entry 130).
+
+## Review 2026-12-16: findings
+
+### 134. Only pools that discard an abandoned transaction are supported
+
+- **Finding:** the worker drops transaction futures at shutdown and on a lost
+  lease, so a connection can return to its pool with a transaction open.
+  diesel-async 0.9.2's mobc adapter then hands it to the next borrower. Its
+  `validate` returns `conn.is_broken()`, but mobc reads `true` as "keep", so the
+  check is inverted: it keeps connections with an abandoned transaction and
+  discards healthy ones. The next borrower's enqueue joins that transaction and
+  is lost with no error. Entry 88 had assumed, untested, that mobc was safe.
+- **Source:** call (the plan's proposed default).
+- **Decision:** 0.1.0 has no `mobc` feature or adapter. `deadpool` and `bb8`
+  stay. `SchedulerPool`'s docs state the requirement for a custom pool: discard
+  a returned connection whose `PoolableConnection::is_broken` is true, because a
+  ping succeeds inside an open transaction. `mobc` can come back once the same
+  test passes for it.
+- **Why:** a lost write with no error is worse than one pool fewer.
+- **Expected behaviour:** with a one-connection pool, a transaction that has
+  written a task and is dropped while it waits for a lock leaves nothing behind.
+  The next borrower gets a connection with no open transaction, its enqueue is
+  visible from another connection at once, and the abandoned task is absent
+  (`transitions::a_dropped_transaction_is_not_reused` for Deadpool,
+  `transitions::a_dropped_transaction_is_not_reused_by_bb8`). Against the
+  removed mobc adapter the same test failed on the enqueue's visibility.
+  `features = ["mobc"]` is an unknown-feature error from Cargo.

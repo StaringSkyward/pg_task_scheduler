@@ -88,7 +88,7 @@ fn unique_schema() -> String {
     format!("pgts_test_{}_{n}", std::process::id())
 }
 
-/// A pool builder whose every connection pins `search_path` to `schema`, then runs the SQL
+/// A pool manager whose every connection pins `search_path` to `schema`, then runs the SQL
 /// `setup` (may be empty).
 ///
 /// diesel-async `SetupCallback<C>`:
@@ -96,7 +96,11 @@ fn unique_schema() -> String {
 /// i.e. an `Fn` (callable repeatedly, once per established connection),
 /// `Send + Sync`, taking the URL by `&str` and returning a `Send` boxed
 /// future of `Result<AsyncPgConnection, diesel::result::ConnectionError>`.
-fn schema_pool(url: &str, schema: &str, setup: &str) -> PoolBuilder<AsyncPgConnection> {
+fn schema_manager(
+    url: &str,
+    schema: &str,
+    setup: &str,
+) -> AsyncDieselConnectionManager<AsyncPgConnection> {
     let session_setup = format!("SET search_path TO \"{schema}\"; {setup}");
     let mut config = ManagerConfig::default();
     config.custom_setup = Box::new(move |url| {
@@ -114,7 +118,12 @@ fn schema_pool(url: &str, schema: &str, setup: &str) -> PoolBuilder<AsyncPgConne
             Ok(conn)
         })
     });
-    Pool::builder(AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(url, config))
+    AsyncDieselConnectionManager::new_with_config(url, config)
+}
+
+/// A Deadpool builder on [`schema_manager`].
+fn schema_pool(url: &str, schema: &str, setup: &str) -> PoolBuilder<AsyncPgConnection> {
+    Pool::builder(schema_manager(url, schema, setup))
 }
 
 pub struct TestDb {
@@ -162,6 +171,11 @@ impl TestDb {
             .max_size(max_size)
             .build()
             .expect("pool")
+    }
+
+    /// This schema's connection manager, for building a pool other than Deadpool.
+    pub fn manager(&self) -> AsyncDieselConnectionManager<AsyncPgConnection> {
+        schema_manager(&database_url(), &self.schema, "")
     }
 
     /// Like [`TestDb::sized_pool`], but every session starts with the libpq `options` string,

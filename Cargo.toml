@@ -46,7 +46,6 @@ futures = "0.3"
 default = ["deadpool"]
 deadpool = ["diesel-async/deadpool"]
 bb8 = ["diesel-async/bb8"]
-mobc = ["diesel-async/mobc"]
 cron = ["dep:croner"]
 
 [dev-dependencies]

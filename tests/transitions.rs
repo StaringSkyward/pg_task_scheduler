@@ -20,6 +20,7 @@ use pg_task_scheduler::MaxAttempts;
 use pg_task_scheduler::OutboxCommand;
 use pg_task_scheduler::RetryOutcome;
 use pg_task_scheduler::SchedulerError;
+use pg_task_scheduler::SchedulerPool;
 use pg_task_scheduler::Task;
 use pg_task_scheduler::TaskId;
 use pg_task_scheduler::TaskKey;
@@ -1387,17 +1388,16 @@ async fn a_sub_microsecond_retry_delay_is_not_immediate() {
 }
 
 /// Shutdown drops transaction futures. A connection whose transaction future was dropped must
-/// not come back from the pool inside that transaction.
-#[tokio::test]
-async fn a_dropped_transaction_is_not_reused() {
-    let db = TestDb::new().await;
-    let pool = db.sized_pool(1);
-    let mut conn = pool.get().await.unwrap();
+/// not come back from the pool inside that transaction: the next borrower's writes would sit
+/// uncommitted in it. `pool` must hold at most one connection, so the second `acquire` cannot
+/// be served by another one.
+async fn assert_a_dropped_transaction_is_not_reused<P: SchedulerPool>(db: &TestDb, pool: P) {
+    let mut conn = pool.acquire().await.unwrap();
     let pid = common::backend_pid(&mut conn).await;
-    let mut lock = db.lock_table("queue_tasks").await;
+    let mut lock = db.lock_table("queue_workers").await;
     let transaction = conn.transaction::<(), diesel::result::Error, _>(async |c| {
-        c.batch_execute("SELECT count(*) FROM queue_tasks").await?;
-        Ok(())
+        enqueue_key(c, "abandoned").await;
+        c.batch_execute("SELECT count(*) FROM queue_workers").await
     });
     // `select!` drops the transaction future once the backend waits on the lock.
     tokio::select! {
@@ -1407,18 +1407,48 @@ async fn a_dropped_transaction_is_not_reused() {
     lock.batch_execute("COMMIT").await.unwrap();
     drop(conn);
 
-    let mut conn = tokio::time::timeout(Duration::from_secs(5), pool.get())
+    let mut conn = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
         .await
         .expect("the pool never returned a connection")
         .unwrap();
-    if common::backend_pid(&mut conn).await == pid {
-        let depth =
-            AnsiTransactionManager::transaction_manager_status_mut(&mut *conn).transaction_depth();
-        assert!(matches!(depth, Ok(None)), "{depth:?}");
-    }
-    conn.batch_execute("SELECT 1").await.unwrap();
-    drop(conn);
+    enqueue_key(&mut conn, "next").await;
+    // `db.pool` is a separate connection, so it sees only what was committed.
+    let stored =
+        |key: &str| format!("SELECT count(*) AS n FROM queue_tasks WHERE task_key = '{key}'");
+    assert_eq!(
+        db.scalar(&stored("next")).await,
+        1,
+        "the next borrower's enqueue was not committed"
+    );
+    assert_eq!(
+        db.scalar(&stored("abandoned")).await,
+        0,
+        "the abandoned transaction's write was committed"
+    );
+    let depth =
+        AnsiTransactionManager::transaction_manager_status_mut(&mut *conn).transaction_depth();
+    assert!(matches!(depth, Ok(None)), "{depth:?}");
+}
+
+#[tokio::test]
+async fn a_dropped_transaction_is_not_reused() {
+    let db = TestDb::new().await;
+    let pool = db.sized_pool(1);
+    assert_a_dropped_transaction_is_not_reused(&db, pool.clone()).await;
     pool.close();
+    db.cleanup().await;
+}
+
+#[cfg(feature = "bb8")]
+#[tokio::test]
+async fn a_dropped_transaction_is_not_reused_by_bb8() {
+    let db = TestDb::new().await;
+    let pool = diesel_async::pooled_connection::bb8::Pool::builder()
+        .max_size(1)
+        .build(db.manager())
+        .await
+        .unwrap();
+    assert_a_dropped_transaction_is_not_reused(&db, pool).await;
     db.cleanup().await;
 }
 

@@ -18,9 +18,11 @@ workers and the admin UI.
 
 ## Install
 
-1. Add the direct dependencies. `deadpool` is the default pool. For `bb8` or `mobc`, set
-   `default-features = false, features = ["bb8"]` (or `"mobc"`) on
-   `pg_task_scheduler` and use the same feature on `diesel-async`:
+1. Add the direct dependencies. `deadpool` is the default pool. For `bb8`, set
+   `default-features = false, features = ["bb8"]` on `pg_task_scheduler` and
+   use the same feature on `diesel-async`. Any other pool needs its own
+   `SchedulerPool` implementation, which must discard a connection returned with
+   an open transaction (see that trait's docs):
 
    ```toml
    [dependencies]
@@ -1052,7 +1054,6 @@ depends on what is wrong:
 | --- | --- | --- |
 | `deadpool` | yes | Deadpool implementation of `SchedulerPool` |
 | `bb8` | no | bb8 implementation of `SchedulerPool` |
-| `mobc` | no | mobc implementation of `SchedulerPool` |
 | `cron` | no | Recurring schedules as a queue producer |
 
 ## Tests
