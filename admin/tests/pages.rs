@@ -363,6 +363,53 @@ async fn task_page_shows_attempts_and_404s() {
     db.cleanup().await;
 }
 
+/// The numbers `g` of every `{prefix}-g-` cell on a page, in row order.
+fn marked(body: &str, prefix: &str) -> Vec<u32> {
+    body.split(&format!("<td>{prefix}-"))
+        .skip(1)
+        .map(|cell| cell.split('-').next().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// A task released and replayed many times shows its newest attempts and actions first, a page
+/// of each. Each table's link pages that table and keeps the other's place.
+#[tokio::test]
+async fn a_long_task_history_is_paged() {
+    let db = TestDb::new().await;
+    sql(&db, &common::long_history(120)).await;
+    let next = |body: &str, text: &str| {
+        let (before, _) = body.split_once(&format!("\">{text}</a>"))?;
+        let (_, href) = before.rsplit_once("href=\"")?;
+        Some(href.replace("&amp;", "&").replace("&#38;", "&"))
+    };
+    let newest_first = |from: u32, to: u32| (to..=from).rev().collect::<Vec<_>>();
+
+    let (status, _, first) = get(app(&db), "/tasks/1").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(marked(&first, "w"), newest_first(120, 71));
+    assert_eq!(marked(&first, "r"), newest_first(120, 71));
+
+    // Page the attempts once, then the actions to their end: the attempts stay where they were.
+    let (_, _, second) = get(app(&db), &next(&first, "Older attempts").unwrap()).await;
+    assert_eq!(marked(&second, "w"), newest_first(70, 21));
+    assert_eq!(marked(&second, "r"), newest_first(120, 71));
+    let (_, _, third) = get(app(&db), &next(&second, "Older actions").unwrap()).await;
+    assert_eq!(marked(&third, "w"), newest_first(70, 21));
+    assert_eq!(marked(&third, "r"), newest_first(70, 21));
+    let (_, _, last) = get(app(&db), &next(&third, "Older actions").unwrap()).await;
+    assert_eq!(marked(&last, "w"), newest_first(70, 21));
+    assert_eq!(marked(&last, "r"), newest_first(20, 1));
+    assert_eq!(next(&last, "Older actions"), None);
+    let (_, _, last) = get(app(&db), &next(&last, "Older attempts").unwrap()).await;
+    assert_eq!(marked(&last, "w"), newest_first(20, 1));
+    assert_eq!(marked(&last, "r"), newest_first(20, 1));
+    assert_eq!(next(&last, "Older attempts"), None);
+
+    let (status, _, _) = get(app(&db), "/tasks/1?attempts_before=x").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    db.cleanup().await;
+}
+
 #[tokio::test]
 async fn names_with_url_characters_round_trip() {
     let db = TestDb::new().await;

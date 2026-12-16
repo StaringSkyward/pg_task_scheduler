@@ -62,7 +62,8 @@ changed none. Review 10 edited migration 0002 for entry 87's job cursor foreign 
 migration 0001 for entry 89's payload relation and entry 91's attempt-close CHECK. Review 2026-11-30 edited
 migration 0001 for entries 106 and 119's outbox relations, 0002 for entry 113's rejection relation and 0003
 for entry 122's schedule audit columns. Review 2026-12-15 edited migration 0001
-for entry 126's `queue_installation` relation. A database built by an earlier
+for entry 126's `queue_installation` relation. Review 2026-12-16 edited migration 0003 for entry 141's
+index. A database built by an earlier
 version of this repository must be dropped and recreated.
 
 ## Review 01: findings
@@ -5110,6 +5111,41 @@ stays untouched (entry 130).
   - The flags follow their own scans in both directions: a dead task beyond a
     capped dead scan is also "at least zero" while its retry count is exact
     (`overview::a_missing_count_is_zero_only_when_its_own_scan_was_complete`).
+
+### 141. The task page reads a page of history, not all of it
+
+- **Finding:** the task page loaded every attempt and every admin action of its
+  task. Neither has a limit (releases do not count attempts, and a task can be
+  replayed any number of times), so one long history made the page slow enough
+  to hit the statement timeout, just when an operator needed it.
+- **Source:** call.
+- **Decision:**
+  - `store::attempts_page` and `store::task_actions_page` page newest first by
+    lock token and by action id, with the list pages' `Page` and look-ahead.
+    The admin page uses them with its `page_size`, and each table has its own
+    link.
+  - `store::attempts`, `store::task_actions` and `store::task_detail` still
+    return the full history, and now say so.
+  - `queue_admin_actions_task_idx` is on `(task_id, id)`. Migration `0003` is
+    unreleased and was edited in place.
+  - `TASK_ACTIONS_PAGE` compares `(task_id, id)` as a row and orders by both.
+    With `task_id = $2 ORDER BY id DESC` the planner could walk the primary key
+    and filter by task: with the old index it discarded 40,018 rows of other
+    tasks' actions to return 35.
+- **Why:** lock tokens and action ids never repeat for a task, while
+  `attempt_no` restarts at each replay, so it cannot be a cursor. Newest first,
+  because the latest attempt is the one an operator acts on.
+- **Expected behaviour:**
+  - A task with 120 attempts and 120 actions shows the newest 50 of each;
+    paging one table leaves the other where it was
+    (`pages::a_long_task_history_is_paged`).
+  - Following the cursors visits every entry exactly once, in the full
+    history's order, for several page sizes, with repeated attempt numbers and
+    interleaved bulk and single actions
+    (`browse::task_history_pages_visit_every_entry_once`).
+  - On a 20,000-entry history in a larger audit log, no node of the custom or
+    the generic plan yields more than 102 rows, and none discards rows
+    (`performance::task_history_pages_read_one_page_of_a_long_history`).
 
 ### 142. Only the operator who started a bulk action continues it
 

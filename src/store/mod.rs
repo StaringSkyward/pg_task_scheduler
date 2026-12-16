@@ -58,6 +58,8 @@ pub use admin::REPLAY_BATCH;
 #[doc(hidden)]
 pub use admin::REPLAY_BATCH_APPLY;
 pub use admin::ScheduleAction;
+#[doc(hidden)]
+pub use admin::TASK_ACTIONS_PAGE;
 pub use admin::TaskAction;
 pub use admin::admin_action;
 pub use admin::admin_actions;
@@ -76,6 +78,7 @@ pub use admin::resume_queue;
 pub use admin::resume_schedule;
 pub use admin::start_bulk;
 pub use admin::task_actions;
+pub use admin::task_actions_page;
 #[doc(hidden)]
 pub use bounds::set_timeouts;
 #[doc(hidden)]
@@ -113,7 +116,10 @@ pub use claim::dead_letter;
 #[doc(hidden)]
 pub use claim::dead_letter_within;
 pub use claim::next_due_in;
+#[doc(hidden)]
+pub use inspect::ATTEMPTS_PAGE;
 pub use inspect::attempts;
+pub use inspect::attempts_page;
 pub use inspect::queue_stats;
 pub use inspect::task;
 #[doc(hidden)]

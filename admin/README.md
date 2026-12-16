@@ -314,7 +314,7 @@ keys, which map onto it. Unknown TOML keys are an error.
 | `public_origin` | `public_origin` | none | The exact browser-facing origin that an `Origin`-only request must equal, regardless of proxy use. A bare `http://` or `https://` origin with a valid host and optional port, and no userinfo, trailing slash, path, query or fragment; must match `Origin` exactly. |
 | `refresh_seconds` | `refresh_seconds` | 10 | Page auto-refresh; 0 turns it off. |
 | `overview_cache` | `overview_cache_seconds` | 5 s | The overview is computed at most once per this, shared by every viewer. |
-| `page_size` | (none) | 50 | Rows per list page; positive. |
+| `page_size` | (none) | 50 | Rows per list page, and per page of a task's attempts and of its actions; positive. |
 | `statement_timeout` | `statement_timeout_seconds` | 5 s | Limit on each read statement and lock wait, on idle time inside a read's transaction, and on each wait for a pool connection; a stricter host setting is kept. 0 means no bound and keeps the host's settings; a positive value rounds up to whole milliseconds. |
 | `overview.window` | `window_seconds` | 1 h | How far back the Done and Dead columns and the failure groups look. |
 | `overview.count_cap` | `count_cap` | 10,000 | Most rows any count reads (positive); larger counts show as `10,000+`. Also caps the bulk confirm count. |

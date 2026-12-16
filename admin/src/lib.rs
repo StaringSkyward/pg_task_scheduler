@@ -115,7 +115,7 @@ pub struct AdminConfig {
     pub refresh_seconds: u64,
     /// The overview is computed at most once per this, shared by every viewer (default 5 s).
     pub overview_cache: Duration,
-    /// Rows per list page (default 50).
+    /// Rows per list page, and per page of a task's attempts and of its actions (default 50).
     pub page_size: NonZeroU32,
     /// Bound on each read statement (see [`db::read`]) and each wait for a pool connection
     /// (see [`db::acquire`]), keeping a stricter host setting. Zero means no bound and keeps

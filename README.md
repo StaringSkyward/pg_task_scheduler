@@ -867,13 +867,16 @@ scanning retained rows (see
   reads every queued and running row through their partial indexes (never the
   retained done, dead and cancelled rows) and filters by name: an index on the
   name there would tax every enqueue.
-- **Inspection:** `store::task`, `store::attempts`, and `store::queue_stats`
+- **Inspection:** `store::task` and `store::queue_stats`
   (counts of queued, running, done and dead tasks, due count, oldest due age,
   depth by queue, name and priority with due count and oldest due age, and
-  outbox backlog). The admin UI's read APIs (`store::overview`,
+  outbox backlog). `store::attempts`, `store::task_actions` and
+  `store::task_detail` read one task's whole history, which has no limit:
+  releases and replays add to it until retention deletes the task. The admin
+  UI's read APIs (`store::overview`,
   `store::queued_page`, `store::running_page`, `store::done_page`,
-  `store::failed_page`, `store::task_detail`, `store::workers`,
-  `store::admin_actions`) return at most a page, a count cap or one row per
+  `store::failed_page`, `store::attempts_page`, `store::task_actions_page`,
+  `store::workers`, `store::admin_actions`) return at most a page, a count cap or one row per
   queue or worker, and read through indexes rather than scanning retained rows
   as `queue_stats` does. A sparse filter, such as an exact error, can still scan
   many index entries to fill a page.

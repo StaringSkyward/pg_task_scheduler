@@ -648,7 +648,8 @@ changed and why.
 - **Source:** spec §3, §5.1.7 (call: exact set left to the builder).
 - **Decision:** `0003` adds `queue_tasks_failed_idx` and
   `queue_tasks_failed_name_idx` (partial on `dead`/`cancelled`),
-  `queue_admin_actions_task_idx` and `queue_admin_action_tasks_task_idx`.
+  `queue_admin_actions_task_idx` and `queue_admin_action_tasks_task_idx`, each on
+  the task id then the action id.
   `queue_tasks_terminal_cleanup_idx`, created by
   `0001`, includes `cancelled`. Nothing on queued or running rows, and nothing
   on `queue_task_attempts` (§3.12).
@@ -1490,6 +1491,11 @@ changed and why.
   attempt with outcome `retry` and a `cancel` action
   (`browse::task_detail_has_attempts_and_actions`). An unknown id is a 404 page
   (`pages::task_page_shows_attempts_and_404s`).
+- **Changed by review 2026-12-16:** attempts and actions are each shown
+  `page_size` at a time, newest first, with "Older attempts" and "Older
+  actions" links that keep each other's place; before, the page loaded the
+  whole history, attempts oldest first
+  ([Review decisions, entry 141](ReviewDecisions.md#141-the-task-page-reads-a-page-of-history-not-all-of-it)).
 - **Changed by review 03:** a payload that does not parse is shown as its
   stored text, followed by `Unreadable payload:` and the parse error; before,
   the whole page failed to load

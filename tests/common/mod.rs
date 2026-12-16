@@ -84,6 +84,33 @@ pub const RETRY_BEYOND_THE_CAP: &str = "\
         now(), CASE g WHEN 1 THEN 'retry' ELSE 'done' END, CASE g WHEN 1 THEN 'boom' END \
     FROM t, generate_series(1, 3) g";
 
+/// SQL for a dead `send` task, the database's first, with `n` attempts whose numbers repeat as
+/// after a replay, and `n` admin actions, every third one bulk. Attempt `g` ran on worker `w-g-`
+/// and action `g` has reason `r-g-`. A second task has its own newer attempt and action.
+pub fn long_history(n: u32) -> String {
+    format!(
+        "{}; \
+         INSERT INTO queue_task_attempts \
+             (task_id, attempt_no, lock_token, worker_id, finished_at, outcome) \
+         SELECT 1, 1 + g % 3, g, 'w-' || g || '-', now(), 'released' FROM generate_series(1, {n}) g \
+         UNION ALL SELECT 2, 1, {n} + 1, 'other', now(), 'released'; \
+         INSERT INTO queue_admin_actions \
+             (action, task_id, task_name, queue, max_task_id, error_filter, operator, reason) \
+         SELECT 'replay', CASE WHEN g % 3 > 0 THEN 1 END, 'send', 'default', \
+             CASE WHEN g % 3 = 0 THEN 1 END, CASE WHEN g % 3 = 0 THEN 'any' END, 'ops', \
+             'r-' || g || '-' \
+         FROM generate_series(1, {n}) g ORDER BY g; \
+         INSERT INTO queue_admin_actions (action, task_id, task_name, queue, operator, reason) \
+         VALUES ('cancel', 2, 'send', 'default', 'ops', 'other'); \
+         INSERT INTO queue_admin_action_tasks (action_id, action, task_id) \
+         SELECT id, 'replay', 1 FROM queue_admin_actions WHERE bulk",
+        with_payloads(
+            "INSERT INTO queue_tasks (task_key, task_name, status, completed_at) \
+             VALUES ('long', 'send', 'dead', now()), ('other', 'send', 'dead', now())"
+        )
+    )
+}
+
 pub fn database_url() -> String {
     // Load `.env` exactly once. `std::sync::Once` gives a happens-before edge so
     // concurrent tests don't race on env mutation (relevant under edition 2024),
