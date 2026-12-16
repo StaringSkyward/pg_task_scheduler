@@ -22,5 +22,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 thiserror = "2"
 
+# examples/recovery.rs starts and kills worker processes.
+[dev-dependencies]
+tokio = { version = "1", features = ["process", "io-util", "io-std", "sync"] }
+
 # Standalone: not a member of the repository workspace.
 [workspace]
