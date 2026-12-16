@@ -7,9 +7,11 @@ database with no leader or external coordinator. PostgreSQL row locks decide who
 claims a task. A hard lease plus a monotonic `lock_token` fences any worker that
 no longer owns it.
 
-Queue state stays consistent under any interleaving. Execution of external work
-is **at-least-once**. A worker that lost its lease, or crashed after a remote call
-succeeded, may overlap with or precede a retry. Writes that live entirely in
+Queue state stays consistent under any interleaving. External work can happen
+**zero, one or several times**: attempts are bounded, so a task can end `dead`
+before any handler has run, and a worker that lost its lease, or crashed after a
+remote call succeeded, may overlap with or precede a retry. [External
+Effects](#external-effects) lists each case. Writes that live entirely in
 PostgreSQL can commit in completion's transaction, and then happen once per task row. A
 replay, or a key reused after retention, runs the handler again, so such writes
 must check what they changed.
@@ -318,7 +320,37 @@ statement waits for the next pass.
 A panicking handler counts as a crash. The runtime does not finalize it, so the
 reaper recovers it after the lease.
 
+Each claim spends an attempt when it commits, before the worker dispatches the
+handler. So expired leases alone can exhaust the budget: with `max_attempts` 1, a
+worker that dies straight after its claim leaves a `dead` task with one
+`lease_expired` attempt, and no handler ever started. A shutdown release is the
+reverse: it gives the attempt back, so it can be repeated without limit.
+
 ## External Effects
+
+`max_attempts` bounds claims that end in failure or expiry. It does not say how
+often a remote effect happens:
+
+| What happens | Attempt | Remote effect from that attempt |
+| --- | --- | --- |
+| The worker dies, or its lease expires, after the claim and before the handler's call | Spent | None |
+| The handler fails before its call | Spent | None |
+| The call succeeds and completion commits | Spent | One |
+| The call succeeds, then the worker crashes, loses its lease or fails to commit | Spent | One, and a retry makes the call again |
+| Shutdown releases the task before the call | Given back | None |
+| Shutdown releases the task after the call | Given back | One, and the next claim makes the call again |
+
+Add the attempts up and a task can end `dead` with no effect at all, or `done`
+with several. An operator can also cancel a task before or after its call. So:
+
+- monitor `dead` tasks (`tasks_dead_total`, `queue_stats`), because nothing
+  retries them. Replay the ones whose effect must happen. Replay runs the handler
+  again with the same `task_key`, whether or not the effect already happened;
+- deduplicate at the receiver, as below, because a retry or a replay cannot know
+  whether the last call arrived;
+- once completion and an outbox command commit together, the task is finished and
+  the relay owns delivery. The command waits until the relay sends it, and the
+  relay can send it more than once.
 
 Fencing protects PostgreSQL state, not remote systems. This is a valid history:
 

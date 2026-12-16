@@ -155,6 +155,11 @@ async fn reaper_kills_exhausted_task() {
         .unwrap()
         .unwrap();
     assert_eq!(t.state.status(), TaskStatus::Dead); // Finished carries completed_at
+    // No handler ran here: the claim alone spent the only attempt.
+    let a = store::attempts(&mut conn, c.lease.task_id()).await.unwrap();
+    assert_eq!(a.len(), 1);
+    assert_eq!(common::outcome(&a[0]), Some("lease_expired"));
+    assert!(claim_one(&mut conn).await.is_none());
     db.cleanup().await;
 }
 

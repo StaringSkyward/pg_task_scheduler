@@ -733,6 +733,9 @@ impl LeaseDuration {
 
 /// How many attempts a task gets before it is marked `dead`; at least 1. Build one
 /// with `MaxAttempts::try_from(5u32)`. The default is 3.
+///
+/// A claim spends an attempt before its handler starts, so a task whose leases keep expiring can
+/// go `dead` without its handler ever running. A shutdown release gives its attempt back.
 //
 // Private `NonZeroI32` with the invariant `>= 1`, enforced by every constructor — so the
 // stored-`i32` conversion is total.

@@ -79,14 +79,24 @@ workers and the admin UI.
   per task row. Replaying a dead or cancelled task, or reusing a key after
   retention, runs the handler again, so a write must check what it changed
   instead of assuming it happens once.
-- **At-least-once external effects:** a worker can perform a remote effect and
-  crash before recording completion, and the retry performs it again. A
-  non-idempotent effect needs deduplication on the receiving side, keyed to the
-  logical effect (for example by `task_key`). Fencing by `lock_token` does not
-  replace it: it only rejects a stale write from an earlier owner, and a retry
-  carries a newer token, so it passes the fence. Tokens are ordered per task
-  row, and a `task_key` can be reused after retention, so scope a remote fence
-  to the task id.
+- **External effects can happen zero, one or several times:** `max_attempts`
+  limits attempts, not effects. A claim spends an attempt before its handler
+  starts, so a worker that dies in between, or a lease that expires, can use up
+  the budget with the handler never run: the task is `dead` with no effect. A
+  worker can also perform a remote effect and crash before recording completion,
+  and a retry then performs it again. A release at shutdown gives its attempt
+  back, so a handler can start more than `max_attempts` times.
+  - Deduplicate a non-idempotent effect on the receiving side, keyed to the
+    logical effect (for example by `task_key`). Fencing by `lock_token` does not
+    replace this: it only rejects a stale write from an earlier owner, and a
+    retry carries a newer token, so it passes the fence. Tokens are ordered per
+    task row, and a `task_key` can be reused after retention, so scope a remote
+    fence to the task id.
+  - Watch for `dead` tasks, and replay the ones whose effect must happen (see
+    [Operations](#operations)). Nothing retries a `dead` task by itself.
+  - Once a completion commits with its [outbox](#transactional-outbox) command,
+    the task is `done` and will not run again. Delivering the command is then
+    your relay's job: it delivers at least once, for as long as it keeps running.
 - **Best-effort priority:** `FOR UPDATE SKIP LOCKED` can skip a locked
   high-priority task and run a lower one. Priority applies within a queue; use
   queues to isolate work that must not starve.
@@ -612,7 +622,9 @@ DELETE FROM queue_outbox_pending WHERE outbox_id = ANY($1)
 ```
 
 A crash before that commit leaves the commands pending, so delivery is at least
-once and receivers must deduplicate by `command_key`. Publication time is not
+once and receivers must deduplicate by `command_key`. The scheduler never delivers
+or retries a command: its task is already `done`, so if the relay stops, commands
+wait in `queue_outbox_pending` until it runs again. Monitor the relay's lag. Publication time is not
 recorded. Once published, a row is kept for `Retention::outbox_published` after
 its creation; pending rows are never deleted by retention.
 

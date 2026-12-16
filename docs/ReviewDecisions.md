@@ -5009,3 +5009,24 @@ stays untouched (entry 130).
     `bulk::resume_bulk_runs_batches_read_committed_under_a_repeatable_read_default`,
     `transitions::replay_clears_an_error_committed_while_it_waits_for_the_task`,
     `maintenance::a_reaper_resumed_after_a_reclaim_closes_the_new_attempt`).
+
+### 136. A retry budget bounds attempts, not effects
+
+- **Finding:** the README and the concurrency guide promised "at-least-once"
+  external effects. That is not what a bounded retry budget gives. A claim
+  spends an attempt before its handler starts, so a lease that expires can leave
+  a task `dead` with no handler ever started.
+- **Source:** call (the plan's proposed default: keep bounded retries).
+- **Decision:** docs, and a stronger test. No retry policy changes, and the
+  atomic PostgreSQL write guarantees stand. The README, `docs/Concurrency.md` and
+  `docs/SchedulerDesign.md` now say that a remote effect can happen zero, one or
+  several times. The guide has a table of each case and whether it spends the
+  attempt. All three name what the application must do: deduplicate at the
+  receiver, monitor and replay `dead` tasks, and run the relay, which owns
+  delivery once a completion commits with its outbox command.
+- **Why:** an operator who believes "at least once" will not watch for tasks that
+  died without running.
+- **Expected behaviour:** a task with `max_attempts` 1 whose only lease expires
+  goes `dead`, with exactly one attempt, closed as `lease_expired`, and cannot be
+  claimed again (`maintenance::reaper_kills_exhausted_task`). A shutdown release
+  gives its attempt back, so releases never exhaust the budget.

@@ -410,7 +410,11 @@ back to `queued` while attempts remain, and to `dead` once `attempts` has
 reached `max_attempts`. Two CHECKs on `queue_tasks` keep the budget honest:
 `attempts <= max_attempts`, and `status <> 'queued' OR attempts < max_attempts`
 (the claim's predicate depends on it; a queued row with no attempts left would
-never run and never be cleaned up). Code never writes `status` outside these transitions.
+never run and never be cleaned up). The budget counts claims, not handler runs: a
+claim spends an attempt before dispatch, so expired leases can take a task to
+`dead` with no handler ever started, and a shutdown release gives its attempt
+back. Remote effects can therefore happen zero, one or several times
+([External Effects](Concurrency.md#external-effects)). Code never writes `status` outside these transitions.
 Cancel and replay are admin operations; workers never cancel. A cancelled
 running task's worker finds out at its next heartbeat, when the guarded
 statement matches no row.
