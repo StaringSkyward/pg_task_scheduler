@@ -426,9 +426,9 @@ changed and why.
 ### 2.9 Names only in query strings; everything escaped
 
 - **Source:** global constraints, review focus 1 and 2.
-- **Decision:** Queue and task names may contain any character, so they travel
-  only in query strings, percent-encoded. Only numeric task ids go in paths.
-  askama escapes every interpolated value.
+- **Decision:** Queue and task names may contain any character, so links carry
+  them only in query strings, percent-encoded, and forms carry them as base64.
+  Only numeric task ids go in paths. askama escapes every interpolated value.
 - **Why:** A name such as `eu/bulk & co #1` would break a path segment, and task
   data (payloads, errors, reasons, labels) is untrusted.
 - **Expected behaviour:** Links and forms for queue `eu/bulk & co #1` and task
@@ -437,6 +437,9 @@ changed and why.
   `actions::pause_form_with_url_characters`). HTML in a payload, `last_error`,
   reason or worker label renders as text (`pages::task_data_is_escaped`); the
   operator name goes through the same escaping but no test uses a hostile one.
+- **Changed by the beta review:** the forms used to carry names as plain hidden
+  fields, where a browser turns every line break into CRLF
+  ([Review decisions, entry 148](ReviewDecisions.md#148-the-forms-carry-queue-and-task-names-encoded)).
 
 ### 2.10 TLS is terminated in front
 
@@ -1197,6 +1200,11 @@ changed and why.
 - **Changed by review 2026-12-16:** the forms send the exact error as
   `error_base64`, because a browser rewrites line breaks in form values
   ([Review decisions, entry 138](ReviewDecisions.md#138-the-bulk-forms-carry-the-exact-error-encoded)).
+- **Changed by the beta review:** the forms also encode the task and queue names,
+  and a new action must say whether it is for one queue or all of them. A task
+  name with a line break cannot be typed into the box, so it gets no new bulk
+  action, and Run again is not offered after a Continue of one
+  ([Review decisions, entry 148](ReviewDecisions.md#148-the-forms-carry-queue-and-task-names-encoded)).
 - **Changed by review 09:** Continue used to re-post the filters, which started
   a new action ([Review decisions, entry 73](ReviewDecisions.md#73-admin-actions-record-the-tasks-they-changed-continue-resumes-an-action)).
 

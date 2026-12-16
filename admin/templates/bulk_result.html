@@ -8,7 +8,7 @@
 <div class="alert" role="alert"><strong>Bulk action failed</strong>: {{ error }}</div>
 <p>Batches before the failure stay applied. Continue resumes this action.</p>
 {% else if let Some(affected) = affected %}
-<p id="bulk-result">{{ affected }} {{ verb }}</p>
+<p id="bulk-result">{{ affected }} {{ done }}</p>
 {% endif %}
 {% if failure.is_some() || budget_spent %}
 {% if budget_spent %}<p>More tasks may match.</p>{% endif %}
@@ -16,18 +16,16 @@
   <input type="hidden" name="action_id" value="{{ action_id }}">
   <button type="submit">Continue</button>
 </form>
-{% else %}
+{% else if let Some(b) = again %}
 <p>Finished, or some rows were locked by other work and skipped; run again to catch them.</p>
 <form class="continue" method="post" action="{{ base }}/bulk">
-  <input type="hidden" name="action" value="{{ p.action }}">
-  <input type="hidden" name="task_name" value="{{ p.task_name }}">
-  <input type="hidden" name="queue" value="{{ p.queue }}">
-  {% if let Some(f) = p.error_filter %}<input type="hidden" name="error_filter" value="{{ f }}">{% endif %}
-  {% if let Some(e) = p.encoded_error() %}<input type="hidden" name="error_base64" value="{{ e }}">{% endif %}
-  <input type="hidden" name="confirm_name" value="{{ p.confirm_name }}">
-  <input type="hidden" name="reason" value="{{ p.reason }}">
+  {% include "bulk_fields.html" %}
+  <input type="hidden" name="confirm_name" value="{{ b.task_name() }}">
+  <input type="hidden" name="reason" value="{{ reason }}">
   <button type="submit">Run again</button>
 </form>
+{% else %}
+<p>Finished, or some rows were locked by other work and skipped.</p>
 {% endif %}
 <p><a href="{{ base }}/overview">Back to overview</a></p>
 </div>

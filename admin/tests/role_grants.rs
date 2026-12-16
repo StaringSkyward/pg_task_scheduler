@@ -647,8 +647,8 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
         "/bulk",
         &[
             ("action", "cancel"),
-            ("task_name", "bulk-cancel"),
-            ("queue", ""),
+            ("task_name_base64", "YnVsay1jYW5jZWw="),
+            ("queue_filter", "any"),
             ("confirm_name", "bulk-cancel"),
             ("reason", "smoke"),
         ],
@@ -672,8 +672,8 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
         "/bulk",
         &[
             ("action", "replay"),
-            ("task_name", "bulk-exact"),
-            ("queue", ""),
+            ("task_name_base64", "YnVsay1leGFjdA=="),
+            ("queue_filter", "any"),
             ("error_filter", "exact"),
             ("error_base64", "a25vd24="), // "known"
             ("confirm_name", "bulk-exact"),
@@ -699,8 +699,8 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
         "/bulk",
         &[
             ("action", "replay"),
-            ("task_name", "bulk-missing"),
-            ("queue", ""),
+            ("task_name_base64", "YnVsay1taXNzaW5n"),
+            ("queue_filter", "any"),
             ("error_filter", "missing"),
             ("confirm_name", "bulk-missing"),
             ("reason", "smoke"),
@@ -714,14 +714,14 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
     let r = post_form(
         app.clone(),
         "/queues/pause",
-        &[("queue", "ops-queue"), ("reason", "smoke")],
+        &[("queue_base64", "b3BzLXF1ZXVl"), ("reason", "smoke")],
     )
     .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let r = post_form(
         app.clone(),
         "/queues/resume",
-        &[("queue", "ops-queue"), ("reason", "smoke")],
+        &[("queue_base64", "b3BzLXF1ZXVl"), ("reason", "smoke")],
     )
     .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);

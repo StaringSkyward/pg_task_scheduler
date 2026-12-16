@@ -369,8 +369,11 @@ header = "X-Forwarded-User"
 
 ## Pages and routes
 
-All paths are relative to `base_path`. Queue and task names travel only in query
-strings, so any name works, `/`, `&` and `#` included.
+All paths are relative to `base_path`. In links, queue and task names travel only in
+query strings, so any name works, `/`, `&` and `#` included. In forms they are base64,
+because a browser rewrites every line break in a form value to CRLF, and names that
+differ only in their line breaks are different names. The overview and the confirm page
+show a queue name's line breaks as `\n` and `\r`, and a backslash as `\\`.
 
 | Route | What it shows or does |
 | --- | --- |
@@ -381,8 +384,8 @@ strings, so any name works, `/`, `&` and `#` included.
 | `GET /completed`, `/failed`, `/cancelled` | Done, dead and cancelled tasks, newest first. `/failed` and `/cancelled` take `task_name` and an error filter, `[&error_filter=any\|missing\|exact[&error=…]]`: `error` is only for `exact` (where an empty one matches only an empty error) and is 400 with any other mode, and an absent `error_filter` is `any`. |
 | `GET /tasks/:id` | A task, its payload, every attempt, and its admin actions. An invalid key is shown as stored, with why it is invalid. |
 | `POST /tasks/:id/cancel`, `/tasks/:id/replay` | Form posts with a `reason`; redirect back to the task. |
-| `POST /queues/pause`, `/queues/resume` | Form posts with `queue` and `reason`; redirect to the overview. |
-| `GET /bulk?action=cancel\|replay&task_name=…[&queue=…][&error_filter=any\|missing\|exact[&error=…]]`, `POST /bulk` | Confirm page with the capped match count, then one budgeted run. The error filter is for `replay` only, and `error` is only for `exact` (400 otherwise); a cancel with a `missing` or `exact` filter is 400. The forms post the error as `error_base64` (base64 of its UTF-8 text) instead of `error`, because a browser rewrites line breaks in form values; a posted `error`, or an `error_base64` that does not decode, is 400 and starts nothing. When the budget ran out, Continue posts only the `action_id` and runs more batches of the same action, for the operator who started it only (403 for anyone else, with nothing changed); otherwise Run again starts a new action with the same filters (rows locked by other work are skipped). |
+| `POST /queues/pause`, `/queues/resume` | Form posts with `queue_base64` (base64 of the name's UTF-8 text) and `reason`; redirect to the overview. A missing or malformed `queue_base64`, or a raw `queue`, is 400 and changes nothing. |
+| `GET /bulk?action=cancel\|replay&task_name=…[&queue=…][&error_filter=any\|missing\|exact[&error=…]]`, `POST /bulk` | Confirm page with the capped match count, then one budgeted run. The error filter is for `replay` only, and `error` is only for `exact` (400 otherwise); a cancel with a `missing` or `exact` filter is 400. The form posts `task_name_base64` and `error_base64` (base64 of their UTF-8 text) instead of `task_name` and `error`, and always says which queues it is for: `queue_filter=any` for all of them, or `queue_filter=exact` with a `queue_base64`. A posted raw `task_name`, `queue` or `error`, a missing or contradictory choice of queue, or a field that does not decode is an error (4xx) and starts nothing. A task name with a line break is 400 on both, because the confirmation box cannot hold it: cancel or replay its tasks from their own pages. When the budget ran out, Continue posts only the `action_id` and runs more batches of the same action, for the operator who started it only (403 for anyone else, with nothing changed); otherwise Run again starts a new action with the same filters (rows locked by other work are skipped). |
 | `GET /api/tasks/:id` | The task as JSON. `task_key` is `{"valid": "<key>"}`, or `{"invalid": {"text": "...", "error": "..."}}` when the stored key breaks the identifier rule (possible only in a database whose identifier CHECK was dropped by hand): its text, and why it is invalid. `payload` is `{"json": <arguments>}`, or `{"unreadable": {"text": "...", "error": "..."}}` when the stored payload does not parse: its text as PostgreSQL prints it, and why it does not parse. |
 | `POST /api/tasks/:id/replay` | JSON body `{"reason": "…"}`; 204, 400 if the reason is blank, or 409 if the task is not dead or cancelled. |
 | `GET /api/jobs` | Cron schedules (`cron` feature only). |
