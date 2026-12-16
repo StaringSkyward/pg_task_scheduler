@@ -895,7 +895,7 @@ scanning retained rows (see
   materialize loop that exits unexpectedly (panics or returns early) degrades
   health with its error at once, without waiting for shutdown.
   Status becomes stopped when `run_until_shutdown` returns or its future is
-  dropped; once stopped, a late loop exit cannot overwrite the status.
+  dropped, even before its first poll; once stopped, a late loop exit cannot overwrite the status.
 - **Timeouts:** set `statement_timeout` and `lock_timeout` on pool connections.
   Queue statements are short. The worker's heartbeat bounds its own
   transaction by the time left on its lease, but never raises a stricter

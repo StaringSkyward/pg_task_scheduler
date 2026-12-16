@@ -90,14 +90,25 @@ impl<P: SchedulerPool> Scheduler<P> {
     ///
     /// It has no error path. Startup and claim failures surface through
     /// [`Scheduler::health`] (`Degraded`, with `last_error`) while the runtime keeps retrying.
-    pub async fn run_until_shutdown(self, cancel: CancellationToken) {
-        let Scheduler {
-            pool,
-            registry,
-            config,
-            health_tx,
-        } = self;
-        let health = StoppedOnDrop(Arc::new(HealthTracker::new(health_tx)));
+    ///
+    /// Health is `Stopped` once the returned future has finished or been dropped, even if it was
+    /// never polled.
+    pub fn run_until_shutdown(
+        self,
+        cancel: CancellationToken,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        // Made before the future exists: an `async fn` would make it at the first poll.
+        let health = StoppedOnDrop(Arc::new(HealthTracker::new(self.health_tx)));
+        Self::run(self.pool, self.registry, self.config, health, cancel)
+    }
+
+    async fn run(
+        pool: P,
+        registry: Registry,
+        config: Config,
+        health: StoppedOnDrop,
+        cancel: CancellationToken,
+    ) {
         let config = Arc::new(config);
         let names = registry.task_names();
         let queues: Vec<_> = config

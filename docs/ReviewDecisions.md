@@ -5168,6 +5168,27 @@ stays untouched (entry 130).
   operator who started an action is not available, someone else starts a new one
   for the tasks that are left.
 
+### 143. A run that was never polled is stopped too
+
+- **Finding:** `run_until_shutdown` was an `async fn`, so the guard that latches
+  `Stopped` was made at the first poll. A future dropped before it (a `select!`
+  that resolved first, an aborted `JoinHandle`, a runtime shutting down) left
+  its health receiver at `Starting` for good.
+- **Source:** call.
+- **Decision:** `run_until_shutdown` makes the guard, then returns the future
+  that owns it. Its signature is now `-> impl Future<Output = ()> + Send +
+  'static`; callers await or spawn it as before.
+- **Expected behaviour:** the receiver ends at `Stopped` when the future is
+  - dropped, or aborted, before its first poll
+    (`runtime::builder::tests::a_run_future_dropped_before_its_first_poll_is_stopped`);
+  - aborted while running (`worker::aborted_run_stops_maintenance_and_unlistens`)
+    or dropped outside the runtime
+    (`worker::run_dropped_outside_runtime_still_unlistens`);
+  - shut down normally (`worker::worker_completes_task_and_reports_healthy`).
+
+  A late background report changes nothing
+  (`runtime::worker::tests::a_late_guard_drop_keeps_stopped`).
+
 ### 145. The consumer check tests the archive built from its own commit
 
 - **Finding:** `.github/consumer/run.sh` unpacked the first

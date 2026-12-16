@@ -316,6 +316,32 @@ mod tests {
             .unwrap()
     }
 
+    /// A run that ends before its first poll (a `select!` that resolved first, an aborted
+    /// `JoinHandle`, a runtime shutting down) ran none of its body, and is stopped all the same.
+    #[tokio::test]
+    async fn a_run_future_dropped_before_its_first_poll_is_stopped() {
+        use crate::runtime::health::HealthStatus;
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        let scheduler = builder().build().unwrap();
+        let health = scheduler.health();
+        let run = scheduler.run_until_shutdown(cancel.clone());
+        assert_eq!(health.borrow().status, HealthStatus::Starting);
+        drop(run);
+        assert_eq!(health.borrow().status, HealthStatus::Stopped);
+
+        // The test's runtime has one thread, so the spawned task has not been polled yet.
+        let scheduler = builder().build().unwrap();
+        let mut health = scheduler.health();
+        let handle = tokio::spawn(scheduler.run_until_shutdown(cancel));
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(health.borrow_and_update().status, HealthStatus::Stopped);
+        // Nothing is left to report over it: the last sender is gone.
+        assert!(health.changed().await.is_err());
+        assert_eq!(health.borrow().status, HealthStatus::Stopped);
+    }
+
     fn rejected(b: SchedulerBuilder<FakePool>) -> bool {
         matches!(b.build(), Err(SchedulerError::Config(_)))
     }

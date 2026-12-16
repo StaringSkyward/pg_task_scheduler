@@ -12,7 +12,7 @@ pub enum HealthStatus {
     /// failed, or a reaper or materializer loop exited unexpectedly. A reap failure stays until
     /// a reap pass succeeds, whatever the claims do.
     Degraded,
-    /// `run_until_shutdown` returned, or its future was dropped.
+    /// The future of `run_until_shutdown` finished or was dropped, even before its first poll.
     Stopped,
 }
 
