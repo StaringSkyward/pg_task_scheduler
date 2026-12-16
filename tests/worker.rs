@@ -2013,14 +2013,67 @@ async fn healthy_task_in_a_batch_with_a_bad_payload_runs() {
         .unwrap()
         .build()
         .unwrap();
+    let health = scheduler.health();
     let run = start(scheduler);
 
-    wait_for(&db, good, TaskStatus::Done, Duration::from_secs(20)).await;
-    // Dead-lettered on its own task, after the dispatch.
-    wait_for(&db, bad, TaskStatus::Dead, Duration::from_secs(20)).await;
+    // The bad task is dead-lettered on its own task, after the dispatch.
+    for (id, status) in [(good, "done"), (bad, "dead")] {
+        let settled = until(Duration::from_secs(20), async || {
+            db.scalar(&format!(
+                "SELECT count(*) AS n FROM queue_tasks WHERE id = {} AND status = '{status}'",
+                id.0
+            ))
+            .await
+                == 1
+        })
+        .await;
+        if !settled {
+            let seen = health.borrow().clone();
+            let pool = db.pool.status();
+            panic!(
+                "task {} is not {status} (good {}, bad {})\nhealth: {seen:?}\npool: {pool:?}\n{}",
+                id.0,
+                good.0,
+                bad.0,
+                diagnose(&db).await
+            );
+        }
+    }
 
     run.stop().await;
     db.cleanup().await;
+}
+
+/// Every task and attempt in the schema and every session that is not idle: what a task that
+/// never settled was waiting for. On a connection of its own and within 5 s, so neither a full
+/// pool nor a blocked read hides the failure it describes; a refused connection is an answer too.
+async fn diagnose(db: &TestDb) -> String {
+    let read = async {
+        let mut conn = AsyncPgConnection::establish(&common::database_url())
+            .await
+            .map_err(|e| format!("could not connect: {e}"))?;
+        diesel::sql_query(format!(
+            "SELECT concat_ws(E'\\n', \
+             (SELECT string_agg('task ' || to_jsonb(t)::text, E'\\n' ORDER BY id) \
+                FROM \"{0}\".queue_tasks t), \
+             (SELECT string_agg('attempt ' || to_jsonb(a)::text, E'\\n' ORDER BY task_id, lock_token) \
+                FROM \"{0}\".queue_task_attempts a), \
+             (SELECT format('sessions %s of %s', count(*), current_setting('max_connections')) \
+                FROM pg_stat_activity), \
+             (SELECT string_agg(format('pid=%s state=%s wait=%s/%s blocked_by=%s query=%s', pid, \
+                    state, wait_event_type, wait_event, pg_blocking_pids(pid), left(query, 100)), E'\\n') \
+                FROM pg_stat_activity WHERE state <> 'idle' AND pid <> pg_backend_pid())) AS line",
+            db.schema
+        ))
+        .get_result::<Line>(&mut conn)
+        .await
+        .map(|row| row.line)
+        .map_err(|e| format!("could not read: {e}"))
+    };
+    match tokio::time::timeout(Duration::from_secs(5), read).await {
+        Ok(Ok(text) | Err(text)) => text,
+        Err(_) => "diagnosis timed out after 5 s".to_owned(),
+    }
 }
 
 #[tokio::test]
