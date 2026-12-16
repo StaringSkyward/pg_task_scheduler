@@ -1621,7 +1621,7 @@ async fn dropped_bulk_replay_releases_locks_and_keeps_prior_batches() {
     let id = db
         .scalar("SELECT id AS n FROM queue_tasks WHERE task_name = 'a' AND status = 'dead'")
         .await;
-    db.wait_until_task_lock_held(id).await;
+    db.wait_until_task_lock_held(pid, id).await;
     resume.abort();
     let joined = resume.await;
     assert!(

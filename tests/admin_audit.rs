@@ -426,7 +426,7 @@ async fn dropped_replay_releases_task_lock_within_timeout() {
         )
         .await
     });
-    db.wait_until_task_lock_held(id).await;
+    db.wait_until_task_lock_held(pid, id).await;
     task.abort();
     let joined = task.await;
     assert!(
