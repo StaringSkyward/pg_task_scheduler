@@ -533,12 +533,13 @@ When the token passed to `run_until_shutdown` fires, the worker stops claiming
 and cancels every running handler's `ctx.cancellation`. It then waits up to
 `shutdown_timeout` for the handlers to finish.
 
-A handler that stops early returns `TaskError::interrupted()`. The task goes back
-to `queued`, due at once, and the attempt is not counted. Handlers still running
-at the timeout are dropped and their tasks released the same way, for up to 5 s
-more. A task whose release fails (for example, the database is unreachable)
-stays `running` until the reaper recovers it after the lease, and that attempt
-counts.
+A handler that stops early returns `TaskError::interrupted()`. The task goes
+back to `queued`, due at once, and the attempt is not counted. Handlers still
+running at the timeout are dropped and their tasks released the same way, for up
+to 5 s more. A task whose release fails (for example, the database is
+unreachable) stays `running` until the reaper recovers it after the lease, and
+that attempt counts. A handler dropped while its transaction is committing may
+still complete its task: see [Deploys and shutdown](#deploys-and-shutdown).
 
 Releases do not count attempts and have no limit, so `max_attempts` does not
 bound a task that hangs (for example, stuck on a remote call with no timeout):
@@ -602,8 +603,9 @@ health.
 Since the row is a periodic snapshot, it lags: a new worker reads `starting`
 until its second write, a draining worker's row is not refreshed after its
 `stopping` write (a drain longer than 3 × `registry_interval` reads as lost),
-and a write cut off at shutdown can land after the delete and re-create the row
-until it reads as lost and is pruned. See
+and a delete cut off at shutdown leaves the row until it reads as lost and is
+pruned. Rarely, an earlier write whose commit was already on its way lands after
+the delete and re-creates the row, with the same end. See
 [Admin UI decisions](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/docs/AdminUI.md#6-worker-registry).
 
 ### PostgreSQL-contained work
@@ -663,11 +665,12 @@ async fn ship_order(
 In the runtime, the whole transaction, including its commit, must finish within
 the lease: a handler holding the row lock (`lock_owned`) makes every heartbeat
 wait on it, so the lease cannot be extended meanwhile, and the worker drops a
-handler whose lease deadline passes, abandoning its transaction. A direct store
-caller that commits after `locked_until` still holds exclusive ownership, because
-the row lock keeps the reaper and every other worker away; it does not roll back,
-provided no statement, lock wait or idle gap in its transaction outlasted the lease
-left when it last called a transition. Past that the server cancels the statement or
+handler whose lease deadline passes, abandoning its transaction unless its
+`COMMIT` is already on its way. A direct store caller that commits after
+`locked_until` still holds exclusive ownership, because the row lock keeps the
+reaper and every other worker away; it does not roll back, provided no
+statement, lock wait or idle gap in its transaction outlasted the lease left
+when it last called a transition. Past that the server cancels the statement or
 ends the session, and the transaction rolls back.
 
 `lock_owned` refuses to run outside a diesel-async transaction (it returns
@@ -888,11 +891,15 @@ scanning retained rows (see
 - A task that has not stopped by the deadline is dropped mid-await. Anything it
   had already started outside PostgreSQL may have happened, so the external
   effect must be idempotent by `task_key`.
-- A dropped DB-contained handler rolls back, once any statement it is running
-  ends, if its connection came from `SchedulerPool::acquire`. One from
-  Deadpool's own `get` can stay idle in transaction, holding the task's row
-  lock. Every transition bounds its transaction before it locks, so the server
-  ends that session within the lease left at the handler's last transition call
+- A DB-contained handler dropped before it sends `COMMIT` rolls back, once any
+  statement it is running ends, if its connection came from
+  `SchedulerPool::acquire`. If `COMMIT` is already on its way, PostgreSQL may
+  still commit. With the completion in the same transaction, as in
+  [PostgreSQL-contained work](#postgresql-contained-work), the task is then
+  done, with its effect, and is not run again. A connection from Deadpool's own
+  `get` can stay idle in transaction, holding the task's row lock. Every
+  transition bounds its transaction before it locks, so the server ends that
+  session within the lease left at the handler's last transition call
   (`lock_owned` or a later one) after its last statement, which releases the
   row; then peers' reapers recover the task. The worker spawns its four
   finalizers (complete, retry, fail and release) on tasks of their own, so

@@ -26,6 +26,7 @@ use pg_task_scheduler::QueueName;
 use pg_task_scheduler::Retention;
 use pg_task_scheduler::Scheduler;
 use pg_task_scheduler::SchedulerError;
+use pg_task_scheduler::SchedulerPool;
 use pg_task_scheduler::Task;
 use pg_task_scheduler::TaskError;
 use pg_task_scheduler::TaskId;
@@ -578,6 +579,80 @@ async fn a_dropped_db_contained_handler_releases_its_row_within_the_lease() {
     assert_eq!(outcomes(&db, id).await, [Some("lease_expired")]);
     run.stop().await;
     drop(handler_pool);
+    db.cleanup().await;
+}
+
+/// Dropping a handler cannot recall a COMMIT that PostgreSQL already has. The effect and the
+/// completion then both commit, so the task is done and shutdown does not release it.
+#[tokio::test]
+async fn a_handler_dropped_during_its_commit_leaves_the_task_done() {
+    let db = TestDb::new().await;
+    // The deferred trigger makes COMMIT wait for `gate`.
+    db.install(
+        "CREATE TABLE effects (task_id BIGINT NOT NULL); CREATE TABLE gate (); \
+         CREATE FUNCTION wait_for_gate() RETURNS trigger AS $$ \
+         BEGIN PERFORM count(*) FROM gate; RETURN NULL; END $$ LANGUAGE plpgsql; \
+         CREATE CONSTRAINT TRIGGER wait_for_gate AFTER INSERT ON effects \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait_for_gate()",
+    )
+    .await;
+    let id = enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
+    let mut gate = db.lock_table("gate").await;
+    let gate_pid = common::backend_pid(&mut gate).await;
+    let pool = db.sized_pool(8);
+    let dropped = CancellationToken::new();
+    let (p, d) = (pool.clone(), dropped.clone());
+    let scheduler = Scheduler::builder(pool.clone())
+        .max_poll_interval(ms(50))
+        .shutdown_timeout(ms(20))
+        .register_task::<Job, _, _>(move |ctx, _args| {
+            let (pool, guard) = (p.clone(), d.clone().drop_guard());
+            async move {
+                let _guard = guard;
+                let mut conn = SchedulerPool::acquire(&pool)
+                    .await
+                    .map_err(TaskError::retry)?;
+                conn.transaction::<_, SchedulerError, _>(async |c| {
+                    store::lock_owned(c, &ctx.lease).await?;
+                    diesel::sql_query("INSERT INTO effects VALUES ($1)")
+                        .bind::<diesel::sql_types::BigInt, _>(ctx.lease.task_id())
+                        .execute(c)
+                        .await?;
+                    store::complete(c, &ctx.lease).await
+                })
+                .await
+                .map_err(TaskError::retry)
+            }
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+    let run = start(scheduler);
+    let committing = format!(
+        "SELECT count(*) AS n FROM pg_stat_activity \
+         WHERE query = 'COMMIT' AND {gate_pid} = ANY(pg_blocking_pids(pid))"
+    );
+    assert!(
+        until(Duration::from_secs(10), async || {
+            db.scalar(&committing).await == 1
+        })
+        .await,
+        "the handler never sent COMMIT"
+    );
+    let stop = tokio::spawn(run.stop());
+    tokio::time::timeout(Duration::from_secs(5), dropped.cancelled())
+        .await
+        .expect("shutdown never dropped the handler");
+    let effects = "SELECT count(*) AS n FROM effects";
+    assert_eq!(db.scalar(effects).await, 0, "the commit had already ended");
+
+    gate.batch_execute("COMMIT").await.unwrap();
+    stop.await.unwrap();
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    assert_eq!(db.scalar(effects).await, 1);
+    assert_eq!(outcomes(&db, id).await, [Some("done")]);
+    pool.close();
+    drop(gate);
     db.cleanup().await;
 }
 
