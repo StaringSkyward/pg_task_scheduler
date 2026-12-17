@@ -1686,6 +1686,37 @@ async fn slow_claims(db: &TestDb, delay: Duration, fail: bool) {
     .await;
 }
 
+/// Shutdown drops a claim that is still running. Its tasks must be free for other workers at once,
+/// although this process and its pool live on and nothing borrows the connection again.
+#[tokio::test]
+async fn a_claim_cut_off_by_shutdown_frees_its_tasks() {
+    let db = TestDb::new().await;
+    slow_claims(&db, ms(500), false).await;
+    enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
+    // A pool of its own: the test's queries must not recycle the worker's connections.
+    let pool = db.sized_pool(8);
+    let scheduler = Scheduler::builder(pool.clone())
+        .max_poll_interval(ms(50))
+        .register_task::<Job, _, _>(|_ctx, _args| async { Ok(()) })
+        .unwrap()
+        .build()
+        .unwrap();
+    let run = start(scheduler);
+    let free = "SELECT count(*) AS n FROM (SELECT FROM queue_tasks WHERE status = 'queued' \
+                FOR UPDATE SKIP LOCKED) t";
+    assert!(
+        until(Duration::from_secs(10), async || db.scalar(free).await == 0).await,
+        "the claim never started"
+    );
+    run.stop().await;
+    assert!(
+        until(Duration::from_secs(10), async || db.scalar(free).await == 1).await,
+        "the claim's transaction outlived the scheduler"
+    );
+    pool.close();
+    db.cleanup().await;
+}
+
 /// Each failed reap pass publishes and counts once, eagerly, while the claim loop is held in a
 /// deliberately slow claim. The test counts failed passes independently in PostgreSQL (a
 /// non-transactional sequence advanced by the BEFORE INSERT trigger that runs before the failing
@@ -2507,7 +2538,7 @@ struct PidPool {
 }
 
 impl pg_task_scheduler::SchedulerPool for PidPool {
-    type Conn = diesel_async::pooled_connection::deadpool::Object<AsyncPgConnection>;
+    type Conn = <Pool<AsyncPgConnection> as pg_task_scheduler::SchedulerPool>::Conn;
 
     async fn acquire(&self) -> Result<Self::Conn, pg_task_scheduler::PoolError> {
         if *self.deny.lock().unwrap() == Some(tokio::task::id()) {

@@ -1389,8 +1389,9 @@ async fn a_sub_microsecond_retry_delay_is_not_immediate() {
 
 /// Shutdown drops transaction futures. A connection whose transaction future was dropped must
 /// not come back from the pool inside that transaction: the next borrower's writes would sit
-/// uncommitted in it. `pool` must hold at most one connection, so the second `acquire` cannot
-/// be served by another one.
+/// uncommitted in it. Nor may its locks wait for a next borrower, which may never come after a
+/// shutdown. `pool` must hold at most one connection, so the second `acquire` cannot be served by
+/// another one.
 async fn assert_a_dropped_transaction_is_not_reused<P: SchedulerPool>(db: &TestDb, pool: P) {
     let mut conn = pool.acquire().await.unwrap();
     let pid = common::backend_pid(&mut conn).await;
@@ -1406,6 +1407,14 @@ async fn assert_a_dropped_transaction_is_not_reused<P: SchedulerPool>(db: &TestD
     }
     lock.batch_execute("COMMIT").await.unwrap();
     drop(conn);
+    let session = format!("SELECT count(*) AS n FROM pg_stat_activity WHERE pid = {pid}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.scalar(&session).await > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the pool kept the abandoned transaction open");
 
     let mut conn = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
         .await

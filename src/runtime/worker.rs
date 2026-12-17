@@ -1388,7 +1388,10 @@ async fn keep_registered<P: SchedulerPool>(
     };
     let upsert = async |reg: store::WorkerRegistration| {
         let mut conn = acquire(&pool, config.stall_timeout).await?;
-        store::upsert_worker(&mut conn, &reg).await
+        bounded(&mut conn, config.stall_timeout, async |c| {
+            store::upsert_worker(c, &reg).await
+        })
+        .await
     };
     let refresh = async || {
         let mut conn = acquire(&pool, config.stall_timeout).await?;
