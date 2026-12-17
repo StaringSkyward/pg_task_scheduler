@@ -161,12 +161,18 @@ fn decode(encoded: &str) -> Option<String> {
     String::from_utf8(bytes).ok().filter(|t| !t.contains('\0'))
 }
 
-/// An identifier for display, with the characters HTML would show alike told apart: `\n` and `\r`
-/// for line breaks, and `\\` for a backslash.
-pub(crate) fn visible(name: &str) -> String {
-    name.replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+/// A name or an error for display, with the characters a page would show alike told apart: Rust's
+/// escapes, so `\n` for a line break, `\t` for a tab, `\u{a0}` for a no-break space and `\\` for a
+/// backslash. Quotes stay as they are. The stylesheet keeps repeated spaces.
+pub(crate) fn visible(text: &str) -> String {
+    let escaped = text.escape_debug().to_string();
+    escaped.replace("\\\"", "\"").replace("\\'", "'")
+}
+
+/// Whether a task name can be typed to confirm a bulk action: a browser strips line breaks from a
+/// text input.
+pub(crate) fn can_type(task_name: &str) -> bool {
+    !task_name.contains(['\n', '\r'])
 }
 
 fn to_task(state: &AppState<impl SchedulerPool>, id: i64) -> Response {
@@ -311,7 +317,7 @@ fn bulk_of(
         action,
         filter: BulkFilter { task_name, queue },
     };
-    if !b.can_confirm() {
+    if !can_type(b.task_name()) {
         return Err(
             "This task name has a line break, which the confirmation box cannot hold. \
              Cancel or replay its tasks from their own pages.",
@@ -322,12 +328,6 @@ fn bulk_of(
 
 /// What `bulk_fields.html` and the confirm page read.
 impl Bulk {
-    /// Whether the task name can be typed to confirm: a browser strips line breaks from a text
-    /// input.
-    fn can_confirm(&self) -> bool {
-        !self.filter.task_name.as_str().contains(['\n', '\r'])
-    }
-
     fn verb(&self) -> &'static str {
         match self.action {
             BulkAction::Replay { .. } => "replay",
@@ -562,7 +562,7 @@ fn result(
         ResultPage {
             base: &state.config.base_path,
             refresh: state.config.refresh_seconds,
-            again: b.can_confirm().then_some(b),
+            again: can_type(b.task_name()).then_some(b),
             reason,
             done: match b.action {
                 BulkAction::Replay { .. } => "replayed",

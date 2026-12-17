@@ -384,8 +384,12 @@ header = "X-Forwarded-User"
 All paths are relative to `base_path`. In links, queue and task names travel only in
 query strings, so any name works, `/`, `&` and `#` included. In forms they are base64,
 because a browser rewrites every line break in a form value to CRLF, and names that
-differ only in their line breaks are different names. The overview and the confirm page
-show a queue name's line breaks as `\n` and `\r`, and a backslash as `\\`.
+differ only in their line breaks are different names.
+
+Pages show names, and errors in lists, with Rust's escapes: `\n`, `\r` and `\t`, `\\` for a
+backslash, and `\u{a0}` and the like for spaces and characters that cannot be seen. There
+are two exceptions. The confirm page shows the task name as it must be typed, and a
+task's own page shows its errors as they were written.
 
 | Route | What it shows or does |
 | --- | --- |

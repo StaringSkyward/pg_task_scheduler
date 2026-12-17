@@ -17,7 +17,7 @@
 {% endif %}
 </div>
 {% else %}
-<h2>Queued in <code>{{ queue }}</code></h2>
+<h2>Queued in <code>{{ crate::actions::visible(queue) }}</code></h2>
 {% if rows.is_empty() %}
 <div class="body"><p>Nothing queued.</p></div>
 {% else %}

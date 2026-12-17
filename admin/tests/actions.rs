@@ -1495,20 +1495,24 @@ async fn a_browser_bulk_action_on_all_queues_says_so() {
     db.cleanup().await;
 }
 
-/// The pages that start an action tell apart names that differ only in line breaks, or in a line
-/// break and a typed backslash.
+/// Text HTML would show alike, and how the pages show it. The stylesheet keeps repeated spaces.
+const LOOKALIKES: [(&str, &str); 9] = [
+    ("x\ny", "x\\ny"),
+    ("x\r\ny", "x\\r\\ny"),
+    ("x\ry", "x\\ry"),
+    ("x\\ny", "x\\\\ny"),
+    ("x y", "x y"),
+    ("x  y", "x  y"),
+    ("x\ty", "x\\ty"),
+    ("x\u{a0}y", "x\\u{a0}y"),
+    ("x\u{200b}y", "x\\u{200b}y"),
+];
+
+/// The pages that start an action tell apart queue names that HTML would show alike.
 #[tokio::test]
-async fn action_pages_show_line_breaks_in_queue_names() {
+async fn action_pages_tell_similar_queue_names_apart() {
     let db = TestDb::new().await;
-    for (i, (queue, shown)) in [
-        ("x\ny", "x\\ny"),
-        ("x\r\ny", "x\\r\\ny"),
-        ("x\ry", "x\\ry"),
-        ("x\\ny", "x\\\\ny"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (i, (queue, shown)) in LOOKALIKES.into_iter().enumerate() {
         queued(&db, "a", queue, &format!("k{i}")).await;
         let query = serde_urlencoded::to_string([("queue", queue)]).unwrap();
         let confirm = get(
@@ -1532,6 +1536,115 @@ async fn action_pages_show_line_breaks_in_queue_names() {
             overview.body
         );
     }
+    db.cleanup().await;
+}
+
+/// A failure group's error is shown the same way on the overview, the confirm page and the failed
+/// list, and each link still carries it exactly.
+#[tokio::test]
+async fn pages_tell_similar_errors_apart() {
+    let db = TestDb::new().await;
+    dead_with_errors(&db, &LOOKALIKES.map(|(error, _)| error)).await;
+    for (error, shown) in LOOKALIKES {
+        let query = serde_urlencoded::to_string([
+            ("task_name", "a"),
+            ("error_filter", "exact"),
+            ("error", error),
+        ])
+        .unwrap();
+        let overview = get(app(&db), "/").await;
+        let link = query.replace('&', "&amp;");
+        assert!(
+            overview
+                .body
+                .contains(&format!("/failed?{link}\">a</a></td><td>{shown}</td>")),
+            "{error:?}: {}",
+            overview.body
+        );
+        let confirm = get(app(&db), &format!("/bulk?action=replay&{query}")).await;
+        assert!(
+            confirm
+                .body
+                .contains(&format!("with error <code>{shown}</code>")),
+            "{error:?}: {}",
+            confirm.body
+        );
+        let failed = get(app(&db), &format!("/failed?{query}")).await;
+        assert!(
+            failed.body.contains(&format!("error <code>{shown}</code>")),
+            "{error:?}: {}",
+            failed.body
+        );
+        assert!(
+            failed.body.contains(&format!("<td>{shown}</td>")),
+            "{error:?}: {}",
+            failed.body
+        );
+    }
+    db.cleanup().await;
+}
+
+/// Every list shows queue names, task names and errors the same way as the pages that start actions.
+#[tokio::test]
+async fn lists_tell_similar_names_apart() {
+    let db = TestDb::new().await;
+    let (name, queue) = ("n\tm", "q\u{a0}r");
+    let id = queued(&db, name, queue, "queued").await;
+    for (key, status) in [("running", "running"), ("dead", "dead"), ("done", "done")] {
+        let id = queued(&db, name, queue, key).await;
+        let set = match status {
+            "running" => {
+                "locked_by = 'w', locked_until = now() + interval '1 minute', attempts = 1"
+            }
+            _ => "completed_at = now()",
+        };
+        sql(
+            &db,
+            &format!("UPDATE queue_tasks SET status = '{status}', {set} WHERE id = {id}"),
+        )
+        .await;
+    }
+    let in_queue = serde_urlencoded::to_string([("queue", queue)]).unwrap();
+    for (uri, shows_name, shows_queue) in [
+        ("/", true, true),
+        ("/queued", false, true),
+        (&*format!("/queued?{in_queue}"), true, true),
+        ("/running", true, true),
+        ("/completed", true, true),
+        ("/failed", true, true),
+        (&*format!("/tasks/{id}"), true, true),
+    ] {
+        let r = get(app(&db), uri).await;
+        assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.body);
+        assert_eq!(r.body.contains("n\\tm"), shows_name, "{uri}: {}", r.body);
+        assert_eq!(
+            r.body.contains("q\\u{a0}r"),
+            shows_queue,
+            "{uri}: {}",
+            r.body
+        );
+        for raw in [name, queue] {
+            assert!(!r.body.contains(&format!("{raw}<")), "{uri}: {}", r.body);
+        }
+    }
+    db.cleanup().await;
+}
+
+/// The overview does not offer "Replay all" for a failure group whose task name cannot be typed.
+#[tokio::test]
+async fn a_failure_group_is_replayed_only_if_its_name_can_be_typed() {
+    let db = TestDb::new().await;
+    for name in ["x\ny", "x\ry", "plain"] {
+        let id = queued(&db, name, "q", name).await;
+        kill(&db, id, "boom").await;
+    }
+    let r = get(app(&db), "/").await;
+    assert!(r.body.contains(">x\\ny</a>"), "{}", r.body);
+    assert!(r.body.contains(">x\\ry</a>"), "{}", r.body);
+    assert_eq!(r.body.matches("Replay all").count(), 1, "{}", r.body);
+    let before = r.body.split("Replay all").next().unwrap();
+    let link = before.rsplit("href=").next().unwrap();
+    assert!(link.contains("task_name=plain"), "{link}");
     db.cleanup().await;
 }
 

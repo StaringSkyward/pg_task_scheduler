@@ -26,6 +26,8 @@ use pg_task_scheduler::store::WorkerView;
 use pg_task_scheduler::store::{self};
 
 use crate::AppState;
+use crate::actions::can_type;
+use crate::actions::visible;
 use crate::db;
 use crate::health::QueueReason;
 use crate::health::QueueStatus;
@@ -77,7 +79,8 @@ struct Row {
 
 struct Group {
     link: String,
-    replay_link: String,
+    /// Only for a task name that can be typed to confirm.
+    replay_link: Option<String>,
     task_name: String,
     error: String,
     dead: String,
@@ -174,9 +177,10 @@ fn group(base: &str, g: &FailureGroup) -> Group {
     let query = serde_urlencoded::to_string(&pairs).unwrap_or_default();
     Group {
         link: format!("{base}/failed?{query}"),
-        replay_link: format!("{base}/bulk?action=replay&{query}"),
-        task_name: g.task_name.as_str().into(),
-        error: g.error.clone().unwrap_or_else(|| "—".into()),
+        replay_link: can_type(g.task_name.as_str())
+            .then(|| format!("{base}/bulk?action=replay&{query}")),
+        task_name: visible(g.task_name.as_str()),
+        error: g.error.as_deref().map_or("—".into(), visible),
         dead: count(g.dead),
         attempts: count(g.failed_attempts),
     }
@@ -321,7 +325,7 @@ fn build(o: &Overview, config: &crate::AdminConfig) -> OverviewPage {
             .no_handler
             .iter()
             .map(|n| {
-                let names: Vec<&str> = n.task_names.iter().map(|t| t.as_str()).collect();
+                let names: Vec<String> = n.task_names.iter().map(|t| visible(t.as_str())).collect();
                 (n.queue.as_str().to_owned(), names.join(", "))
             })
             .collect(),
@@ -343,7 +347,7 @@ fn build(o: &Overview, config: &crate::AdminConfig) -> OverviewPage {
 fn action_label(a: &AdminAction) -> String {
     match &a.target {
         AdminActionTarget::Schedule { name, .. } => {
-            format!("{} schedule {}", a.kind().as_str(), name.as_str())
+            format!("{} schedule {}", a.kind().as_str(), visible(name.as_str()))
         }
         _ => a.kind().as_str().to_owned(),
     }
@@ -434,8 +438,8 @@ mod tests {
             "/admin/failed?task_name=send&error_filter=missing"
         );
         assert_eq!(
-            none.replay_link,
-            "/admin/bulk?action=replay&task_name=send&error_filter=missing"
+            none.replay_link.as_deref(),
+            Some("/admin/bulk?action=replay&task_name=send&error_filter=missing")
         );
         let empty = g(Some(""));
         assert_eq!(
@@ -443,8 +447,8 @@ mod tests {
             "/admin/failed?task_name=send&error_filter=exact&error="
         );
         assert_eq!(
-            empty.replay_link,
-            "/admin/bulk?action=replay&task_name=send&error_filter=exact&error="
+            empty.replay_link.as_deref(),
+            Some("/admin/bulk?action=replay&task_name=send&error_filter=exact&error=")
         );
     }
 

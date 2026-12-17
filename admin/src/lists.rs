@@ -35,6 +35,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::AppState;
+use crate::actions::visible;
 use crate::db;
 use crate::health::fmt_duration;
 use crate::pages::ErrorPage;
@@ -120,14 +121,14 @@ async fn workers<P: SchedulerPool>(State(state): State<AppState<P>>) -> Response
             started: ts(w.started_at),
             seen: ts(w.last_seen_at),
             status: format!("{:?}", w.status).to_lowercase(),
-            last_error: w.last_error.unwrap_or_default(),
+            last_error: w.last_error.as_deref().map(visible).unwrap_or_default(),
             queues: w
                 .queues
                 .iter()
                 .map(|q| {
                     format!(
                         "{}: {} / {} slots{}",
-                        q.name.as_str(),
+                        visible(q.name.as_str()),
                         q.in_use,
                         q.limit,
                         if q.paused { " (paused)" } else { "" }
@@ -137,7 +138,7 @@ async fn workers<P: SchedulerPool>(State(state): State<AppState<P>>) -> Response
             task_names: w
                 .task_names
                 .iter()
-                .map(TaskName::as_str)
+                .map(|n| visible(n.as_str()))
                 .collect::<Vec<_>>()
                 .join(", "),
         })
@@ -213,7 +214,7 @@ async fn queued<P: SchedulerPool>(
                             "{base}/queued?{}",
                             serde_urlencoded::to_string([("queue", n)]).unwrap_or_default()
                         );
-                        (n.to_owned(), link)
+                        (visible(n), link)
                     })
                     .collect();
                 render(
@@ -267,7 +268,7 @@ async fn queued<P: SchedulerPool>(
         .map(|(t, position)| QueuedRow {
             position,
             id: t.id.0,
-            task_name: t.task_name.as_str().to_owned(),
+            task_name: visible(t.task_name.as_str()),
             priority: t.priority,
             wait: if t.due_at <= now {
                 span(t.due_at, now)
@@ -275,7 +276,7 @@ async fn queued<P: SchedulerPool>(
                 format!("due in {}", span(now, t.due_at))
             },
             attempts: format!("{} / {}", t.attempts, t.max_attempts.get()),
-            last_error: t.last_error.clone().unwrap_or_default(),
+            last_error: t.last_error.as_deref().map(visible).unwrap_or_default(),
         })
         .collect();
     let next = page
@@ -354,8 +355,8 @@ async fn running<P: SchedulerPool>(
             };
             RunningRow {
                 id: t.id.0,
-                task_name: t.task_name.as_str().to_owned(),
-                queue: t.queue.as_str().to_owned(),
+                task_name: visible(t.task_name.as_str()),
+                queue: visible(t.queue.as_str()),
                 worker,
                 attempt: format!("{} / {}", t.attempts, t.max_attempts.get()),
                 run_time: t
@@ -425,8 +426,8 @@ fn finished_rows(items: &[TaskRow]) -> Vec<FinishedRow> {
             };
             FinishedRow {
                 id: t.id.0,
-                task_name: t.task_name.as_str().to_owned(),
-                queue: t.queue.as_str().to_owned(),
+                task_name: visible(t.task_name.as_str()),
+                queue: visible(t.queue.as_str()),
                 at: at.map_or("—".into(), ts),
                 last_run: match t.attempt {
                     Some(AttemptRun {
@@ -436,7 +437,7 @@ fn finished_rows(items: &[TaskRow]) -> Vec<FinishedRow> {
                     _ => "—".into(),
                 },
                 total: at.map_or("—".into(), |c| span(t.created_at, c)),
-                error: t.last_error.clone().unwrap_or_default(),
+                error: t.last_error.as_deref().map(visible).unwrap_or_default(),
             }
         })
         .collect()
@@ -540,10 +541,10 @@ fn finished_page(
             refresh: config.refresh_seconds,
             title,
             show_error,
-            task_name: q.task_name.clone().unwrap_or_default(),
+            task_name: q.task_name.as_deref().map(visible).unwrap_or_default(),
             no_error: *error == ErrorFilter::Missing,
             error: match error {
-                ErrorFilter::Exact(e) => Some(e.clone()),
+                ErrorFilter::Exact(e) => Some(visible(e)),
                 _ => None,
             },
             rows: finished_rows(&page.items),
@@ -644,8 +645,8 @@ async fn task<P: SchedulerPool>(
     let older = |q: TaskQuery| format!("{}/tasks/{id}?{}", config.base_path, query(&[], &q));
     let none = || String::from("—");
     let (key, key_error) = match &v.task_key {
-        StoredTaskKey::Valid(k) => (k.as_str().to_owned(), None),
-        StoredTaskKey::Invalid { text, error } => (text.clone(), Some(error.to_string())),
+        StoredTaskKey::Valid(k) => (visible(k.as_str()), None),
+        StoredTaskKey::Invalid { text, error } => (visible(text), Some(error.to_string())),
     };
     let (completed, locked_by, locked_until) = match &v.state {
         TaskState::Queued => (none(), none(), none()),
