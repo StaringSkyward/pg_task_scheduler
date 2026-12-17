@@ -2109,8 +2109,8 @@ async fn healthy_task_in_a_batch_with_a_bad_payload_runs() {
     db.cleanup().await;
 }
 
-/// Every task and attempt in the schema and every session that is not idle: what a task that
-/// never settled was waiting for. On a connection of its own and within 5 s, so neither a full
+/// Every task and attempt in the schema and every session of this database that is not idle: what a
+/// task that never settled was waiting for. Other databases' queries are not ours to print. On a connection of its own and within 5 s, so neither a full
 /// pool nor a blocked read hides the failure it describes; a refused connection is an answer too.
 async fn diagnose(db: &TestDb) -> String {
     let read = async {
@@ -2127,7 +2127,8 @@ async fn diagnose(db: &TestDb) -> String {
                 FROM pg_stat_activity), \
              (SELECT string_agg(format('pid=%s state=%s wait=%s/%s blocked_by=%s query=%s', pid, \
                     state, wait_event_type, wait_event, pg_blocking_pids(pid), left(query, 100)), E'\\n') \
-                FROM pg_stat_activity WHERE state <> 'idle' AND pid <> pg_backend_pid())) AS line",
+                FROM pg_stat_activity WHERE state <> 'idle' AND pid <> pg_backend_pid() \
+                  AND datname = current_database())) AS line",
             db.schema
         ))
         .get_result::<Line>(&mut conn)
