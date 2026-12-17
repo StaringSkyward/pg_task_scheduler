@@ -601,7 +601,7 @@ async fn a_failed_attempt_count_cut_short_at_zero_shows_0_plus() {
         .layer(Extension(Operator::new("ops@example".into()).unwrap()));
     let (_, _, body) = get(capped, "/").await;
     assert!(
-        body.contains("<td>boom</td><td>1</td><td>0+</td>"),
+        body.contains("<td><code>boom</code></td><td>1</td><td>0+</td>"),
         "{body}"
     );
     sql(
@@ -610,7 +610,10 @@ async fn a_failed_attempt_count_cut_short_at_zero_shows_0_plus() {
     )
     .await;
     let (_, _, body) = get(app(&db), "/").await;
-    assert!(body.contains("<td>boom</td><td>1</td><td>0</td>"), "{body}");
+    assert!(
+        body.contains("<td><code>boom</code></td><td>1</td><td>0</td>"),
+        "{body}"
+    );
     db.cleanup().await;
 }
 

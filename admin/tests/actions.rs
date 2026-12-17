@@ -1555,9 +1555,9 @@ async fn pages_tell_similar_errors_apart() {
         let overview = get(app(&db), "/").await;
         let link = query.replace('&', "&amp;");
         assert!(
-            overview
-                .body
-                .contains(&format!("/failed?{link}\">a</a></td><td>{shown}</td>")),
+            overview.body.contains(&format!(
+                "/failed?{link}\">a</a></td><td><code>{shown}</code></td>"
+            )),
             "{error:?}: {}",
             overview.body
         );
@@ -1580,6 +1580,38 @@ async fn pages_tell_similar_errors_apart() {
             "{error:?}: {}",
             failed.body
         );
+    }
+    db.cleanup().await;
+}
+
+/// A failure group with no error, one with an empty error and one whose error is a dash look
+/// different, and each replays its own tasks.
+#[tokio::test]
+async fn the_overview_tells_a_missing_error_from_an_empty_or_dash_one() {
+    let db = TestDb::new().await;
+    dead_with_errors(&db, &["", "—", "no error"]).await;
+    let id = queued(&db, "a", "default", "none").await;
+    sql(
+        &db,
+        &format!("UPDATE queue_tasks SET status = 'dead', completed_at = now() WHERE id = {id}"),
+    )
+    .await;
+    let r = get(app(&db), "/").await;
+    for (shown, filter) in [
+        ("<small>no error</small>", "missing"),
+        ("<code></code>", "exact&amp;error="),
+        ("<code>—</code>", "exact&amp;error=%E2%80%94"),
+        ("<code>no error</code>", "exact&amp;error=no+error"),
+    ] {
+        let row = r
+            .body
+            .lines()
+            .find(|l| l.contains(&format!("<td>{shown}</td>")))
+            .unwrap_or_else(|| panic!("{shown}: {}", r.body));
+        for path in ["/failed?", "/bulk?action=replay&amp;"] {
+            let link = format!("href=\"{path}task_name=a&amp;error_filter={filter}\"");
+            assert!(row.contains(&link), "{link}: {row}");
+        }
     }
     db.cleanup().await;
 }

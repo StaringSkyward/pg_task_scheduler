@@ -82,7 +82,8 @@ struct Group {
     /// Only for a task name that can be typed to confirm.
     replay_link: Option<String>,
     task_name: String,
-    error: String,
+    /// `None` for tasks with no error, which is not an empty one.
+    error: Option<String>,
     dead: String,
     attempts: String,
 }
@@ -180,7 +181,7 @@ fn group(base: &str, g: &FailureGroup) -> Group {
         replay_link: can_type(g.task_name.as_str())
             .then(|| format!("{base}/bulk?action=replay&{query}")),
         task_name: visible(g.task_name.as_str()),
-        error: g.error.as_deref().map_or("—".into(), visible),
+        error: g.error.as_deref().map(visible),
         dead: count(g.dead),
         attempts: count(g.failed_attempts),
     }
