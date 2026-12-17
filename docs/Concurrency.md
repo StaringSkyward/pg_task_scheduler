@@ -601,7 +601,7 @@ process or stops PostgreSQL.
 runs two worker processes and a deduplicating receiver against a disposable
 PostgreSQL container, interrupts them one way at a time, and then accounts for every
 task, attempt, command and effect. It is run by hand; its header has the commands. CI
-only compiles it.
+compiles it and tests how it judges the samples, but never runs the exercise.
 
 One run, at commit `2ddd4c7`, passed all 34 of its checks. It took 28 minutes on one
 Linux machine with PostgreSQL 18.3.

@@ -12,7 +12,8 @@
 //!
 //! `STEADY_SECS` (default 180) is the steady traffic before and after each interruption. `OUT` gets
 //! the settings, every enqueue, receipt, health change and sample, the workers' logs, and the
-//! results. It exits 1 if a check fails, and leaves the database and `OUT` as they are.
+//! results. It exits 1 if a check fails, and leaves the database and `OUT` as they are. It refuses
+//! to start if `CONTAINER` is not the server that `DATABASE_URL` reaches.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -106,6 +107,9 @@ const MAX_SEED_DRAIN: f64 = 300.0;
 const MAX_BYTES: i64 = 1 << 30;
 const MAX_DETECT: f64 = 60.0;
 const MAX_RECOVER: f64 = 120.0;
+/// Between neighbouring samples: the one-second cadence and half a second for scheduling delays.
+/// Under two seconds, so one failed poll breaks it.
+const MAX_GAP: f64 = 1.5;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Args {
@@ -401,6 +405,7 @@ impl Proc {
 
 #[derive(Clone, Serialize)]
 struct Sample {
+    /// When the poll began, so that a slow one cannot narrow the gap a failed one leaves.
     at: DateTime<Utc>,
     due_age: f64,
     /// p95 enqueue to completion of the tasks completed in the last 10 s.
@@ -414,6 +419,25 @@ struct Sample {
     seeds: i64,
     bytes: i64,
     healthy: bool,
+}
+
+/// The longest time between neighbouring `times`. Only successful polls are kept in memory, so a
+/// failed or stalled one shows as a gap.
+fn longest_gap(times: impl IntoIterator<Item = DateTime<Utc>>) -> f64 {
+    let times: Vec<_> = times.into_iter().collect();
+    let gaps = times.windows(2).map(|w| secs(w[0], w[1]));
+    gaps.fold(0.0, f64::max)
+}
+
+/// The first of ten samples in a row after `from`, none missed, that are all within the steady
+/// limits.
+fn first_settled(samples: &[Sample], from: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let after: Vec<&Sample> = samples.iter().filter(|s| s.at > from).collect();
+    let ok = |s: &&Sample| s.healthy && s.due_age < MAX_DUE_AGE && s.p95 < MAX_P95;
+    after
+        .windows(10)
+        .find(|w| w.iter().all(ok) && longest_gap(w.iter().map(|s| s.at)) <= MAX_GAP)
+        .map(|w| w[0].at)
 }
 
 #[derive(Serialize)]
@@ -561,6 +585,35 @@ async fn run(program: &str, args: &[&str]) -> Result<String, Error> {
         .into());
     }
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+/// Run `during` with the server killed, and start the server again even if `during` failed.
+async fn outage<T>(
+    server: impl AsyncFn(&'static str) -> Result<(), Error>,
+    during: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    server("kill").await?;
+    let seen = during.await;
+    server("start").await?;
+    seen
+}
+
+/// Refuse to go on unless `container`, whose `pg_controldata` output is `control`, holds the
+/// server with the identifier `connected`: this exercise kills that container.
+// ponytail: a replica or a copied data directory shares its identifier; neither is disposable.
+fn same_server(container: &str, control: &str, connected: &str) -> Result<(), Error> {
+    let held = control
+        .lines()
+        .find_map(|l| l.strip_prefix("Database system identifier:"))
+        .map(str::trim);
+    if held == Some(connected) {
+        return Ok(());
+    }
+    Err(format!(
+        "CONTAINER {container} holds the server {}, but DATABASE_URL reaches {connected}",
+        held.unwrap_or("(none)")
+    )
+    .into())
 }
 
 const WAIT: Duration = Duration::from_secs(300);
@@ -736,6 +789,7 @@ impl Driver {
     }
 
     async fn sample(&self) -> Result<Sample, Error> {
+        let at = Utc::now();
         let mut conn = self.pool.get().await?;
         let stats = store::queue_stats(&mut conn).await?;
         let m: Measures = diesel::sql_query(format!(
@@ -756,7 +810,7 @@ impl Driver {
         .await?;
         let live: Vec<String> = self.live.lock().unwrap().iter().cloned().collect();
         Ok(Sample {
-            at: Utc::now(),
+            at,
             due_age: stats.oldest_due_age.map_or(0.0, |d| d.as_secs_f64()),
             p95: m.p95,
             queued: stats.queued,
@@ -775,15 +829,7 @@ impl Driver {
         until(
             "ten samples in a row within the steady limits",
             WAIT,
-            async || {
-                let state = self.state.lock().unwrap();
-                let after: Vec<&Sample> = state.samples.iter().filter(|s| s.at > from).collect();
-                let ok = |s: &&Sample| s.healthy && s.due_age < MAX_DUE_AGE && s.p95 < MAX_P95;
-                after
-                    .windows(10)
-                    .find(|w| w.iter().all(ok))
-                    .map(|w| w[0].at)
-            },
+            async || first_settled(&self.state.lock().unwrap().samples, from),
         )
         .await
     }
@@ -976,16 +1022,19 @@ impl Driver {
         }
         let workers: Vec<String> = self.live.lock().unwrap().iter().cloned().collect();
         let at = Utc::now();
-        run("docker", &["kill", container]).await?;
-        let mut detected = at;
-        for w in &workers {
-            let seen = until("every worker reports Degraded", WAIT, async || {
-                self.reported(w, "Degraded", at)
-            });
-            detected = detected.max(seen.await?);
-        }
-        sleep(OUTAGE.saturating_sub((Utc::now() - at).to_std()?)).await;
-        run("docker", &["start", container]).await?;
+        let docker = async |verb| run("docker", &[verb, container]).await.map(drop);
+        let detected = outage(docker, async {
+            let mut detected = at;
+            for w in &workers {
+                let seen = until("every worker reports Degraded", WAIT, async || {
+                    self.reported(w, "Degraded", at)
+                });
+                detected = detected.max(seen.await?);
+            }
+            sleep(OUTAGE.saturating_sub((Utc::now() - at).to_std()?)).await;
+            Ok(detected)
+        })
+        .await?;
         until("the database answers", WAIT, async || {
             self.count("SELECT 1::int8 AS n").await.ok()
         })
@@ -1246,7 +1295,15 @@ impl Driver {
             windows.push((from, c.interrupted));
             from = c.normal;
         }
-        windows.push((from, state.samples.last().map_or(from, |s| s.at)));
+        windows.push((from, Utc::now()));
+        let gap = windows
+            .iter()
+            .map(|&(a, b)| {
+                let inside = state.samples.iter().map(|s| s.at);
+                let inside = inside.filter(|at| a <= *at && *at < b);
+                longest_gap(std::iter::once(a).chain(inside).chain([b]))
+            })
+            .fold(0.0, f64::max);
         let steady = |at: DateTime<Utc>| windows.iter().any(|(a, b)| *a <= at && at < *b);
         let samples: Vec<&Sample> = state.samples.iter().filter(|s| steady(s.at)).collect();
         let due = samples.iter().map(|s| s.due_age).fold(0.0, f64::max);
@@ -1268,6 +1325,10 @@ impl Driver {
             .max();
         let n = samples.len();
         drop(state);
+        self.check(
+            gap <= MAX_GAP,
+            format!("steady samples at most {gap:.2} s apart"),
+        );
         self.check(
             due < MAX_DUE_AGE,
             format!("steady oldest due age at most {due:.2} s ({n} samples)"),
@@ -1292,6 +1353,20 @@ fn outcomes(attempts: &[AttemptRow]) -> Vec<&str> {
         .iter()
         .map(|a| a.outcome.as_deref().unwrap_or("open"))
         .collect()
+}
+
+async fn system_identifier(url: &str) -> Result<String, Error> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        id: String,
+    }
+    let mut conn = AsyncPgConnection::establish(url).await?;
+    let row: Row =
+        diesel::sql_query("SELECT system_identifier::text AS id FROM pg_control_system()")
+            .get_result(&mut conn)
+            .await?;
+    Ok(row.id)
 }
 
 async fn set_up(url: &str) -> Result<(), Error> {
@@ -1333,6 +1408,8 @@ async fn drive(url: &str) -> Result<(), Error> {
             .ok()
             .map_or(Ok(180), |s| s.parse())?,
     );
+    let control = run("docker", &["exec", &container, "pg_controldata"]).await?;
+    same_server(&container, &control, &system_identifier(url).await?)?;
     std::fs::create_dir(&out)?;
     set_up(url).await?;
 
@@ -1367,7 +1444,8 @@ async fn drive(url: &str) -> Result<(), Error> {
         "seed_published": SEED_PUBLISHED, "seed_pending": SEED_PENDING, "withheld": WITHHELD,
         "outage_s": OUTAGE.as_secs(), "connection": app_url(""),
         "limits": {"due_age_s": MAX_DUE_AGE, "p95_s": MAX_P95, "seed_drain_s": MAX_SEED_DRAIN,
-            "bytes": MAX_BYTES, "detect_s": MAX_DETECT, "recover_s": MAX_RECOVER},
+            "bytes": MAX_BYTES, "detect_s": MAX_DETECT, "recover_s": MAX_RECOVER,
+            "sample_gap_s": MAX_GAP},
     });
     println!("{settings:#}");
     d.append("settings.jsonl", &settings);
@@ -1515,4 +1593,85 @@ async fn drive(url: &str) -> Result<(), Error> {
         d.out.display()
     );
     std::process::exit(i32::from(failed > 0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(seconds: f64) -> DateTime<Utc> {
+        DateTime::UNIX_EPOCH + Duration::from_secs_f64(seconds)
+    }
+
+    fn healthy(seconds: f64) -> Sample {
+        Sample {
+            at: at(seconds),
+            due_age: 0.0,
+            p95: 0.0,
+            queued: 0,
+            running: 0,
+            dead: 0,
+            unpublished: 0,
+            overdue: 0,
+            seeds: 0,
+            bytes: 0,
+            healthy: true,
+        }
+    }
+
+    /// One healthy sample at each of `seconds`; a failed poll leaves none.
+    fn settled(seconds: impl IntoIterator<Item = f64>) -> Option<f64> {
+        let samples: Vec<Sample> = seconds.into_iter().map(healthy).collect();
+        first_settled(&samples, at(0.0)).map(|found| secs(at(0.0), found))
+    }
+
+    #[test]
+    fn ten_samples_in_a_row_are_dated_to_the_first() {
+        assert_eq!(settled((1..10).map(f64::from)), None);
+        assert_eq!(settled((1..11).map(f64::from)), Some(1.0));
+    }
+
+    #[test]
+    fn an_unhealthy_sample_starts_the_count_again() {
+        let mut samples: Vec<Sample> = (1..13).map(|s| healthy(f64::from(s))).collect();
+        samples[1].healthy = false;
+        assert_eq!(first_settled(&samples, at(0.0)), Some(at(3.0)));
+    }
+
+    #[test]
+    fn a_failed_poll_starts_the_count_again() {
+        // Polled at 1, failed at 2, then nine more: not ten in a row.
+        let polled = |last| std::iter::once(1.0).chain((3..last).map(f64::from));
+        assert_eq!(settled(polled(12)), None);
+        assert_eq!(settled(polled(13)), Some(3.0));
+    }
+
+    #[test]
+    fn a_stalled_sampler_cannot_hide_an_outage() {
+        // The review's timeline: one good sample, then none until 131.94 s.
+        let found = settled(std::iter::once(0.95).chain((0..10).map(|i| 131.94 + f64::from(i))));
+        assert_eq!(found, Some(131.94));
+        assert!(found.unwrap() > MAX_RECOVER);
+    }
+
+    #[test]
+    fn another_server_s_container_is_refused() {
+        let control = "pg_control version number:            1800\n\
+                       Database system identifier:           7712435711623655465\n";
+        assert!(same_server("c", control, "7712435711623655465").is_ok());
+        assert!(same_server("c", control, "7712435711623655466").is_err());
+        assert!(same_server("c", "", "7712435711623655465").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_detection_still_restarts_the_server() {
+        let verbs = Mutex::new(vec![]);
+        let server = async |verb| {
+            verbs.lock().unwrap().push(verb);
+            Ok(())
+        };
+        let seen = outage(server, async { Err::<(), Error>("never detected".into()) }).await;
+        assert!(seen.is_err());
+        assert_eq!(*verbs.lock().unwrap(), ["kill", "start"]);
+    }
 }

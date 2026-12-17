@@ -26,5 +26,10 @@ thiserror = "2"
 [dev-dependencies]
 tokio = { version = "1", features = ["process", "io-util", "io-std", "sync"] }
 
+# Cargo only runs an example's tests when told to.
+[[example]]
+name = "recovery"
+test = true
+
 # Standalone: not a member of the repository workspace.
 [workspace]
