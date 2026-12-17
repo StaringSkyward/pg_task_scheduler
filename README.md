@@ -888,16 +888,18 @@ scanning retained rows (see
 - A task that has not stopped by the deadline is dropped mid-await. Anything it
   had already started outside PostgreSQL may have happened, so the external
   effect must be idempotent by `task_key`.
-- A dropped DB-contained handler can leave its pooled connection idle in
-  transaction, holding the task's row lock. Every transition bounds its transaction
-  before it locks, so the server ends that session within the lease left at the
-  handler's last transition call (`lock_owned` or a later one) after its last
-  statement, which releases the row; then peers' reapers recover the task. The
-  worker spawns its four finalizers (complete, retry, fail and release) on tasks
-  of their own, so shutdown's final abort never leaves one mid-transaction.
-  Dead-lettering runs in the dispatch set, which that abort can cut off, but it
-  is bounded by `BOUND` (through `fail_owned`) like every transition, so its
-  session ends within two to three times the lease left.
+- A dropped DB-contained handler rolls back, once any statement it is running
+  ends, if its connection came from `SchedulerPool::acquire`. One from
+  Deadpool's own `get` can stay idle in transaction, holding the task's row
+  lock. Every transition bounds its transaction before it locks, so the server
+  ends that session within the lease left at the handler's last transition call
+  (`lock_owned` or a later one) after its last statement, which releases the
+  row; then peers' reapers recover the task. The worker spawns its four
+  finalizers (complete, retry, fail and release) on tasks of their own, so
+  shutdown's final abort never leaves one mid-transaction. Dead-lettering runs
+  in the dispatch set, which that abort can cut off, but it is bounded by
+  `BOUND` (through `fail_owned`) like every transition, so its session ends
+  within two to three times the lease left.
 - A release sends no notification, so another worker picks the task up within
   `max_poll_interval`.
 
@@ -1086,7 +1088,7 @@ the host set.
 | Status check after a lost transition | `stall_timeout` | PostgreSQL, as above | Treated as lost |
 | The claim loop's wait for a new listener | `max_poll_interval`, inside the claim step | Client: a oneshot receive that holds nothing | The claim proceeds, and polling covers anything the listener misses |
 | The listener's acquire | `stall_timeout` | Client, as for every acquire | The listener ends; the claim loop re-listens next cycle. `LISTEN` itself takes no relation lock. |
-| Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is treated as broken and discarded by the pool. |
+| Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is closed as it is returned to the pool, which frees its locks. |
 | Direct calls to public `store` functions | The session's own `lock_timeout` and `statement_timeout`, which transition calls then tighten from their first lease-reading statement on | PostgreSQL | **With zero (the default) session timeouts, a call's first statement, including a transition's initial lease read, can wait indefinitely.** Each rustdoc says so. |
 
 **Scope: every bound holds while PostgreSQL answers.** A connection whose server or

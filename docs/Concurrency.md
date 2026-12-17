@@ -411,13 +411,13 @@ With the `cron` feature, every scheduler also materializes due schedules, at
 most once per `max_poll_interval`, on a task and connection of its own, so a
 lock on a schedule table never delays claims. It locks one schedule row with
 `SKIP LOCKED`, inserts the occurrence with a deterministic `task_key`, and
-advances the cursor in one transaction. That transaction sets
-`idle_in_transaction_session_timeout` to 30 s, so one cut off by shutdown and
-left open on a pooled connection is ended by the server instead of holding the
-schedule row, which other schedulers skip, until the connection is recycled. It
-also sets `lock_timeout` and `statement_timeout` to 30 s, keeping a stricter
-host value, so a held table lock fails the run, which sets `Degraded`, instead
-of stalling it.
+advances the cursor in one transaction. The pool closes a connection whose
+transaction was cut off by shutdown, which frees the schedule row that other
+schedulers would skip. If the connection survives, the server ends it: the
+transaction sets `idle_in_transaction_session_timeout` to 30 s. It also sets
+`lock_timeout` and `statement_timeout` to 30 s, keeping a stricter host value,
+so a held table lock fails the run, which sets `Degraded`, instead of stalling
+it.
 
 ## Ordering and Fairness
 
@@ -484,7 +484,7 @@ the host set.
 | Status check after a lost transition | `stall_timeout` | PostgreSQL, as above | Treated as lost |
 | The claim loop's wait for a new listener | `max_poll_interval`, inside the claim step | Client: a oneshot receive that holds nothing | The claim proceeds, and polling covers anything the listener misses |
 | The listener's acquire | `stall_timeout` | Client, as for every acquire | The listener ends; the claim loop re-listens next cycle. `LISTEN` itself takes no relation lock. |
-| Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is treated as broken and discarded by the pool. |
+| Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is closed as it is returned to the pool, which frees its locks. |
 | Direct calls to public `store` functions | The session's own `lock_timeout` and `statement_timeout`, which transition calls then tighten from their first lease-reading statement on | PostgreSQL | **With zero (the default) session timeouts, a call's first statement, including a transition's initial lease read, can wait indefinitely.** Each rustdoc says so. |
 
 Every bound above holds while PostgreSQL answers. A connection whose server or

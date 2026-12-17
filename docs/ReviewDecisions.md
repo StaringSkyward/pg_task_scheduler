@@ -48,8 +48,9 @@ each entry restates its finding.
 - **The beta follow-up of 2026-12-17** was run at `90ea9e2`, the head of PR #12, in
   three passes (docs/reviews/whole-repo-review-20261217-001.md to -003.md). Entries
   154–159 cover its findings in the README, the recovery runner, the
-  release steps, the admin UI and the test diagnostics. Its finding on the saved release
-  scripts concerns files kept outside the repository, and was fixed there.
+  release steps, the admin UI and the test diagnostics. A fourth pass (-004.md), at
+  `aab30b9`, gave entries 160 and 161. The findings on the saved release
+  scripts concern files kept outside the repository, and were fixed there.
 
 It describes the code as shipped. Each entry has a source: **(user)** means the
 user decided it; **(call)** means it was a judgement call, open to change.
@@ -4986,6 +4987,8 @@ stays untouched (entry 130).
   `transitions::a_dropped_transaction_is_not_reused_by_bb8`). Against the
   removed mobc adapter the same test failed on the enqueue's visibility.
   `features = ["mobc"]` is an unknown-feature error from Cargo.
+- **Changed by entry 160:** the connection must be discarded as it is returned, not at
+  its next checkout, and the same tests now check that its session ends by itself.
 
 ### 135. A public claim must commit on its own
 
@@ -5598,3 +5601,42 @@ stays untouched (entry 130).
   suite's own SQL, and it is what names the statement that was stuck.
 - **Expected behaviour:** a query running in another database of the same server is not
   printed; one in the test database is.
+
+### 160. A connection dropped inside a transaction is closed when it is returned
+
+- **Finding:** `role_grants::each_role_does_its_own_work` failed on PostgreSQL 14 because a
+  stopped worker's registry row was not deleted. The review called the trigger unknown and
+  the effect display-only.
+- **Source:** **(user)** approved the wider fix.
+- **Cause:** shutdown drops transactions that are still running. bb8 closes such a
+  connection when it is returned. Deadpool looks only when it next lends the connection, so
+  the transaction stayed open and kept its locks while the process lived and its pool sat
+  idle. The registry row was one case. Claims were another: in a stress test on PostgreSQL
+  14, 29 of 60 shutdowns left up to 14 queued tasks locked, which other workers skip. The two
+  that were timed were freed after 30 s, the default `stall_timeout`. No work was lost.
+- **Decision:**
+  - The Deadpool adapter's `SchedulerPool::Conn` closes a connection that is dropped inside
+    a transaction. It is a type of the crate's own, no longer Deadpool's `Object`.
+  - `SchedulerPool`'s docs ask the same of a custom pool.
+  - The registry's `stopping` write sets the same timeouts as the periodic one. It had none.
+- **Suggestion not taken alone:** testing the delete grant directly and no longer expecting
+  the worker's row to go. The test now does both, but that by itself would have hidden the
+  cause.
+- **Limit:** a connection that a handler takes from Deadpool's own `get` is not covered.
+  [Entry 56](#56-a-dropped-db-contained-handlers-lock-ends-within-one-lease-of-its-last-statement)'s
+  bound still applies to it.
+- **Expected behaviour:** `transitions::a_dropped_transaction_is_not_reused` and
+  `worker::a_claim_cut_off_by_shutdown_frees_its_tasks`. Both failed before the change. With
+  it, the same stress test left no task locked in 60 shutdowns.
+
+### 161. The overview tells a missing error from any exact one
+
+- **Finding:** a failure group with no error and one whose error is `—` both showed `—`,
+  although their links replay different tasks.
+- **Source:** **(user)** approved the suggested fix.
+- **Decision:** a missing error shows as a small "no error" label. An exact one, the empty
+  one included, shows in the code style that the confirmation page already uses.
+- **Expected behaviour:**
+  `actions::the_overview_tells_a_missing_error_from_an_empty_or_dash_one`. On 2026-12-17, in
+  headless Chrome, groups with no error, an empty one, `—` and `no error` all looked
+  different.
