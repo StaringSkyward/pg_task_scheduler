@@ -411,13 +411,13 @@ With the `cron` feature, every scheduler also materializes due schedules, at
 most once per `max_poll_interval`, on a task and connection of its own, so a
 lock on a schedule table never delays claims. It locks one schedule row with
 `SKIP LOCKED`, inserts the occurrence with a deterministic `task_key`, and
-advances the cursor in one transaction. That transaction sets
-`idle_in_transaction_session_timeout` to 30 s, so one cut off by shutdown and
-left open on a pooled connection is ended by the server instead of holding the
-schedule row, which other schedulers skip, until the connection is recycled. It
-also sets `lock_timeout` and `statement_timeout` to 30 s, keeping a stricter
-host value, so a held table lock fails the run, which sets `Degraded`, instead
-of stalling it.
+advances the cursor in one transaction. The pool closes a connection whose
+transaction was cut off by shutdown, which frees the schedule row that other
+schedulers would skip. If the connection survives, the server ends it: the
+transaction sets `idle_in_transaction_session_timeout` to 30 s. It also sets
+`lock_timeout` and `statement_timeout` to 30 s, keeping a stricter host value,
+so a held table lock fails the run, which sets `Degraded`, instead of stalling
+it.
 
 ## Ordering and Fairness
 
@@ -484,7 +484,7 @@ the host set.
 | Status check after a lost transition | `stall_timeout` | PostgreSQL, as above | Treated as lost |
 | The claim loop's wait for a new listener | `max_poll_interval`, inside the claim step | Client: a oneshot receive that holds nothing | The claim proceeds, and polling covers anything the listener misses |
 | The listener's acquire | `stall_timeout` | Client, as for every acquire | The listener ends; the claim loop re-listens next cycle. `LISTEN` itself takes no relation lock. |
-| Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is treated as broken and discarded by the pool. |
+| Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is closed as it is returned to the pool, which frees its locks. |
 | Direct calls to public `store` functions | The session's own `lock_timeout` and `statement_timeout`, which transition calls then tighten from their first lease-reading statement on | PostgreSQL | **With zero (the default) session timeouts, a call's first statement, including a transition's initial lease read, can wait indefinitely.** Each rustdoc says so. |
 
 Every bound above holds while PostgreSQL answers. A connection whose server or
@@ -569,9 +569,11 @@ by a cursor, so an old pending backlog cannot make it scan unbounded.
 | Dead-lettering a poisoned row fails, is busy with another batch, or shutdown aborts it | The row stays `running`; the reaper requeues it after expiry, and a later claim poisons it again until its attempts run out. |
 | Completion committed but the response was lost | The task is `done`; nothing re-runs it. |
 | PostgreSQL unavailable | No transition happens; claim errors (and, with `cron`, materialize errors) set `Degraded`, even before the first reap pass has reported; reap errors also set `Degraded`, and persist until a reap succeeds; heartbeat and cleanup failures do not affect health. A worker with no free handler slot in any queue runs no claim cycle so it keeps its last claim result. A materializer run or a reap pass reports as soon as it ends. Workers retry without inventing local state. |
-| Graceful shutdown with handlers still running | Shutdown cancels every `ctx.cancellation` and drains for up to `shutdown_timeout`. A handler that returns `TaskError::interrupted()`, or is still running at the timeout and is dropped, has its task released: back to `queued`, due at once, the attempt not counted. Shutdown stops waiting for a release not finished within 5 s more (the database is unreachable, or a dropped DB-contained transaction still holds the row lock). The release keeps running on its own task, bounded by the lease left; if it fails, the reaper recovers that task after the lease, and the attempt counts. The server ends a dropped transaction's idle session within the lease left at its last transition call after its last statement, which releases the lock. |
+| Graceful shutdown with handlers still running | Shutdown cancels every `ctx.cancellation` and drains for up to `shutdown_timeout`. A handler that returns `TaskError::interrupted()`, or is still running at the timeout and is dropped, has its task released: back to `queued`, due at once, the attempt not counted. If the handler was dropped while a `COMMIT` that includes the completion was on its way, PostgreSQL may still commit it: the task is then `done` and is not released. Shutdown stops waiting for a release not finished within 5 s more (the database is unreachable, or a dropped DB-contained transaction still holds the row lock). The release keeps running on its own task, bounded by the lease left; if it fails, the reaper recovers that task after the lease, and the attempt counts. The server ends a dropped transaction's idle session within the lease left at its last transition call after its last statement, which releases the lock. |
 
 ## Validation Status
+
+### Automated tests
 
 The integration suite covers every requirement of the
 [testing contract](SchedulerDesign.md#testing-contract). It also covers:
@@ -588,14 +590,58 @@ retries and wakeups (`tests/pause.rs`). The race between a cancel's snapshot and
 a claim's commit is argued above, not tested: it cannot be forced
 deterministically.
 
-Not yet automated:
+Pool exhaustion inside one process is covered by
+`worker::an_exhausted_pool_reports_degraded_within_stall_timeout` and
+`worker::stalled_background_work_leaves_room_for_healthy_work`. No test kills a
+process or stops PostgreSQL.
 
-- process-kill fault injection at random points around claim, effect,
-  completion, and heartbeat;
-- database outages longer than a lease;
-- pool exhaustion (stalled reaper, retention, registry and dead-letter writes are
-  covered by `worker::stalled_background_work_leaves_room_for_healthy_work`);
-- throughput and latency at production scale.
+### Staging observation, 2026-12-16
 
-Run these with the host's PostgreSQL version, pool sizing, payload sizes, and
+[`example-app/examples/recovery.rs`](../example-app/examples/recovery.rs) does both. It
+runs two worker processes and a deduplicating receiver against a disposable
+PostgreSQL container, interrupts them one way at a time, and then accounts for every
+task, attempt, command and effect. It is run by hand; its header has the commands. CI
+compiles it and tests how it judges the samples, but never runs the exercise.
+
+One run, at commit `2ddd4c7`, passed all 34 of its checks. It took 28 minutes on one
+Linux machine with PostgreSQL 18.3.
+
+| Setting | Value |
+| --- | --- |
+| Load | 20 tasks a second, with 20 s at 40 a second; 50 ms handlers; 1 KiB payloads; one outbox command for each task |
+| Workers | two processes, each with 4 slots and a Deadpool of 16; `cron` on, with no schedules |
+| Timing | lease 30 s, heartbeat 10 s, reaper 20 s, crash retry 10 s, `tcp_user_timeout` 30 s |
+| Outbox | retention 60 s, `batch_size` 1,600; 8,000 overdue published rows and 100 old pending ones at the start; 100 new commands delivered but not acknowledged |
+| Between cases | at least 180 s of steady load |
+
+Steady limits were an oldest due age under 5 s and a 95th percentile from enqueue to
+completion under 2 s. Detection was allowed 60 s, and the return to steady 120 s.
+
+| Interruption | Detected after | Steady again after restoring | Seen |
+| --- | --- | --- | --- |
+| Worker killed (`SIGKILL`) after its claim, before any effect | 44.6 s, as `lease_expired` | at once | The other worker ran attempt 2. One effect. |
+| Worker killed after the receiver applied the effect | 40.6 s, as `lease_expired` | at once | The receiver got the key twice and applied it once. |
+| Worker frozen (`SIGSTOP`) past its lease, then resumed | 30.7 s, as `lease_expired` | at once | The other worker finished the task. The resumed one dropped its handler and went on with new work. |
+| PostgreSQL killed for 46 s with work in flight | 0.04 s, as `Degraded` on both workers | 18.7 s | The 5 tasks in flight ran again after their leases. Both workers recovered without a restart. At worst 875 tasks were queued and the oldest had been due for 6.4 s. |
+| A worker's pool held until an acquire timed out | 30.0 s, as `Degraded` | 0.9 s | The other worker carried the load. The first finished new work without a restart. |
+| Task out of attempts, then `queue::replay` | 2.0 s, in `queue_stats` | 0.9 s | No effect before the replay, one audit row, one effect after it. |
+
+- **Reconciled:** 32,309 enqueued keys were the 32,309 stored tasks, all `done`. Of
+  32,320 attempts, each was closed and no stale owner completed one. 32,316 effects
+  arrived and 32,309 were applied, one for each task. Every command arrived, the 200
+  held back included, and none was applied twice.
+- **Steady load:** the 95th percentile from enqueue to completion was 60 ms. The 8,000
+  overdue rows were gone in 40 s, and the queue's tables and indexes reached 65 MiB.
+
+What it does not show:
+
+- Capacity. The load was far below what two workers can do, and the workers, the
+  receiver and PostgreSQL shared one machine.
+- A commit whose reply was lost. 901 enqueues failed during the outage and succeeded on
+  a retry with the same key, but none of the failed calls had committed.
+- A network that goes silent, where `tcp_user_timeout` is the only bound. The killed
+  server refused connections at once, so the outage was detected at once.
+- Failover, restore, days of load, or process loss at random points in a handler.
+
+Measure those with the host's PostgreSQL version, pool sizing, payload sizes, and
 retention policy before relying on a capacity figure.

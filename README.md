@@ -5,9 +5,21 @@ using Diesel, `diesel-async`, and Tokio. PostgreSQL is the system of record for
 task state, scheduling, retries, ownership, and completion. Immediate tasks,
 scheduled tasks, and retries all use the same `due_at` mechanism.
 
-**Status: early alpha.** The API and the database schema may change in a new minor
-release (0.2.0, 0.3.0). Patch releases (0.1.x) stay compatible; see
-[Upgrading](#upgrading).
+**Status: beta.** Start with one queue whose work you could recover by hand.
+
+- **Tested:** the full test suite on PostgreSQL 14 and 18, and one recovery exercise
+  on PostgreSQL 18 with two worker processes and 20 tasks a second on a single
+  machine: killed and frozen workers, a database outage, an exhausted pool and a dead
+  task, with every task and command accounted for afterwards
+  ([what was run](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/docs/Concurrency.md#validation-status)).
+- **Not tested:** days of sustained load, failover, restore, or workers and database on
+  separate machines. Try those on your own deployment before you depend on them.
+- **Delivery:** a handler's external effect can happen zero, one or several times, so
+  the receiver must deduplicate. A `dead` task waits for you to replay it. See
+  [Guarantees](#guarantees).
+- **Compatibility:** patch releases (0.1.x) keep the API and the schema compatible. A
+  new minor release (0.2.0, 0.3.0) may change both; see [Upgrading](#upgrading).
+- **Admin UI:** a separate crate, on GitHub only for now (see [Admin UI](#admin-ui)).
 
 Requires PostgreSQL 14 or later, Rust 1.88 or later, Tokio, Diesel 2.3 and
 `diesel-async` 0.9. The migrations require a UTF8 database, and fail at once in
@@ -422,7 +434,7 @@ use pg_task_scheduler::{CancellationToken, Scheduler, TaskError};
 # #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 # struct SendEmailArgs { user_id: uuid::Uuid }
 # async fn deliver(_idempotency_key: &str, _args: SendEmailArgs) -> Result<(), std::io::Error> { Ok(()) }
-# pub async fn example(pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>) -> Result<(), Box<dyn std::error::Error>> {
+# pub async fn example(pool: impl pg_task_scheduler::SchedulerPool) -> Result<(), Box<dyn std::error::Error>> {
 let scheduler = Scheduler::builder(pool)
     .lease_duration(Duration::from_secs(60))
     .heartbeat_interval(Duration::from_secs(20))
@@ -489,7 +501,7 @@ impl Task for RebuildReport {
     type Args = serde_json::Value;
 }
 
-# async fn example(pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>) -> Result<(), Box<dyn std::error::Error>> {
+# async fn example(pool: impl pg_task_scheduler::SchedulerPool) -> Result<(), Box<dyn std::error::Error>> {
 let scheduler = Scheduler::builder(pool)
     .queue("default", NonZeroUsize::new(16).unwrap())?
     .queue("bulk", NonZeroUsize::new(4).unwrap())?
@@ -521,12 +533,13 @@ When the token passed to `run_until_shutdown` fires, the worker stops claiming
 and cancels every running handler's `ctx.cancellation`. It then waits up to
 `shutdown_timeout` for the handlers to finish.
 
-A handler that stops early returns `TaskError::interrupted()`. The task goes back
-to `queued`, due at once, and the attempt is not counted. Handlers still running
-at the timeout are dropped and their tasks released the same way, for up to 5 s
-more. A task whose release fails (for example, the database is unreachable)
-stays `running` until the reaper recovers it after the lease, and that attempt
-counts.
+A handler that stops early returns `TaskError::interrupted()`. The task goes
+back to `queued`, due at once, and the attempt is not counted. Handlers still
+running at the timeout are dropped and their tasks released the same way, for up
+to 5 s more. A task whose release fails (for example, the database is
+unreachable) stays `running` until the reaper recovers it after the lease, and
+that attempt counts. A handler dropped while its transaction is committing may
+still complete its task: see [Deploys and shutdown](#deploys-and-shutdown).
 
 Releases do not count attempts and have no limit, so `max_attempts` does not
 bound a task that hangs (for example, stuck on a remote call with no timeout):
@@ -590,8 +603,9 @@ health.
 Since the row is a periodic snapshot, it lags: a new worker reads `starting`
 until its second write, a draining worker's row is not refreshed after its
 `stopping` write (a drain longer than 3 × `registry_interval` reads as lost),
-and a write cut off at shutdown can land after the delete and re-create the row
-until it reads as lost and is pruned. See
+and a delete cut off at shutdown leaves the row until it reads as lost and is
+pruned. Rarely, an earlier write whose commit was already on its way lands after
+the delete and re-creates the row, with the same end. See
 [Admin UI decisions](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/docs/AdminUI.md#6-worker-registry).
 
 ### PostgreSQL-contained work
@@ -621,11 +635,11 @@ impl From<diesel::result::Error> for ShipError {
 }
 
 async fn ship_order(
-    pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
+    pool: impl pg_task_scheduler::SchedulerPool,
     ctx: TaskContext,
     order_id: i64,
 ) -> Result<(), TaskError> {
-    let mut conn = pool.get().await.map_err(TaskError::retry)?;
+    let mut conn = pool.acquire().await.map_err(TaskError::retry)?;
     conn.transaction::<_, ShipError, _>(async |c| {
         // Lock and validate ownership first; the reaper skips a locked row.
         store::lock_owned(c, &ctx.lease).await?;
@@ -651,11 +665,12 @@ async fn ship_order(
 In the runtime, the whole transaction, including its commit, must finish within
 the lease: a handler holding the row lock (`lock_owned`) makes every heartbeat
 wait on it, so the lease cannot be extended meanwhile, and the worker drops a
-handler whose lease deadline passes, abandoning its transaction. A direct store
-caller that commits after `locked_until` still holds exclusive ownership, because
-the row lock keeps the reaper and every other worker away; it does not roll back,
-provided no statement, lock wait or idle gap in its transaction outlasted the lease
-left when it last called a transition. Past that the server cancels the statement or
+handler whose lease deadline passes, abandoning its transaction unless its
+`COMMIT` is already on its way. A direct store caller that commits after
+`locked_until` still holds exclusive ownership, because the row lock keeps the
+reaper and every other worker away; it does not roll back, provided no
+statement, lock wait or idle gap in its transaction outlasted the lease left
+when it last called a transition. Past that the server cancels the statement or
 ends the session, and the transaction rolls back.
 
 `lock_owned` refuses to run outside a diesel-async transaction (it returns
@@ -803,14 +818,23 @@ no tasks, only a valid name. `store::paused_queues` lists the pauses.
 - If your tasks emit outbox commands, size `Retention::batch_size` for them. Task
   cleanup runs until nothing expired is left, but outbox cleanup looks at only one
   batch per pass: by default 1,000 rows every 20 s (`reaper_interval`), or 50 rows
-  a second for each scheduler on the schema. Pending rows past the retention
-  period and rows locked elsewhere use up part of that. Above that rate the table
-  grows for ever. Choose `batch_size` ≥ 2 × commands per second ×
-  `reaper_interval` in seconds ÷ schedulers: for 250 commands a second on one
-  scheduler, 10,000. In our measurement (PostgreSQL 18, 1 KB payloads) a batch of
-  10,000 took 0.2 to 0.4 s and one of 50,000 took 1 to 1.6 s; a batch must finish
-  within `stall_timeout` (30 s). Raise `batch_size` rather than shorten
-  `reaper_interval`, which also sets how often leases are reaped.
+  a second. Above that rate the table can grow for ever. Start with
+  `batch_size` = 2 × peak commands per second across the whole schema ×
+  `reaper_interval` in seconds, rounded up, and set it on every scheduler: for 250
+  commands a second, 10,000 each, even with four instances.
+  - Do not divide it by the number of schedulers. Each one scans for itself, so
+    schedulers that clean at the same moment look at the same rows, and all but
+    one of them delete nothing.
+  - The factor of 2 is an estimate. Pending rows past the retention period, rows
+    locked elsewhere and overlapping scans all use up part of a batch. Watch the
+    overdue count (see [Keeping queues healthy](#keeping-queues-healthy)) and
+    raise `batch_size` if it grows.
+  - A batch must finish well within `stall_timeout` (30 s), so measure it on your
+    data (`pg_task_scheduler_db_query_seconds{operation="cleanup"}`). In our
+    measurement (PostgreSQL 18, 1 KB payloads) a batch of 10,000 took 0.2 to 0.4 s
+    and one of 50,000 took 1 to 1.6 s.
+  - Raise `batch_size` rather than shorten `reaper_interval`, which also sets how
+    often leases are reaped.
 - A claim whose worker registers few names, among a deep backlog of due tasks
   with other names, scans past those tasks, and `next_due_in` pays the same.
   Give handler sets that do not overlap their own queues (see
@@ -845,7 +869,8 @@ SELECT count(*) FROM (
 ) overdue
 ```
 
-Up to about one `batch_size` is normal, as rows expire between passes.
+Up to about one `batch_size` is normal, as rows expire between passes. The query
+stops counting at 100,000, so read that value as "at least 100,000".
 
 The admin UI's overview turns the same signals into a status per queue, without
 scanning retained rows (see
@@ -866,16 +891,22 @@ scanning retained rows (see
 - A task that has not stopped by the deadline is dropped mid-await. Anything it
   had already started outside PostgreSQL may have happened, so the external
   effect must be idempotent by `task_key`.
-- A dropped DB-contained handler can leave its pooled connection idle in
-  transaction, holding the task's row lock. Every transition bounds its transaction
-  before it locks, so the server ends that session within the lease left at the
-  handler's last transition call (`lock_owned` or a later one) after its last
-  statement, which releases the row; then peers' reapers recover the task. The
-  worker spawns its four finalizers (complete, retry, fail and release) on tasks
-  of their own, so shutdown's final abort never leaves one mid-transaction.
-  Dead-lettering runs in the dispatch set, which that abort can cut off, but it
-  is bounded by `BOUND` (through `fail_owned`) like every transition, so its
-  session ends within two to three times the lease left.
+- A DB-contained handler dropped before it sends `COMMIT` rolls back, once any
+  statement it is running ends, if its connection came from
+  `SchedulerPool::acquire`. If `COMMIT` is already on its way, PostgreSQL may
+  still commit. With the completion in the same transaction, as in
+  [PostgreSQL-contained work](#postgresql-contained-work), the task is then
+  done, with its effect, and is not run again. A connection from Deadpool's own
+  `get` can stay idle in transaction, holding the task's row lock. Every
+  transition bounds its transaction before it locks, so the server ends that
+  session within the lease left at the handler's last transition call
+  (`lock_owned` or a later one) after its last statement, which releases the
+  row; then peers' reapers recover the task. The worker spawns its four
+  finalizers (complete, retry, fail and release) on tasks of their own, so
+  shutdown's final abort never leaves one mid-transaction. Dead-lettering runs
+  in the dispatch set, which that abort can cut off, but it is bounded by
+  `BOUND` (through `fail_owned`) like every transition, so its session ends
+  within two to three times the lease left.
 - A release sends no notification, so another worker picks the task up within
   `max_poll_interval`.
 
@@ -1064,7 +1095,7 @@ the host set.
 | Status check after a lost transition | `stall_timeout` | PostgreSQL, as above | Treated as lost |
 | The claim loop's wait for a new listener | `max_poll_interval`, inside the claim step | Client: a oneshot receive that holds nothing | The claim proceeds, and polling covers anything the listener misses |
 | The listener's acquire | `stall_timeout` | Client, as for every acquire | The listener ends; the claim loop re-listens next cycle. `LISTEN` itself takes no relation lock. |
-| Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is treated as broken and discarded by the pool. |
+| Shutdown cut-offs (the 5 s release wait, the 500 ms registry writes, the run loop's races against the shutdown token) | Fixed | Client | Unchanged. A connection whose transaction future was dropped is closed as it is returned to the pool, which frees its locks. |
 | Direct calls to public `store` functions | The session's own `lock_timeout` and `statement_timeout`, which transition calls then tighten from their first lease-reading statement on | PostgreSQL | **With zero (the default) session timeouts, a call's first statement, including a transition's initial lease read, can wait indefinitely.** Each rustdoc says so. |
 
 **Scope: every bound holds while PostgreSQL answers.** A connection whose server or

@@ -149,14 +149,42 @@ async fn replay_task<P: SchedulerPool>(
     }
 }
 
+/// Text as the forms carry it. A browser rewrites every line break in a form value to CRLF, so a
+/// raw identifier or error could come back as a different one.
+pub(crate) fn encode(text: &str) -> String {
+    BASE64.encode(text)
+}
+
+/// The text an [`encode`]d field carries, or `None` if it is not exactly that encoding.
+fn decode(encoded: &str) -> Option<String> {
+    let bytes = BASE64.decode(encoded).ok()?;
+    String::from_utf8(bytes).ok().filter(|t| !t.contains('\0'))
+}
+
+/// A name or an error for display, with the characters a page would show alike told apart: Rust's
+/// escapes, so `\n` for a line break, `\t` for a tab, `\u{a0}` for a no-break space and `\\` for a
+/// backslash. Quotes stay as they are. The stylesheet keeps repeated spaces.
+pub(crate) fn visible(text: &str) -> String {
+    let escaped = text.escape_debug().to_string();
+    escaped.replace("\\\"", "\"").replace("\\'", "'")
+}
+
+/// Whether a task name can be typed to confirm a bulk action: a browser strips line breaks from a
+/// text input.
+pub(crate) fn can_type(task_name: &str) -> bool {
+    !task_name.contains(['\n', '\r'])
+}
+
 fn to_task(state: &AppState<impl SchedulerPool>, id: i64) -> Response {
     Redirect::to(&format!("{}/tasks/{id}", state.config.base_path)).into_response()
 }
 
+/// A pause or resume: always one queue, [`encode`]d. A raw `queue` is refused, because its line
+/// breaks cannot be trusted.
 #[derive(Deserialize)]
 struct QueueForm {
-    #[serde(default)]
-    queue: String,
+    queue: Option<String>,
+    queue_base64: Option<String>,
     #[serde(default)]
     reason: String,
 }
@@ -171,8 +199,12 @@ async fn queue<P: SchedulerPool>(
         Ok(r) => r,
         Err(e) => return e,
     };
-    let Ok(queue) = QueueName::try_from(f.queue) else {
-        return fail(&state, StatusCode::BAD_REQUEST, "Invalid queue name.");
+    if f.queue.is_some() {
+        return fail(&state, StatusCode::BAD_REQUEST, RAW_FIELD);
+    }
+    let queue = f.queue_base64.as_deref().and_then(decode);
+    let Some(Ok(queue)) = queue.map(QueueName::try_from) else {
+        return fail(&state, StatusCode::BAD_REQUEST, "Invalid queue_base64.");
     };
     let mut conn = match db::acquire(&state.pool, state.config.statement_timeout).await {
         Ok(c) => c,
@@ -189,56 +221,39 @@ async fn queue<P: SchedulerPool>(
     }
 }
 
-/// Query (GET) and form (POST) fields of the bulk page; an empty `queue` means "any", and
-/// `error_filter` and `error` read as `pages::error_filter`. A form sends the error as
-/// `error_base64` instead: see [`BulkParams::decode_error`]. A POST with an `action_id`
-/// (Continue) resumes that action, and the other fields are ignored.
+const RAW_FIELD: &str =
+    "A form sends its names and error encoded. Open the action again from the overview.";
+
+/// Query fields of the confirm link: an empty or absent `queue` means "any", and `error_filter`
+/// and `error` read as `pages::error_filter`.
 #[derive(Deserialize, Default)]
 struct BulkParams {
     #[serde(default)]
-    action_id: String,
-    #[serde(default)]
     action: String,
-    #[serde(default)]
-    task_name: String,
-    #[serde(default)]
-    queue: String,
-    #[serde(default)]
+    task_name: Option<String>,
+    queue: Option<String>,
     error_filter: Option<String>,
-    #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
+    // Only a posted form has these: see `BulkForm`.
+    task_name_base64: Option<String>,
+    queue_filter: Option<String>,
+    queue_base64: Option<String>,
     error_base64: Option<String>,
+}
+
+/// Fields of the bulk page's forms. A POST with an `action_id` (Continue) resumes that action,
+/// and the other fields are ignored. A new action carries its names and error [`encode`]d, and
+/// always says which queues it is for: `queue_filter` is `any`, or `exact` with a `queue_base64`.
+#[derive(Deserialize, Default)]
+struct BulkForm {
+    #[serde(default)]
+    action_id: String,
+    #[serde(flatten)]
+    params: BulkParams,
     #[serde(default)]
     confirm_name: String,
     #[serde(default)]
     reason: String,
-}
-
-impl BulkParams {
-    /// The exact error as the forms carry it. A browser rewrites every line break in a form
-    /// value to CRLF, so a raw error could come back as a different failure group's.
-    fn encoded_error(&self) -> Option<String> {
-        self.error.as_ref().map(|e| BASE64.encode(e))
-    }
-
-    /// Read a posted form's `error_base64` into `error`, once, or give the 400 message. A posted
-    /// raw `error` is refused, because its line breaks cannot be trusted.
-    fn decode_error(&mut self) -> Result<(), &'static str> {
-        if self.error.is_some() {
-            return Err("A form sends its error as error_base64. Open the action again.");
-        }
-        if let Some(encoded) = self.error_base64.take() {
-            let error = BASE64
-                .decode(encoded)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .filter(|e| !e.contains('\0'))
-                .ok_or("Invalid error_base64.")?;
-            self.error = Some(error);
-        }
-        Ok(())
-    }
 }
 
 struct Bulk {
@@ -246,33 +261,107 @@ struct Bulk {
     filter: BulkFilter,
 }
 
-/// The form as the action it asks for, or the 400 message.
-fn parse(p: &BulkParams) -> Result<Bulk, &'static str> {
-    if p.error_base64.is_some() {
-        return Err("error_base64 is only for a posted form.");
+/// The confirm link as the action it asks for, or the 400 message.
+fn parse_link(p: &BulkParams) -> Result<Bulk, &'static str> {
+    if p.task_name_base64.is_some()
+        || p.queue_filter.is_some()
+        || p.queue_base64.is_some()
+        || p.error_base64.is_some()
+    {
+        return Err("queue_filter and the base64 fields are only for a posted form.");
     }
-    let error = error_filter(p.error_filter.as_deref(), p.error.as_deref())?;
+    let queue = p.queue.as_deref().filter(|q| !q.is_empty());
+    bulk_of(p, p.task_name.as_deref(), queue, p.error.as_deref())
+}
+
+/// A posted form as the action it asks for, or the 400 message. Each encoded field is decoded
+/// once, and one that is missing, contradictory or does not decode never widens the action.
+fn parse_form(p: &BulkParams) -> Result<Bulk, &'static str> {
+    if p.task_name.is_some() || p.queue.is_some() || p.error.is_some() {
+        return Err(RAW_FIELD);
+    }
+    let task_name = p.task_name_base64.as_deref().and_then(decode);
+    let queue = match (p.queue_filter.as_deref(), p.queue_base64.as_deref()) {
+        (Some("any"), None) => None,
+        (Some("exact"), Some(q)) => Some(decode(q).ok_or("Invalid queue_base64.")?),
+        _ => return Err("A form needs one queue, or all queues. Open the action again."),
+    };
+    let error = match p.error_base64.as_deref() {
+        Some(e) => Some(decode(e).ok_or("Invalid error_base64.")?),
+        None => None,
+    };
+    bulk_of(p, task_name.as_deref(), queue.as_deref(), error.as_deref())
+}
+
+/// The action `p` names, on the decoded names and error; no `queue` means every queue.
+fn bulk_of(
+    p: &BulkParams,
+    task_name: Option<&str>,
+    queue: Option<&str>,
+    error: Option<&str>,
+) -> Result<Bulk, &'static str> {
+    let error = error_filter(p.error_filter.as_deref(), error)?;
     let action = match (p.action.as_str(), error) {
         ("cancel", ErrorFilter::Any) => BulkAction::Cancel,
         ("cancel", _) => return Err("Cancel takes no error filter."),
         ("replay", error) => BulkAction::Replay { error },
         _ => return Err("Unknown action."),
     };
-    let task_name = TaskName::try_from(p.task_name.as_str()).map_err(|_| "Invalid task name.")?;
-    let queue = match p.queue.as_str() {
-        "" => None,
-        q => Some(QueueName::try_from(q).map_err(|_| "Invalid queue name.")?),
-    };
-    Ok(Bulk {
+    let task_name =
+        TaskName::try_from(task_name.unwrap_or_default()).map_err(|_| "Invalid task name.")?;
+    let queue = queue
+        .map(QueueName::try_from)
+        .transpose()
+        .map_err(|_| "Invalid queue name.")?;
+    let b = Bulk {
         action,
         filter: BulkFilter { task_name, queue },
-    })
+    };
+    if !can_type(b.task_name()) {
+        return Err(
+            "This task name has a line break, which the confirmation box cannot hold. \
+             Cancel or replay its tasks from their own pages.",
+        );
+    }
+    Ok(b)
 }
 
-fn verb(action: &BulkAction) -> &'static str {
-    match action {
-        BulkAction::Replay { .. } => "replay",
-        BulkAction::Cancel => "cancel",
+/// What `bulk_fields.html` and the confirm page read.
+impl Bulk {
+    fn verb(&self) -> &'static str {
+        match self.action {
+            BulkAction::Replay { .. } => "replay",
+            BulkAction::Cancel => "cancel",
+        }
+    }
+
+    fn task_name(&self) -> &str {
+        self.filter.task_name.as_str()
+    }
+
+    fn queue(&self) -> Option<&str> {
+        self.filter.queue.as_ref().map(QueueName::as_str)
+    }
+
+    fn error_filter(&self) -> &'static str {
+        match &self.action {
+            BulkAction::Replay {
+                error: ErrorFilter::Missing,
+            } => "missing",
+            BulkAction::Replay {
+                error: ErrorFilter::Exact(_),
+            } => "exact",
+            _ => "any",
+        }
+    }
+
+    fn error(&self) -> Option<&str> {
+        match &self.action {
+            BulkAction::Replay {
+                error: ErrorFilter::Exact(e),
+            } => Some(e),
+            _ => None,
+        }
     }
 }
 
@@ -281,12 +370,7 @@ fn verb(action: &BulkAction) -> &'static str {
 struct ConfirmPage<'a> {
     base: &'a str,
     refresh: u64,
-    p: &'a BulkParams,
-    verb: &'a str,
-    /// The replay matches only tasks with no error.
-    no_error: bool,
-    /// The replay matches only this exact error.
-    error: Option<&'a str>,
+    b: &'a Bulk,
     count: String,
 }
 
@@ -295,8 +379,12 @@ struct ConfirmPage<'a> {
 struct ResultPage<'a> {
     base: &'a str,
     refresh: u64,
-    p: &'a BulkParams,
-    verb: &'a str,
+    /// The action Run again would start, if it can: `None` when the failed lookup left it unknown
+    /// or its task name cannot be confirmed.
+    again: Option<&'a Bulk>,
+    /// Run again's reason: the one this action was given.
+    reason: &'a str,
+    done: &'a str,
     action_id: i64,
     affected: Option<i64>,
     budget_spent: bool,
@@ -307,7 +395,7 @@ async fn confirm<P: SchedulerPool>(
     State(state): State<AppState<P>>,
     Query(p): Query<BulkParams>,
 ) -> Response {
-    let b = match parse(&p) {
+    let b = match parse_link(&p) {
         Ok(b) => b,
         Err(m) => return fail(&state, StatusCode::BAD_REQUEST, m),
     };
@@ -324,24 +412,12 @@ async fn confirm<P: SchedulerPool>(
         })
     })
     .await;
-    let (no_error, error) = match &b.action {
-        BulkAction::Replay {
-            error: ErrorFilter::Missing,
-        } => (true, None),
-        BulkAction::Replay {
-            error: ErrorFilter::Exact(e),
-        } => (false, Some(e.as_str())),
-        _ => (false, None),
-    };
     match n {
         Ok(n) => render(
             ConfirmPage {
                 base: &state.config.base_path,
                 refresh: state.config.refresh_seconds,
-                p: &p,
-                verb: verb(&b.action),
-                no_error,
-                error,
+                b: &b,
                 count: if n >= i64::from(cap.get()) {
                     format!("{n}+")
                 } else {
@@ -357,23 +433,23 @@ async fn confirm<P: SchedulerPool>(
 async fn bulk<P: SchedulerPool>(
     State(state): State<AppState<P>>,
     op: Operator,
-    Form(mut p): Form<BulkParams>,
+    Form(f): Form<BulkForm>,
 ) -> Response {
-    if !p.action_id.is_empty() {
-        return resume(&state, &op, &p.action_id).await;
+    if !f.action_id.is_empty() {
+        return resume(&state, &op, &f.action_id).await;
     }
-    let b = match p.decode_error().and_then(|()| parse(&p)) {
+    let b = match parse_form(&f.params) {
         Ok(b) => b,
         Err(m) => return fail(&state, StatusCode::BAD_REQUEST, m),
     };
-    if p.confirm_name != p.task_name {
+    if f.confirm_name != b.task_name() {
         return fail(
             &state,
             StatusCode::BAD_REQUEST,
             "Type the task name to confirm.",
         );
     }
-    let reason = match reason(&state, &p.reason) {
+    let reason = match reason(&state, &f.reason) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -386,20 +462,18 @@ async fn bulk<P: SchedulerPool>(
         Err(e) => return db_fail(&state, e),
     };
     match store::resume_bulk(&mut conn, id, BULK_BUDGET).await {
-        Ok(Some(o)) => result(&state, &p, &b.action, id, o),
+        Ok(Some(o)) => result(&state, &b, reason.as_str(), id, o),
         Ok(None) => db_fail(
             &state,
             SchedulerError::Invariant("bulk action disappeared after start"),
         ),
-        Err(e) => bulk_failure(&state, &p, &b.action, id, e),
+        Err(e) => bulk_failure(&state, id, e),
     }
 }
 
 /// The bulk result page for a failed run, keeping the action id so Continue can retry it.
 fn bulk_failure(
     state: &AppState<impl SchedulerPool>,
-    p: &BulkParams,
-    action: &BulkAction,
     action_id: i64,
     e: SchedulerError,
 ) -> Response {
@@ -408,8 +482,9 @@ fn bulk_failure(
         ResultPage {
             base: &state.config.base_path,
             refresh: 0,
-            p,
-            verb: verb(action),
+            again: None,
+            reason: "",
+            done: "",
             action_id,
             affected: None,
             budget_spent: false,
@@ -426,9 +501,6 @@ async fn resume<P: SchedulerPool>(state: &AppState<P>, op: &Operator, id: &str) 
         return fail(state, StatusCode::BAD_REQUEST, "Invalid action id.");
     };
     let not_found = || fail(state, StatusCode::NOT_FOUND, "No bulk action has that id.");
-    // The real action and filter are unknown if the lookup fails, but the failure page only
-    // needs the id: keeping it lets Continue retry the same durable action.
-    let failure = |e| bulk_failure(state, &BulkParams::default(), &BulkAction::Cancel, id, e);
     let cap = state.config.overview.count_cap;
     let found = match db::read(&state.pool, state.config.statement_timeout, move |c| {
         Box::pin(store::admin_action(c, id, cap))
@@ -436,7 +508,8 @@ async fn resume<P: SchedulerPool>(state: &AppState<P>, op: &Operator, id: &str) 
     .await
     {
         Ok(a) => a,
-        Err(e) => return failure(e),
+        // The failure page needs only the id: keeping it lets Continue retry the same action.
+        Err(e) => return bulk_failure(state, id, e),
     };
     let Some(AdminAction {
         target:
@@ -463,41 +536,25 @@ async fn resume<P: SchedulerPool>(state: &AppState<P>, op: &Operator, id: &str) 
             ),
         );
     }
-    // The action's own fields, for the Run again form a short batch offers (no mode is `any`).
-    let (error_filter, error) = match &action {
-        BulkAction::Replay {
-            error: ErrorFilter::Missing,
-        } => (Some("missing"), None),
-        BulkAction::Replay {
-            error: ErrorFilter::Exact(e),
-        } => (Some("exact"), Some(e.clone())),
-        _ => (None, None),
-    };
-    let p = BulkParams {
-        action: verb(&action).into(),
-        task_name: task_name.as_str().into(),
-        queue: queue.map(|q| q.as_str().into()).unwrap_or_default(),
-        error_filter: error_filter.map(str::to_owned),
-        error,
-        confirm_name: task_name.as_str().into(),
-        reason,
-        ..Default::default()
+    let b = Bulk {
+        action,
+        filter: BulkFilter { task_name, queue },
     };
     let mut conn = match db::acquire(&state.pool, state.config.statement_timeout).await {
         Ok(c) => c,
-        Err(e) => return bulk_failure(state, &p, &action, id, e),
+        Err(e) => return bulk_failure(state, id, e),
     };
     match store::resume_bulk(&mut conn, id, BULK_BUDGET).await {
-        Ok(Some(o)) => result(state, &p, &action, id, o),
+        Ok(Some(o)) => result(state, &b, &reason, id, o),
         Ok(None) => not_found(),
-        Err(e) => bulk_failure(state, &p, &action, id, e),
+        Err(e) => bulk_failure(state, id, e),
     }
 }
 
 fn result(
     state: &AppState<impl SchedulerPool>,
-    p: &BulkParams,
-    action: &BulkAction,
+    b: &Bulk,
+    reason: &str,
     action_id: i64,
     o: BulkOutcome,
 ) -> Response {
@@ -505,8 +562,9 @@ fn result(
         ResultPage {
             base: &state.config.base_path,
             refresh: state.config.refresh_seconds,
-            p,
-            verb: match action {
+            again: can_type(b.task_name()).then_some(b),
+            reason,
+            done: match b.action {
                 BulkAction::Replay { .. } => "replayed",
                 BulkAction::Cancel => "cancelled",
             },
@@ -524,7 +582,7 @@ mod tests {
     use super::*;
 
     fn parsed(query: &str) -> Result<BulkAction, &'static str> {
-        parse(&serde_urlencoded::from_str::<BulkParams>(query).unwrap()).map(|b| b.action)
+        parse_link(&serde_urlencoded::from_str::<BulkParams>(query).unwrap()).map(|b| b.action)
     }
 
     #[test]
@@ -576,16 +634,18 @@ mod tests {
     // The budget-spent branch needs 500+ rows and the fixed 10 s budget to reach end to end.
     #[test]
     fn budget_spent_result_offers_continue() {
-        let p = BulkParams {
+        let b = parse_link(&BulkParams {
             action: "cancel".into(),
-            task_name: "a".into(),
+            task_name: Some("a".into()),
             ..Default::default()
-        };
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
         let html = ResultPage {
             base: "",
             refresh: 0,
-            p: &p,
-            verb: "cancelled",
+            again: Some(&b),
+            reason: "r",
+            done: "cancelled",
             action_id: 7,
             affected: Some(500),
             budget_spent: true,
@@ -597,6 +657,6 @@ mod tests {
         assert!(!html.contains("Run again"), "{html}");
         // Continue posts only the action id, so it resumes that action.
         assert!(html.contains("name=\"action_id\" value=\"7\""), "{html}");
-        assert!(!html.contains("name=\"task_name\""), "{html}");
+        assert!(!html.contains("name=\"task_name_base64\""), "{html}");
     }
 }

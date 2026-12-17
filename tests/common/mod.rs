@@ -549,18 +549,15 @@ impl TestDb {
         .expect("task row lock was not released within 20 s");
     }
 
-    /// Poll until another transaction holds `id`'s row lock, bounded to 20 s.
-    pub async fn wait_until_task_lock_held(&self, id: i64) {
-        tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            loop {
-                if !self.task_lock_is_free(id).await {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("task row lock was never held within 20 s");
+    /// Wait until backend `pid` is blocked on some lock, then check that `id`'s row lock is taken.
+    /// Probing before then could take the lock itself, and a `SKIP LOCKED` statement that ran
+    /// meanwhile would skip the row and never hold it.
+    pub async fn wait_until_task_lock_held(&self, pid: i32, id: i64) {
+        self.wait_until_lock_blocked(pid).await;
+        assert!(
+            !self.task_lock_is_free(id).await,
+            "backend {pid} is blocked without holding task {id}'s row lock"
+        );
     }
 
     /// Poll until the server no longer lists `pid` in `pg_stat_activity`, bounded to 20 s.

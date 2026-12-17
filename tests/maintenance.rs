@@ -624,6 +624,127 @@ async fn cleanup_outbox_deletion_budget_bounds_one_call() {
     db.cleanup().await;
 }
 
+#[derive(diesel::QueryableByName)]
+struct WindowRow {
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    deleted: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    scanned: i64,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>)]
+    last_created_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+    last_id: Option<i64>,
+}
+
+/// Eight passes by four schedulers whose outbox windows overlap completely: in each pass all four
+/// run the cleanup statement before any of them commits. 200 published rows become overdue before
+/// every pass, on top of 600 at the start, which also has 20 pending ones among them. Returns the
+/// published rows left after each pass.
+async fn overlapping_outbox_passes(batch: i64) -> Vec<i64> {
+    const SCHEDULERS: usize = 4;
+    let db = TestDb::new().await;
+    let mut conn = db.pool.get().await.unwrap();
+    // `created_at` follows `g`, so every arrival is newer than the rows before it.
+    let insert = |keys: &str, range: std::ops::Range<i64>, pending: bool| {
+        common::with_outbox(
+            &format!(
+                "INSERT INTO queue_outbox (task_id, command_key, created_at) \
+                 SELECT g, '{keys}' || g, now() - interval '9 days' + g * interval '1 second' \
+                 FROM generate_series({}, {}) AS g",
+                range.start,
+                range.end - 1
+            ),
+            pending,
+        )
+    };
+    exec(&mut conn, &insert("pending", 290..310, true)).await;
+    exec(&mut conn, &insert("published", 1000..1600, false)).await;
+
+    let mut schedulers = Vec::new();
+    for _ in 0..SCHEDULERS {
+        schedulers.push((db.pool.get().await.unwrap(), None));
+    }
+    let (mut resumed, mut left) = (0, Vec::new());
+    let mut published = 600;
+    for pass in 0..8 {
+        exec(
+            &mut conn,
+            &insert("published", 1600 + pass * 200..1800 + pass * 200, false),
+        )
+        .await;
+        published += 200;
+        let mut deleted = 0;
+        for (conn, cursor) in &mut schedulers {
+            conn.batch_execute("BEGIN").await.unwrap();
+            // As `cleanup_outbox_window`: resume after the last full window, else start over.
+            let window: WindowRow = match *cursor {
+                Some((created_at, id)) => {
+                    resumed += 1;
+                    diesel::sql_query(store::CLEANUP_OUTBOX_AFTER)
+                        .bind::<diesel::sql_types::Interval, _>(days(7))
+                        .bind::<diesel::sql_types::BigInt, _>(batch)
+                        .bind::<diesel::sql_types::Timestamptz, _>(created_at)
+                        .bind::<diesel::sql_types::BigInt, _>(id)
+                        .get_result(conn)
+                        .await
+                        .unwrap()
+                }
+                None => diesel::sql_query(store::CLEANUP_OUTBOX)
+                    .bind::<diesel::sql_types::Interval, _>(days(7))
+                    .bind::<diesel::sql_types::BigInt, _>(batch)
+                    .get_result(conn)
+                    .await
+                    .unwrap(),
+            };
+            assert!(window.scanned <= batch);
+            *cursor = (window.scanned == batch)
+                .then(|| window.last_created_at.zip(window.last_id))
+                .flatten();
+            deleted += window.deleted;
+        }
+        for (conn, _) in &mut schedulers {
+            conn.batch_execute("COMMIT").await.unwrap();
+        }
+        let now = db
+            .scalar("SELECT count(*) AS n FROM queue_outbox WHERE command_key LIKE 'published%'")
+            .await;
+        // Each reported delete removed a row of its own, however the windows overlapped.
+        assert_eq!(deleted, published - now, "a row was counted twice");
+        published = now;
+        left.push(now);
+    }
+    assert!(resumed > 0, "the cursor statement never ran");
+    assert_eq!(
+        db.scalar(
+            "SELECT count(*) AS n FROM queue_outbox JOIN queue_outbox_pending ON outbox_id = id \
+             WHERE command_key IN (SELECT 'pending' || g FROM generate_series(290, 309) AS g)"
+        )
+        .await,
+        20,
+        "a pending command was deleted"
+    );
+    drop((conn, schedulers));
+    db.cleanup().await;
+    left
+}
+
+fn days(n: i32) -> diesel::pg::data_types::PgInterval {
+    diesel::pg::data_types::PgInterval::from_days(n)
+}
+
+/// Schedulers that clean at the same moment look at the same rows, so their batches do not add
+/// up. README's sizing formula must therefore hold for one scheduler alone: 2 × 200 arrivals a
+/// pass = 400 drains the backlog however the four passes line up. (Divided between them, 100
+/// each, the backlog grows by 100 a pass; that is not asserted, so that cleanup may improve.)
+#[tokio::test]
+async fn the_documented_outbox_batch_drains_when_every_scheduler_overlaps() {
+    let left = overlapping_outbox_passes(400).await;
+    assert!(
+        left.ends_with(&[0, 0]),
+        "published rows left after each pass: {left:?}"
+    );
+}
+
 #[tokio::test]
 async fn replay_requeues_dead_task_and_audits() {
     let db = TestDb::new().await;

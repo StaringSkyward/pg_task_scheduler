@@ -246,7 +246,7 @@ async fn pause_and_resume_queue_via_forms() {
     let r = post(
         app(&db),
         "/queues/pause",
-        &[("queue", "email"), ("reason", "deploy")],
+        &[("queue_base64", "ZW1haWw="), ("reason", "deploy")],
     )
     .await;
     assert_eq!(
@@ -263,7 +263,7 @@ async fn pause_and_resume_queue_via_forms() {
     let r = post(
         app(&db),
         "/queues/resume",
-        &[("queue", "email"), ("reason", "done")],
+        &[("queue_base64", "ZW1haWw="), ("reason", "done")],
     )
     .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
@@ -271,7 +271,7 @@ async fn pause_and_resume_queue_via_forms() {
     let r = post(
         app(&db),
         "/queues/pause",
-        &[("queue", "email"), ("reason", "")],
+        &[("queue_base64", "ZW1haWw="), ("reason", "")],
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
@@ -287,7 +287,8 @@ async fn bulk_requires_typed_name() {
         "/bulk",
         &[
             ("action", "cancel"),
-            ("task_name", "a"),
+            ("task_name_base64", "YQ=="), // "a"
+            ("queue_filter", "any"),
             ("confirm_name", "b"),
             ("reason", "r"),
         ],
@@ -325,8 +326,8 @@ async fn bulk_cancel_runs_and_offers_rerun() {
         "/bulk",
         &[
             ("action", "cancel"),
-            ("task_name", "a"),
-            ("queue", ""),
+            ("task_name_base64", "YQ=="), // "a"
+            ("queue_filter", "any"),
             ("confirm_name", "a"),
             ("reason", "cleanup"),
         ],
@@ -348,7 +349,7 @@ async fn bulk_cancel_runs_and_offers_rerun() {
         r.body
     );
     assert!(
-        r.body.contains("name=\"task_name\" value=\"a\""),
+        r.body.contains("name=\"task_name_base64\" value=\"YQ==\""),
         "{}",
         r.body
     );
@@ -403,8 +404,9 @@ async fn bulk_cancel_runs_and_offers_rerun() {
         "/bulk",
         &[
             ("action", "replay"),
-            ("task_name", "other"),
-            ("queue", "default"),
+            ("task_name_base64", "b3RoZXI="), // "other"
+            ("queue_filter", "exact"),
+            ("queue_base64", "ZGVmYXVsdA=="), // "default"
             ("error_filter", "exact"),
             ("error_base64", "Ym9vbSA8Yj4="),
             ("confirm_name", "other"),
@@ -414,7 +416,8 @@ async fn bulk_cancel_runs_and_offers_rerun() {
     .await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(
-        r.body.contains("name=\"queue\" value=\"default\""),
+        r.body
+            .contains("name=\"queue_base64\" value=\"ZGVmYXVsdA==\""),
         "{}",
         r.body
     );
@@ -452,8 +455,8 @@ async fn a_failed_bulk_run_offers_continue() {
         "/bulk",
         &[
             ("action", "cancel"),
-            ("task_name", "a"),
-            ("queue", ""),
+            ("task_name_base64", "YQ=="), // "a"
+            ("queue_filter", "any"),
             ("confirm_name", "a"),
             ("reason", "cleanup"),
         ],
@@ -528,8 +531,8 @@ async fn a_failed_continue_still_offers_continue() {
         "/bulk",
         &[
             ("action", "cancel"),
-            ("task_name", "a"),
-            ("queue", ""),
+            ("task_name_base64", "YQ=="), // "a"
+            ("queue_filter", "any"),
             ("confirm_name", "a"),
             ("reason", "cleanup"),
         ],
@@ -623,8 +626,8 @@ async fn a_failed_continue_lookup_still_offers_continue() {
         "/bulk",
         &[
             ("action", "cancel"),
-            ("task_name", "a"),
-            ("queue", ""),
+            ("task_name_base64", "YQ=="), // "a"
+            ("queue_filter", "any"),
             ("confirm_name", "a"),
             ("reason", "cleanup"),
         ],
@@ -820,7 +823,7 @@ async fn continue_resumes_the_same_action() {
     // That call came back short: Run again starts a new action with the same filters.
     assert!(r.body.contains("Run again"), "{}", r.body);
     assert!(
-        r.body.contains("name=\"task_name\" value=\"a\""),
+        r.body.contains("name=\"task_name_base64\" value=\"YQ==\""),
         "{}",
         r.body
     );
@@ -915,7 +918,8 @@ async fn only_the_operator_who_started_an_action_can_continue_it() {
         "/bulk",
         &[
             ("action", "cancel"),
-            ("task_name", "a"),
+            ("task_name_base64", "YQ=="), // "a"
+            ("queue_filter", "any"),
             ("confirm_name", "a"),
             ("reason", "mine"),
         ],
@@ -960,7 +964,7 @@ async fn forms_work_under_base_path() {
     let r = post(
         app,
         "/admin/queues/pause",
-        &[("queue", "q"), ("reason", "x")],
+        &[("queue_base64", "cQ=="), ("reason", "x")],
     )
     .await;
     assert_eq!(r.location, "/admin/overview");
@@ -973,19 +977,12 @@ async fn pause_form_with_url_characters() {
     let name = "eu/bulk & co #1";
     queued(&db, "a", name, "k1").await;
     let page = get(app(&db), "/").await;
-    // Find the pause form for this queue and replay its hidden field as a browser would.
-    let form = page
-        .body
-        .split("<form")
-        .find(|f| f.contains("/queues/pause"))
-        .expect("pause form");
-    assert!(form.contains("value=\"eu/bulk &amp; co #1\""), "{form}");
-    let r = post(
-        app(&db),
-        "/queues/pause",
-        &[("queue", name), ("reason", "x")],
-    )
-    .await;
+    // Submit this queue's pause form as a browser would.
+    let start = page.body.find("action=\"/queues/pause\"").unwrap();
+    let start = page.body[..start].rfind("<form").unwrap();
+    let end = start + page.body[start..].find("</form>").unwrap();
+    let form = &page.body[start..end];
+    let r = submit_to(app(&db), "/queues/pause", form, &[("reason", "x")]).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     let mut conn = db.pool.get().await.unwrap();
     let p = store::paused_queues(&mut conn).await.unwrap();
@@ -1004,7 +1001,7 @@ async fn overview_offers_resume_and_replay_all() {
     post(
         app(&db),
         "/queues/pause",
-        &[("queue", "email"), ("reason", "x")],
+        &[("queue_base64", "ZW1haWw="), ("reason", "x")],
     )
     .await;
     let page = get(app(&db), "/").await;
@@ -1025,10 +1022,10 @@ async fn overview_offers_resume_and_replay_all() {
     db.cleanup().await;
 }
 
-/// The fields a browser submits for the page's last form: its hidden inputs, and `typed`. The HTML
-/// parser reads CRLF and CR in the page source as LF, and form submission then sends every line
-/// break as CRLF, so a raw line break in a hidden value never arrives as it was rendered.
-fn browser_fields(body: &str, typed: &[(&str, &str)]) -> Vec<(String, String)> {
+/// The fields a browser submits for the last form in `html`: its hidden inputs, and `typed`. The
+/// HTML parser reads CRLF and CR in the page source as LF, and form submission then sends every
+/// line break as CRLF, so a raw line break in a hidden value never arrives as it was rendered.
+fn browser_fields(html: &str, typed: &[(&str, &str)]) -> Vec<(String, String)> {
     let attr = |tag: &str, name: &str| {
         let start = format!("{name}=\"");
         let value = tag.split_once(&start)?.1.split_once('"')?.0;
@@ -1044,7 +1041,7 @@ fn browser_fields(body: &str, typed: &[(&str, &str)]) -> Vec<(String, String)> {
                 .replace('\n', "\r\n"),
         )
     };
-    let form = body.rsplit_once("<form").expect("a form").1;
+    let form = html.rsplit_once("<form").expect("a form").1;
     form.split("<input ")
         .skip(1)
         .filter(|tag| tag.starts_with("type=\"hidden\""))
@@ -1053,11 +1050,16 @@ fn browser_fields(body: &str, typed: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Submit the page's last form as a browser would.
-async fn submit(app: Router, page: &Res, typed: &[(&str, &str)]) -> Res {
-    let fields = browser_fields(&page.body, typed);
+/// Submit the last form in `html` as a browser would.
+async fn submit_to(app: Router, uri: &str, html: &str, typed: &[(&str, &str)]) -> Res {
+    let fields = browser_fields(html, typed);
     let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (&**k, &**v)).collect();
-    post(app, "/bulk", &fields).await
+    post(app, uri, &fields).await
+}
+
+/// Submit the bulk page's last form as a browser would.
+async fn submit(app: Router, page: &Res, typed: &[(&str, &str)]) -> Res {
+    submit_to(app, "/bulk", &page.body, typed).await
 }
 
 /// One dead `a` task per error, in order; returns their ids.
@@ -1208,7 +1210,8 @@ async fn a_malformed_posted_error_starts_nothing() {
             "/bulk",
             &[
                 ("action", "replay"),
-                ("task_name", "a"),
+                ("task_name_base64", "YQ=="), // "a"
+                ("queue_filter", "any"),
                 ("error_filter", "exact"),
                 (field, value),
                 ("confirm_name", "a"),
@@ -1231,5 +1234,497 @@ async fn a_malformed_posted_error_starts_nothing() {
         0
     );
     assert_eq!(status_of(&db, ids[0]).await, "dead");
+    db.cleanup().await;
+}
+
+/// Queue names a browser's line-break rules, HTML or base64 could confuse with one another.
+const QUEUES: [&str; 7] = [
+    "alpha\nbeta",
+    "alpha\r\nbeta",
+    "alpha\rbeta",
+    "alpha\\nbeta",
+    "alpha beta",
+    "naïve — 队列 🦀 \"<&'>+/=",
+    "plain",
+];
+
+/// The queue filter and the changed tasks of the newest action.
+async fn newest_queue_audit(db: &TestDb) -> (Option<String>, Vec<i64>) {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        queue: Option<String>,
+    }
+    let mut conn = db.pool.get().await.unwrap();
+    let row = diesel_async::RunQueryDsl::get_result::<Row>(
+        diesel::sql_query("SELECT queue FROM queue_admin_actions ORDER BY id DESC LIMIT 1"),
+        &mut conn,
+    )
+    .await
+    .unwrap();
+    (row.queue, newest_audit(db).await.1)
+}
+
+/// Queues whose names differ only in their line breaks are different queues. Cancel, replay and
+/// Run again must each change the queue that was previewed, through a browser's form submission.
+#[tokio::test]
+async fn a_browser_bulk_action_changes_only_the_previewed_queue() {
+    let db = TestDb::new().await;
+    let mut ids = Vec::new();
+    for (i, queue) in QUEUES.iter().enumerate() {
+        ids.push(queued(&db, "a", queue, &format!("k{i}")).await);
+    }
+    let typed = [("confirm_name", "a"), ("reason", "r")];
+    for (&id, queue) in ids.iter().zip(QUEUES) {
+        for (action, undo) in [("cancel", "replay"), ("replay", "cancel")] {
+            let page = async |action: &str| {
+                let query = serde_urlencoded::to_string([
+                    ("action", action),
+                    ("task_name", "a"),
+                    ("queue", queue),
+                ])
+                .unwrap();
+                get(app(&db), &format!("/bulk?{query}")).await
+            };
+            let want = if action == "cancel" {
+                "cancelled"
+            } else {
+                "queued"
+            };
+            if status_of(&db, id).await == want {
+                submit(app(&db), &page(undo).await, &typed).await;
+            }
+            let confirm = page(action).await;
+            assert!(
+                confirm
+                    .body
+                    .contains("<strong class=\"match-count\">1</strong>"),
+                "{action} {queue:?}: {}",
+                confirm.body
+            );
+            let first = submit(app(&db), &confirm, &typed).await;
+            assert_eq!(first.status, StatusCode::OK, "{queue:?}: {}", first.body);
+            assert_eq!(
+                newest_queue_audit(&db).await,
+                (Some(queue.to_owned()), vec![id]),
+                "{action} {queue:?}"
+            );
+            assert_eq!(status_of(&db, id).await, want, "{action} {queue:?}");
+
+            submit(app(&db), &page(undo).await, &typed).await;
+            assert_ne!(status_of(&db, id).await, want);
+            let again = submit(app(&db), &first, &[]).await;
+            assert_eq!(again.status, StatusCode::OK, "{queue:?}: {}", again.body);
+            assert_eq!(
+                newest_queue_audit(&db).await,
+                (Some(queue.to_owned()), vec![id]),
+                "run again: {action} {queue:?}"
+            );
+            assert_eq!(
+                status_of(&db, id).await,
+                want,
+                "run again: {action} {queue:?}"
+            );
+        }
+    }
+    db.cleanup().await;
+}
+
+/// The overview's Pause and Resume buttons act on the queue of their own row.
+#[tokio::test]
+async fn a_browser_pauses_and_resumes_only_the_queue_of_its_row() {
+    let db = TestDb::new().await;
+    for (i, queue) in QUEUES.iter().enumerate() {
+        queued(&db, "a", queue, &format!("k{i}")).await;
+    }
+    let mut conn = db.pool.get().await.unwrap();
+    for queue in QUEUES {
+        // The queue's row is the one that links to its queued tasks.
+        let link = format!(
+            "/queued?{}\"",
+            serde_urlencoded::to_string([("queue", queue)]).unwrap()
+        );
+        for (action, paused) in [("pause", vec![queue]), ("resume", vec![])] {
+            let page = get(app(&db), "/").await;
+            let row = page
+                .body
+                .split("<tr>")
+                .find(|row| row.contains(&link))
+                .unwrap_or_else(|| panic!("no row for {queue:?}: {}", page.body));
+            let uri = format!("/queues/{action}");
+            assert!(row.contains(&format!("action=\"{uri}\"")), "{row}");
+            let r = submit_to(app(&db), &uri, row, &[("reason", "r")]).await;
+            assert_eq!(r.status, StatusCode::SEE_OTHER, "{queue:?}: {}", r.body);
+            let now = store::paused_queues(&mut conn).await.unwrap();
+            let now: Vec<&str> = now.iter().map(|p| p.queue.as_str()).collect();
+            assert_eq!(now, paused, "{action} {queue:?}");
+            assert_eq!(
+                newest_queue_audit(&db).await.0.as_deref(),
+                Some(queue),
+                "{action} {queue:?}"
+            );
+        }
+    }
+    drop(conn);
+    db.cleanup().await;
+}
+
+/// A posted form that does not name one queue, or all of them, in the form's own encoding is
+/// refused, and starts no action and pauses nothing. Nothing falls back to a wider choice.
+#[tokio::test]
+async fn a_form_without_one_clear_queue_changes_nothing() {
+    let db = TestDb::new().await;
+    let id = queued(&db, "a", "q", "k").await;
+    let task = ("task_name_base64", "YQ=="); // "a"
+    let one = ("queue_filter", "exact");
+    let any = ("queue_filter", "any");
+    let q = ("queue_base64", "cQ=="); // "q"
+    let bad_bulk: &[&[(&str, &str)]] = &[
+        &[task],                           // No choice of queue.
+        &[task, q],                        // A queue without its filter.
+        &[task, one],                      // A filter without its queue.
+        &[task, any, q],                   // Both all queues and one.
+        &[task, ("queue_filter", ""), q],  // No such filter.
+        &[task, ("queue_filter", "q"), q], // No such filter.
+        &[task, one, q, q],                // Twice.
+        &[task, any, any],                 // Twice.
+        &[task, any, ("queue", "")],       // The link's field, which a browser may rewrite.
+        &[task, one, q, ("queue", "q")],
+        &[one, q, ("task_name", "a")],
+        &[task, one, q, ("task_name", "a")],
+        &[one, q], // No task name.
+        &[("task_name_base64", ""), one, q],
+        &[("task_name_base64", "YQ"), one, q],
+    ];
+    for fields in bad_bulk {
+        for action in ["cancel", "replay"] {
+            let mut form = vec![("action", action), ("confirm_name", "a"), ("reason", "r")];
+            form.extend_from_slice(fields);
+            let r = post(app(&db), "/bulk", &form).await;
+            assert!(r.status.is_client_error(), "{form:?}: {}", r.body);
+        }
+    }
+    let bad_queue: &[&[(&str, &str)]] = &[
+        &[],
+        &[("queue", "q")],
+        &[("queue", "q"), q],
+        &[q, q],
+        &[("queue_filter", "any")], // Pausing every queue at once is not offered.
+    ];
+    for fields in bad_queue {
+        for uri in ["/queues/pause", "/queues/resume"] {
+            let mut form = vec![("reason", "r")];
+            form.extend_from_slice(fields);
+            let r = post(app(&db), uri, &form).await;
+            assert!(r.status.is_client_error(), "{uri} {form:?}: {}", r.body);
+        }
+    }
+    for encoded in [
+        "",       // Empty: the link's "any queue", never a form's.
+        "c",      // Too short.
+        "%%%%",   // Not the alphabet.
+        "cQ",     // Unpadded.
+        "cQ==\n", // Trailing text.
+        "/w==",   // 0xFF: not UTF-8.
+        "cQBx",   // Holds a NUL.
+        "IHE=",   // " q": not an identifier.
+    ] {
+        let bulk = [
+            ("action", "cancel"),
+            task,
+            one,
+            ("queue_base64", encoded),
+            ("confirm_name", "a"),
+            ("reason", "r"),
+        ];
+        let r = post(app(&db), "/bulk", &bulk).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{encoded:?}: {}", r.body);
+        for uri in ["/queues/pause", "/queues/resume"] {
+            let r = post(app(&db), uri, &[("queue_base64", encoded), ("reason", "r")]).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{encoded:?}: {}", r.body);
+        }
+    }
+    // The form's fields are refused on the confirm link, not ignored.
+    for extra in [
+        "queue_base64=cQ%3D%3D",
+        "queue_filter=any",
+        "task_name_base64=YQ%3D%3D",
+    ] {
+        let r = get(
+            app(&db),
+            &format!("/bulk?action=cancel&task_name=a&{extra}"),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{extra}: {}", r.body);
+    }
+    assert_eq!(
+        db.scalar(
+            "SELECT (SELECT count(*) FROM queue_admin_actions) \
+                  + (SELECT count(*) FROM queue_pauses) AS n"
+        )
+        .await,
+        0
+    );
+    assert_eq!(status_of(&db, id).await, "queued");
+    db.cleanup().await;
+}
+
+/// A link without a queue means every queue, and its form says so instead of leaving it out.
+#[tokio::test]
+async fn a_browser_bulk_action_on_all_queues_says_so() {
+    let db = TestDb::new().await;
+    let mut ids = Vec::new();
+    for (i, queue) in QUEUES.iter().enumerate() {
+        ids.push(queued(&db, "a", queue, &format!("k{i}")).await);
+    }
+    let confirm = get(app(&db), "/bulk?action=cancel&task_name=a").await;
+    assert!(confirm.body.contains("on all queues"), "{}", confirm.body);
+    let fields = browser_fields(&confirm.body, &[]);
+    assert!(
+        fields.contains(&("queue_filter".into(), "any".into())),
+        "{fields:?}"
+    );
+    let r = submit(
+        app(&db),
+        &confirm,
+        &[("confirm_name", "a"), ("reason", "r")],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(newest_queue_audit(&db).await, (None, ids));
+    db.cleanup().await;
+}
+
+/// Text HTML would show alike, and how the pages show it. The stylesheet keeps repeated spaces.
+const LOOKALIKES: [(&str, &str); 9] = [
+    ("x\ny", "x\\ny"),
+    ("x\r\ny", "x\\r\\ny"),
+    ("x\ry", "x\\ry"),
+    ("x\\ny", "x\\\\ny"),
+    ("x y", "x y"),
+    ("x  y", "x  y"),
+    ("x\ty", "x\\ty"),
+    ("x\u{a0}y", "x\\u{a0}y"),
+    ("x\u{200b}y", "x\\u{200b}y"),
+];
+
+/// The pages that start an action tell apart queue names that HTML would show alike.
+#[tokio::test]
+async fn action_pages_tell_similar_queue_names_apart() {
+    let db = TestDb::new().await;
+    for (i, (queue, shown)) in LOOKALIKES.into_iter().enumerate() {
+        queued(&db, "a", queue, &format!("k{i}")).await;
+        let query = serde_urlencoded::to_string([("queue", queue)]).unwrap();
+        let confirm = get(
+            app(&db),
+            &format!("/bulk?action=cancel&task_name=a&{query}"),
+        )
+        .await;
+        assert!(
+            confirm
+                .body
+                .contains(&format!("on queue <code>{shown}</code>")),
+            "{queue:?}: {}",
+            confirm.body
+        );
+        let overview = get(app(&db), "/").await;
+        assert!(
+            overview
+                .body
+                .contains(&format!("/queued?{query}\">{shown}</a>")),
+            "{queue:?}: {}",
+            overview.body
+        );
+    }
+    db.cleanup().await;
+}
+
+/// A failure group's error is shown the same way on the overview, the confirm page and the failed
+/// list, and each link still carries it exactly.
+#[tokio::test]
+async fn pages_tell_similar_errors_apart() {
+    let db = TestDb::new().await;
+    dead_with_errors(&db, &LOOKALIKES.map(|(error, _)| error)).await;
+    for (error, shown) in LOOKALIKES {
+        let query = serde_urlencoded::to_string([
+            ("task_name", "a"),
+            ("error_filter", "exact"),
+            ("error", error),
+        ])
+        .unwrap();
+        let overview = get(app(&db), "/").await;
+        let link = query.replace('&', "&amp;");
+        assert!(
+            overview.body.contains(&format!(
+                "/failed?{link}\">a</a></td><td><code>{shown}</code></td>"
+            )),
+            "{error:?}: {}",
+            overview.body
+        );
+        let confirm = get(app(&db), &format!("/bulk?action=replay&{query}")).await;
+        assert!(
+            confirm
+                .body
+                .contains(&format!("with error <code>{shown}</code>")),
+            "{error:?}: {}",
+            confirm.body
+        );
+        let failed = get(app(&db), &format!("/failed?{query}")).await;
+        assert!(
+            failed.body.contains(&format!("error <code>{shown}</code>")),
+            "{error:?}: {}",
+            failed.body
+        );
+        assert!(
+            failed.body.contains(&format!("<td>{shown}</td>")),
+            "{error:?}: {}",
+            failed.body
+        );
+    }
+    db.cleanup().await;
+}
+
+/// A failure group with no error, one with an empty error and one whose error is a dash look
+/// different, and each replays its own tasks.
+#[tokio::test]
+async fn the_overview_tells_a_missing_error_from_an_empty_or_dash_one() {
+    let db = TestDb::new().await;
+    dead_with_errors(&db, &["", "—", "no error"]).await;
+    let id = queued(&db, "a", "default", "none").await;
+    sql(
+        &db,
+        &format!("UPDATE queue_tasks SET status = 'dead', completed_at = now() WHERE id = {id}"),
+    )
+    .await;
+    let r = get(app(&db), "/").await;
+    for (shown, filter) in [
+        ("<small>no error</small>", "missing"),
+        ("<code></code>", "exact&amp;error="),
+        ("<code>—</code>", "exact&amp;error=%E2%80%94"),
+        ("<code>no error</code>", "exact&amp;error=no+error"),
+    ] {
+        let row = r
+            .body
+            .lines()
+            .find(|l| l.contains(&format!("<td>{shown}</td>")))
+            .unwrap_or_else(|| panic!("{shown}: {}", r.body));
+        for path in ["/failed?", "/bulk?action=replay&amp;"] {
+            let link = format!("href=\"{path}task_name=a&amp;error_filter={filter}\"");
+            assert!(row.contains(&link), "{link}: {row}");
+        }
+    }
+    db.cleanup().await;
+}
+
+/// Every list shows queue names, task names and errors the same way as the pages that start actions.
+#[tokio::test]
+async fn lists_tell_similar_names_apart() {
+    let db = TestDb::new().await;
+    let (name, queue) = ("n\tm", "q\u{a0}r");
+    let id = queued(&db, name, queue, "queued").await;
+    for (key, status) in [("running", "running"), ("dead", "dead"), ("done", "done")] {
+        let id = queued(&db, name, queue, key).await;
+        let set = match status {
+            "running" => {
+                "locked_by = 'w', locked_until = now() + interval '1 minute', attempts = 1"
+            }
+            _ => "completed_at = now()",
+        };
+        sql(
+            &db,
+            &format!("UPDATE queue_tasks SET status = '{status}', {set} WHERE id = {id}"),
+        )
+        .await;
+    }
+    let in_queue = serde_urlencoded::to_string([("queue", queue)]).unwrap();
+    for (uri, shows_name, shows_queue) in [
+        ("/", true, true),
+        ("/queued", false, true),
+        (&*format!("/queued?{in_queue}"), true, true),
+        ("/running", true, true),
+        ("/completed", true, true),
+        ("/failed", true, true),
+        (&*format!("/tasks/{id}"), true, true),
+    ] {
+        let r = get(app(&db), uri).await;
+        assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.body);
+        assert_eq!(r.body.contains("n\\tm"), shows_name, "{uri}: {}", r.body);
+        assert_eq!(
+            r.body.contains("q\\u{a0}r"),
+            shows_queue,
+            "{uri}: {}",
+            r.body
+        );
+        for raw in [name, queue] {
+            assert!(!r.body.contains(&format!("{raw}<")), "{uri}: {}", r.body);
+        }
+    }
+    db.cleanup().await;
+}
+
+/// The overview does not offer "Replay all" for a failure group whose task name cannot be typed.
+#[tokio::test]
+async fn a_failure_group_is_replayed_only_if_its_name_can_be_typed() {
+    let db = TestDb::new().await;
+    for name in ["x\ny", "x\ry", "plain"] {
+        let id = queued(&db, name, "q", name).await;
+        kill(&db, id, "boom").await;
+    }
+    let r = get(app(&db), "/").await;
+    assert!(r.body.contains(">x\\ny</a>"), "{}", r.body);
+    assert!(r.body.contains(">x\\ry</a>"), "{}", r.body);
+    assert_eq!(r.body.matches("Replay all").count(), 1, "{}", r.body);
+    let before = r.body.split("Replay all").next().unwrap();
+    let link = before.rsplit("href=").next().unwrap();
+    assert!(link.contains("task_name=plain"), "{link}");
+    db.cleanup().await;
+}
+
+/// A text box cannot hold a line break, so a name with one can never be typed to confirm. No new
+/// bulk action is offered for it; one started elsewhere can still be continued.
+#[tokio::test]
+async fn a_task_name_with_a_line_break_gets_no_new_bulk_action() {
+    let db = TestDb::new().await;
+    for (name, encoded) in [("x\ny", "eAp5"), ("x\ry", "eA15")] {
+        let id = queued(&db, name, "q", name).await;
+        let query = serde_urlencoded::to_string([("action", "cancel"), ("task_name", name)]);
+        let r = get(app(&db), &format!("/bulk?{}", query.unwrap())).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert!(r.body.contains("line break"), "{}", r.body);
+        let r = post(
+            app(&db),
+            "/bulk",
+            &[
+                ("action", "cancel"),
+                ("task_name_base64", encoded),
+                ("queue_filter", "any"),
+                ("confirm_name", name),
+                ("reason", "r"),
+            ],
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert!(r.body.contains("line break"), "{}", r.body);
+        assert_eq!(status_of(&db, id).await, "queued");
+
+        let mut conn = db.pool.get().await.unwrap();
+        let action = store::start_bulk(
+            &mut conn,
+            &store::BulkAction::Cancel,
+            &store::BulkFilter {
+                task_name: pg_task_scheduler::TaskName::try_from(name).unwrap(),
+                queue: None,
+            },
+            &"ops".try_into().unwrap(),
+            &common::why(),
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        let r = post(app(&db), "/bulk", &[("action_id", &action.to_string())]).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(status_of(&db, id).await, "cancelled");
+        assert!(!r.body.contains("Run again"), "{}", r.body);
+    }
     db.cleanup().await;
 }

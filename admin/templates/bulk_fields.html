@@ -1,0 +1,6 @@
+<input type="hidden" name="action" value="{{ b.verb() }}">
+  <input type="hidden" name="task_name_base64" value="{{ self::encode(b.task_name()) }}">
+  {% if let Some(q) = b.queue() %}<input type="hidden" name="queue_filter" value="exact">
+  <input type="hidden" name="queue_base64" value="{{ self::encode(q) }}">{% else %}<input type="hidden" name="queue_filter" value="any">{% endif %}
+  <input type="hidden" name="error_filter" value="{{ b.error_filter() }}">
+  {% if let Some(e) = b.error() %}<input type="hidden" name="error_base64" value="{{ self::encode(e) }}">{% endif %}

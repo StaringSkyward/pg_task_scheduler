@@ -22,7 +22,6 @@ use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::SimpleAsyncConnection;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
-use diesel_async::pooled_connection::ManagerConfig;
 use diesel_async::pooled_connection::deadpool::Pool;
 use pg_task_scheduler_admin::AdminConfig;
 use pg_task_scheduler_admin::Operator;
@@ -147,16 +146,30 @@ fn read_recipe() -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))
 }
 
-/// Apply the placeholder role and schema to the recipe's GRANT statements.
+/// The README's statement for a queue in a schema of its own, `task_queue`.
+const SEARCH_PATH: &str = "ALTER ROLE task_admin SET search_path = task_queue;";
+
+/// Apply the placeholder role and schema to the recipe's GRANT statements, as the README says to.
 fn render(grants: &[String], role: &str, schema: &str) -> String {
     grants
         .iter()
         .map(|s| {
             s.replace(ADMIN_ROLE, role)
                 .replace("SCHEMA public", &format!("SCHEMA \"{schema}\""))
+                .replace("public.", &format!("\"{schema}\"."))
         })
         .collect::<Vec<_>>()
         .join(";\n")
+}
+
+/// The documented search path for `role`'s later logins.
+fn search_path(role: &str, schema: &str) -> Result<String, String> {
+    if !read_recipe()?.contains(SEARCH_PATH) {
+        return Err(format!("README is missing `{SEARCH_PATH}`"));
+    }
+    Ok(SEARCH_PATH
+        .replace(ADMIN_ROLE, role)
+        .replace("task_queue", &format!("\"{schema}\"")))
 }
 
 /// The recipe's grants, keeping the cron grants only when their tables exist.
@@ -182,21 +195,9 @@ fn select_grants(role: &str, schema: &str) -> Result<String, String> {
     Ok(render(&grants, role, schema))
 }
 
-/// A pool whose sessions run as `role` against the test schema, like the standalone server.
-fn role_pool(url: &str, schema: &str) -> Pool<AsyncPgConnection> {
-    let setup = format!("SET search_path TO \"{schema}\"");
-    let mut config = ManagerConfig::default();
-    config.custom_setup = Box::new(move |url| {
-        let setup = setup.clone();
-        Box::pin(async move {
-            let mut conn = AsyncPgConnection::establish(url).await?;
-            conn.batch_execute(&setup)
-                .await
-                .map_err(diesel::ConnectionError::CouldntSetupConfiguration)?;
-            Ok(conn)
-        })
-    });
-    Pool::builder(AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(url, config))
+/// A pool of plain logins, like the standalone server's: only the role's own settings apply.
+fn login_pool(url: &str) -> Pool<AsyncPgConnection> {
+    Pool::builder(AsyncDieselConnectionManager::new(url))
         .build()
         .expect("role pool")
 }
@@ -335,16 +336,23 @@ impl Harness {
             )
             .await
             .expect("revoke PUBLIC execute");
-        admin
+        drop(admin);
+        // A fresh session on the default search path, which does not name the queue's schema: the
+        // operator who runs the recipe need not have set one.
+        let mut grantor = AsyncPgConnection::establish(&self.url)
+            .await
+            .expect("grantor connection");
+        grantor
             .batch_execute(&grants)
             .await
             .expect("apply documented grants");
-        drop(admin);
+        grantor
+            .batch_execute(&search_path(&role, &self.db.schema).expect("README search path"))
+            .await
+            .expect("set documented search path");
+        drop(grantor);
         seed(&self.db).await;
-        self.role_pool = Some(role_pool(
-            &url_for_role(&self.url, &role, &password),
-            &self.db.schema,
-        ));
+        self.role_pool = Some(login_pool(&url_for_role(&self.url, &role, &password)));
     }
 
     fn role(&self) -> &str {
@@ -647,8 +655,8 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
         "/bulk",
         &[
             ("action", "cancel"),
-            ("task_name", "bulk-cancel"),
-            ("queue", ""),
+            ("task_name_base64", "YnVsay1jYW5jZWw="),
+            ("queue_filter", "any"),
             ("confirm_name", "bulk-cancel"),
             ("reason", "smoke"),
         ],
@@ -672,8 +680,8 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
         "/bulk",
         &[
             ("action", "replay"),
-            ("task_name", "bulk-exact"),
-            ("queue", ""),
+            ("task_name_base64", "YnVsay1leGFjdA=="),
+            ("queue_filter", "any"),
             ("error_filter", "exact"),
             ("error_base64", "a25vd24="), // "known"
             ("confirm_name", "bulk-exact"),
@@ -699,8 +707,8 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
         "/bulk",
         &[
             ("action", "replay"),
-            ("task_name", "bulk-missing"),
-            ("queue", ""),
+            ("task_name_base64", "YnVsay1taXNzaW5n"),
+            ("queue_filter", "any"),
             ("error_filter", "missing"),
             ("confirm_name", "bulk-missing"),
             ("reason", "smoke"),
@@ -714,14 +722,14 @@ async fn documented_admin_role_runs_all_pages_and_actions() {
     let r = post_form(
         app.clone(),
         "/queues/pause",
-        &[("queue", "ops-queue"), ("reason", "smoke")],
+        &[("queue_base64", "b3BzLXF1ZXVl"), ("reason", "smoke")],
     )
     .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let r = post_form(
         app.clone(),
         "/queues/resume",
-        &[("queue", "ops-queue"), ("reason", "smoke")],
+        &[("queue_base64", "b3BzLXF1ZXVl"), ("reason", "smoke")],
     )
     .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);

@@ -143,11 +143,15 @@ it was a judgement call made during the work, open to change.
 ### 11. First release is plain `0.1.0`
 
 - **Source:** call.
-- **Decision:** Plain `0.1.0`, with no `-alpha` suffix. The README says the
-  crate is in early alpha.
+- **Decision:** Plain `0.1.0`, with no pre-release suffix. The README says the crate is
+  in beta, and says what that rests on: what was tested, what was not, that external
+  effects are not exactly-once, and that the admin crate is separate.
 - **Why:** Under Cargo's semver rules a new 0.x minor version may break the API,
   so `0.1.0` already promises little, and `cargo add` skips pre-release versions
   by default. Patch releases are different; see §13.
+- **Changed by the beta review:** the README said "early alpha" until the tests
+  repeated, the outbox sizing was corrected and recovery was demonstrated
+  ([Review decisions, entries 149, 150 and 153](ReviewDecisions.md#beta-review-2026-12-16-findings)).
 
 ### 12. The README describes the first release, not its history
 
@@ -218,12 +222,14 @@ can be yanked but not replaced.
    Install dependencies and verbatim samples, and runs its task to `done`. Also
    require CI's `consumer` (PostgreSQL 14 and 18), `audit`, `msrv` and `test`
    jobs to pass on the release commit.
-3. Run `cargo publish --dry-run --locked -p pg_task_scheduler`.
+3. Run `cargo +1.88 publish --dry-run --locked -p pg_task_scheduler`, then take the
+   checksum again. It must be step 1's: the dry run rebuilds the archive, and another
+   Cargo version writes the same files with different tar headers.
 4. Tag the release and push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
    The README's migrations link and both READMEs' git instructions for the
    admin crate point at it. Open that migrations link before going on: the
    published README cannot be corrected without a new release.
-5. Publish it: `cargo publish --locked -p pg_task_scheduler`. Then add the
+5. Publish it: `cargo +1.88 publish --locked -p pg_task_scheduler`. Then add the
    published version to a fresh project from crates.io and run the README's
    Enqueue and Worker samples once.
 6. For the next release, first decide patch or minor by §13, then bump:

@@ -253,35 +253,47 @@ task's error, and add or remove pauses:
 CREATE ROLE task_admin LOGIN PASSWORD '...';
 GRANT USAGE ON SCHEMA public TO task_admin;   -- the schema holding the queue tables
 -- every write's identifier and non-blank CHECKs call these; PUBLIC has them by default
-GRANT EXECUTE ON FUNCTION queue_is_identifier(text), queue_is_nonblank(text) TO task_admin;
+GRANT EXECUTE ON FUNCTION public.queue_is_identifier(text),
+    public.queue_is_nonblank(text) TO task_admin;
 -- pages
-GRANT SELECT ON queue_tasks, queue_task_payloads, queue_task_errors,
-                queue_task_attempts, queue_admin_actions, queue_admin_action_tasks,
-                queue_workers, queue_worker_statuses, queue_worker_labels,
-                queue_worker_errors, queue_worker_queues, queue_worker_queue_finishes,
-                queue_worker_task_names, queue_pauses TO task_admin;
+GRANT SELECT ON public.queue_tasks, public.queue_task_payloads, public.queue_task_errors,
+    public.queue_task_attempts, public.queue_admin_actions, public.queue_admin_action_tasks,
+    public.queue_workers, public.queue_worker_statuses, public.queue_worker_labels,
+    public.queue_worker_errors, public.queue_worker_queues,
+    public.queue_worker_queue_finishes, public.queue_worker_task_names,
+    public.queue_pauses TO task_admin;
 -- actions: cancel and replay; cancel closes the attempt (an upsert); replay deletes
 -- the task's error; audit rows and the tasks each action changed; pause and resume
-GRANT UPDATE ON queue_tasks TO task_admin;
-GRANT INSERT, UPDATE ON queue_task_attempts TO task_admin;
-GRANT INSERT ON queue_admin_actions, queue_admin_action_tasks TO task_admin;
-GRANT DELETE ON queue_task_errors TO task_admin;
-GRANT INSERT, DELETE ON queue_pauses TO task_admin;
+GRANT UPDATE ON public.queue_tasks TO task_admin;
+GRANT INSERT, UPDATE ON public.queue_task_attempts TO task_admin;
+GRANT INSERT ON public.queue_admin_actions, public.queue_admin_action_tasks TO task_admin;
+GRANT DELETE ON public.queue_task_errors TO task_admin;
+GRANT INSERT, DELETE ON public.queue_pauses TO task_admin;
 -- only with the `cron` feature (/api/jobs): list, with each job's rejection; pause,
 -- resume and delete lock the job row (FOR UPDATE needs UPDATE), then add or remove
 -- its pause or delete it (the cascade removes the cursor and the rejection), and
 -- write the audit row granted above
-GRANT SELECT, UPDATE, DELETE ON scheduler_jobs TO task_admin;
-GRANT SELECT ON scheduler_job_cursors, scheduler_job_rejections TO task_admin;
-GRANT SELECT, INSERT, DELETE ON scheduler_job_pauses TO task_admin;
+GRANT SELECT, UPDATE, DELETE ON public.scheduler_jobs TO task_admin;
+GRANT SELECT ON public.scheduler_job_cursors, public.scheduler_job_rejections TO task_admin;
+GRANT SELECT, INSERT, DELETE ON public.scheduler_job_pauses TO task_admin;
 ```
 
-If the queue has [a schema of its own](../README.md#database-roles), put its name
-in place of `public` and let the role find it:
-`ALTER ROLE task_admin SET search_path = task_queue;`.
+Run it as the role that owns the queue tables, or as a superuser. Every name carries
+its schema, so your session's `search_path` does not matter.
+
+If the queue has [a schema of its own](../README.md#database-roles), replace `public`
+with its name everywhere in the recipe. The server's own SQL names no schema, so the
+role must also find the tables at login:
+
+```sql
+ALTER ROLE task_admin SET search_path = task_queue;
+```
+
+That applies to the role's next login, so restart a server that is already running.
 
 These grants are checked by `admin/tests/role_grants.rs`, which reads this
-recipe and runs every page and action as such a role. It also checks that the role
+recipe, applies it to a dedicated schema from a fresh session, and runs every page
+and action as such a role. It also checks that the role
 cannot alter the schema, delete a task, or change or delete an audit row.
 A role with only the `SELECT` grants can view the pages but not act.
 
@@ -369,8 +381,15 @@ header = "X-Forwarded-User"
 
 ## Pages and routes
 
-All paths are relative to `base_path`. Queue and task names travel only in query
-strings, so any name works, `/`, `&` and `#` included.
+All paths are relative to `base_path`. In links, queue and task names travel only in
+query strings, so any name works, `/`, `&` and `#` included. In forms they are base64,
+because a browser rewrites every line break in a form value to CRLF, and names that
+differ only in their line breaks are different names.
+
+Pages show names, and errors in lists, with Rust's escapes: `\n`, `\r` and `\t`, `\\` for a
+backslash, and `\u{a0}` and the like for spaces and characters that cannot be seen. There
+are two exceptions. The confirm page shows the task name as it must be typed, and a
+task's own page shows its errors as they were written.
 
 | Route | What it shows or does |
 | --- | --- |
@@ -381,8 +400,8 @@ strings, so any name works, `/`, `&` and `#` included.
 | `GET /completed`, `/failed`, `/cancelled` | Done, dead and cancelled tasks, newest first. `/failed` and `/cancelled` take `task_name` and an error filter, `[&error_filter=any\|missing\|exact[&error=…]]`: `error` is only for `exact` (where an empty one matches only an empty error) and is 400 with any other mode, and an absent `error_filter` is `any`. |
 | `GET /tasks/:id` | A task, its payload, every attempt, and its admin actions. An invalid key is shown as stored, with why it is invalid. |
 | `POST /tasks/:id/cancel`, `/tasks/:id/replay` | Form posts with a `reason`; redirect back to the task. |
-| `POST /queues/pause`, `/queues/resume` | Form posts with `queue` and `reason`; redirect to the overview. |
-| `GET /bulk?action=cancel\|replay&task_name=…[&queue=…][&error_filter=any\|missing\|exact[&error=…]]`, `POST /bulk` | Confirm page with the capped match count, then one budgeted run. The error filter is for `replay` only, and `error` is only for `exact` (400 otherwise); a cancel with a `missing` or `exact` filter is 400. The forms post the error as `error_base64` (base64 of its UTF-8 text) instead of `error`, because a browser rewrites line breaks in form values; a posted `error`, or an `error_base64` that does not decode, is 400 and starts nothing. When the budget ran out, Continue posts only the `action_id` and runs more batches of the same action, for the operator who started it only (403 for anyone else, with nothing changed); otherwise Run again starts a new action with the same filters (rows locked by other work are skipped). |
+| `POST /queues/pause`, `/queues/resume` | Form posts with `queue_base64` (base64 of the name's UTF-8 text) and `reason`; redirect to the overview. A missing or malformed `queue_base64`, or a raw `queue`, is 400 and changes nothing. |
+| `GET /bulk?action=cancel\|replay&task_name=…[&queue=…][&error_filter=any\|missing\|exact[&error=…]]`, `POST /bulk` | Confirm page with the capped match count, then one budgeted run. The error filter is for `replay` only, and `error` is only for `exact` (400 otherwise); a cancel with a `missing` or `exact` filter is 400. The form posts `task_name_base64` and `error_base64` (base64 of their UTF-8 text) instead of `task_name` and `error`, and always says which queues it is for: `queue_filter=any` for all of them, or `queue_filter=exact` with a `queue_base64`. A posted raw `task_name`, `queue` or `error`, a missing or contradictory choice of queue, or a field that does not decode is an error (4xx) and starts nothing. A task name with a line break is 400 on both, because the confirmation box cannot hold it: cancel or replay its tasks from their own pages. When the budget ran out, Continue posts only the `action_id` and runs more batches of the same action, for the operator who started it only (403 for anyone else, with nothing changed); otherwise Run again starts a new action with the same filters (rows locked by other work are skipped). |
 | `GET /api/tasks/:id` | The task as JSON. `task_key` is `{"valid": "<key>"}`, or `{"invalid": {"text": "...", "error": "..."}}` when the stored key breaks the identifier rule (possible only in a database whose identifier CHECK was dropped by hand): its text, and why it is invalid. `payload` is `{"json": <arguments>}`, or `{"unreadable": {"text": "...", "error": "..."}}` when the stored payload does not parse: its text as PostgreSQL prints it, and why it does not parse. |
 | `POST /api/tasks/:id/replay` | JSON body `{"reason": "…"}`; 204, 400 if the reason is blank, or 409 if the task is not dead or cancelled. |
 | `GET /api/jobs` | Cron schedules (`cron` feature only). |

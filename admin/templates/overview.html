@@ -8,7 +8,7 @@
   <strong>Attention</strong>
   <ul>
   {% for (name, what) in alert %}
-    <li>queue <code>{{ name }}</code> is {{ what }}</li>
+    <li>queue <code>{{ crate::actions::visible(name) }}</code> is {{ what }}</li>
   {% endfor %}
   </ul>
   </div>
@@ -45,12 +45,12 @@
 <tbody>
 {% for r in rows %}
 <tr>
-  <td><a href="{{ r.link }}">{{ r.name }}</a></td>
+  <td><a href="{{ r.link }}">{{ crate::actions::visible(r.name) }}</a></td>
   <td><span class="status {{ r.status }}">{{ r.status }}</span>{% if r.reason != QueueReason::None %} <small>{{ r.reason }}</small>{% endif %}</td>
   <td>{{ r.workers }}</td><td>{{ r.slots }}</td><td>{{ r.queued }}</td><td>{{ r.due }}</td><td>{{ r.oldest }}</td>
   <td>{{ r.done }}</td><td>{{ r.dead }}</td>
   <td><form class="inline" method="post" action="{{ base }}/queues/{% if r.paused %}resume{% else %}pause{% endif %}">
-    <input type="hidden" name="queue" value="{{ r.name }}">
+    <input type="hidden" name="queue_base64" value="{{ crate::actions::encode(r.name) }}">
     <input name="reason" placeholder="reason" required>
     <button type="submit"{% if !r.paused %} class="danger"{% endif %}>{% if r.paused %}Resume{% else %}Pause{% endif %}</button>
   </form></td>
@@ -72,7 +72,7 @@
 <thead><tr><th>Task</th><th>Error</th><th>Dead</th><th>{{ attempts_header }}</th><th></th></tr></thead>
 <tbody>
 {% for g in groups %}
-<tr><td><a href="{{ g.link }}">{{ g.task_name }}</a></td><td>{{ g.error }}</td><td>{{ g.dead }}</td><td>{{ g.attempts }}</td><td><a href="{{ g.replay_link }}">Replay all…</a></td></tr>
+<tr><td><a href="{{ g.link }}">{{ g.task_name }}</a></td><td>{% if let Some(e) = g.error %}<code>{{ e }}</code>{% else %}<small>no error</small>{% endif %}</td><td>{{ g.dead }}</td><td>{{ g.attempts }}</td><td>{% if let Some(l) = g.replay_link %}<a href="{{ l }}">Replay all…</a>{% endif %}</td></tr>
 {% endfor %}
 </tbody>
 </table>
@@ -87,7 +87,7 @@
 <p>Due tasks no live worker on their queue handles; they will not run.</p>
 <ul>
 {% for (queue, names) in no_handler %}
-  <li><code>{{ queue }}</code>: {{ names }}</li>
+  <li><code>{{ crate::actions::visible(queue) }}</code>: {{ names }}</li>
 {% endfor %}
 </ul>
 </div>

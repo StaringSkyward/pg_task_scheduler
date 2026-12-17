@@ -264,6 +264,54 @@ async fn worker_row_stopping_during_drain_then_removed() {
     db.cleanup().await;
 }
 
+/// The server gives up on a shutdown write that waits for a lock, as it does on every other
+/// registry write. Nothing is left waiting on a connection that the pool would lend again, and the
+/// row is left to expire.
+#[tokio::test]
+async fn a_blocked_delete_at_shutdown_ends_on_the_server() {
+    let db = TestDb::new().await;
+    // A pool of its own: the test's queries must not borrow the worker's connections.
+    let pool = db.sized_pool(8);
+    let scheduler = Scheduler::builder(pool.clone())
+        .max_poll_interval(ms(50))
+        .stall_timeout(ms(200))
+        // A first write that a busy server holds up for 200 ms fails; try again soon.
+        .registry_interval(ms(100))
+        .register_task::<Job, _, _>(|_ctx, _a| async { Ok(()) })
+        .unwrap()
+        .build()
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(scheduler.run_until_shutdown(cancel.clone()));
+    eventually(&db, Duration::from_secs(10), |rows| !rows.is_empty()).await;
+
+    let mut holder = db.pool.get().await.unwrap();
+    let pid = common::backend_pid(&mut holder).await;
+    holder
+        .batch_execute("BEGIN; SELECT 1 FROM queue_workers FOR UPDATE")
+        .await
+        .unwrap();
+    cancel.cancel();
+    handle.await.unwrap();
+
+    let waiting = format!(
+        "SELECT count(*) AS n FROM pg_stat_activity WHERE {pid} = ANY(pg_blocking_pids(pid))"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.scalar(&waiting).await > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "a shutdown write outlived stall_timeout on the server"
+        );
+        tokio::time::sleep(ms(20)).await;
+    }
+    holder.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(workers(&db).await.len(), 1);
+    pool.close();
+    drop(holder);
+    db.cleanup().await;
+}
+
 #[tokio::test]
 async fn lost_and_pruned_workers() {
     let db = TestDb::new().await;

@@ -269,14 +269,17 @@ impl<P: SchedulerPool> Scheduler<P> {
         in_flight.shutdown().await;
         // It exits within REGISTRY_SHUTDOWN_TIMEOUT of `cancel`. That bounds shutdown, not the
         // server: a periodic upsert cut off by `cancel`, or a `stopping` write that timed out,
-        // may still execute after the delete below and re-create the row, which then reads
-        // live until its `lost_after` (docs/AdminUI.md §6.11).
+        // may still commit after the delete below if its COMMIT was already sent, and re-create
+        // the row, which then reads live until its `lost_after` (docs/AdminUI.md §6.11).
         if let Err(error) = registration.await {
             tracing::error!(%error, "registry task panicked");
         }
         registry_bounded(async {
             let mut conn = acquire(&pool, config.stall_timeout).await?;
-            store::remove_worker(&mut conn, &config.worker_id).await
+            bounded(&mut conn, config.stall_timeout, async |c| {
+                store::remove_worker(c, &config.worker_id).await
+            })
+            .await
         })
         .await;
         // `health` reports Stopped as it drops
@@ -1289,8 +1292,10 @@ async fn retention_loop<P: SchedulerPool>(pool: P, config: Arc<Config>, cancel: 
 /// window in a separate transaction. The outbox cursor carries across passes, so an old pending
 /// backlog is walked past a window per pass. That one window also limits the rate: at most
 /// `retention.batch_size` rows per `reaper_interval` (1,000 per 20 s by default, 50 a second),
-/// less the pending and locked rows in it. Outbox cleanup gets its own commit boundary: its
-/// failure is counted and logged but never rolls back task deletes or aborts the task drain.
+/// less the pending and locked rows in it. Schedulers do not share a cursor, so passes that
+/// overlap spend their windows on the same rows: more schedulers do not raise that rate
+/// reliably. Outbox cleanup gets its own commit boundary: its failure is counted and logged but
+/// never rolls back task deletes or aborts the task drain.
 async fn retention_pass<P: SchedulerPool>(
     pool: &P,
     config: &Config,
@@ -1386,7 +1391,10 @@ async fn keep_registered<P: SchedulerPool>(
     };
     let upsert = async |reg: store::WorkerRegistration| {
         let mut conn = acquire(&pool, config.stall_timeout).await?;
-        store::upsert_worker(&mut conn, &reg).await
+        bounded(&mut conn, config.stall_timeout, async |c| {
+            store::upsert_worker(c, &reg).await
+        })
+        .await
     };
     let refresh = async || {
         let mut conn = acquire(&pool, config.stall_timeout).await?;

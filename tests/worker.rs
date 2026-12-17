@@ -26,6 +26,7 @@ use pg_task_scheduler::QueueName;
 use pg_task_scheduler::Retention;
 use pg_task_scheduler::Scheduler;
 use pg_task_scheduler::SchedulerError;
+use pg_task_scheduler::SchedulerPool;
 use pg_task_scheduler::Task;
 use pg_task_scheduler::TaskError;
 use pg_task_scheduler::TaskId;
@@ -578,6 +579,80 @@ async fn a_dropped_db_contained_handler_releases_its_row_within_the_lease() {
     assert_eq!(outcomes(&db, id).await, [Some("lease_expired")]);
     run.stop().await;
     drop(handler_pool);
+    db.cleanup().await;
+}
+
+/// Dropping a handler cannot recall a COMMIT that PostgreSQL already has. The effect and the
+/// completion then both commit, so the task is done and shutdown does not release it.
+#[tokio::test]
+async fn a_handler_dropped_during_its_commit_leaves_the_task_done() {
+    let db = TestDb::new().await;
+    // The deferred trigger makes COMMIT wait for `gate`.
+    db.install(
+        "CREATE TABLE effects (task_id BIGINT NOT NULL); CREATE TABLE gate (); \
+         CREATE FUNCTION wait_for_gate() RETURNS trigger AS $$ \
+         BEGIN PERFORM count(*) FROM gate; RETURN NULL; END $$ LANGUAGE plpgsql; \
+         CREATE CONSTRAINT TRIGGER wait_for_gate AFTER INSERT ON effects \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait_for_gate()",
+    )
+    .await;
+    let id = enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
+    let mut gate = db.lock_table("gate").await;
+    let gate_pid = common::backend_pid(&mut gate).await;
+    let pool = db.sized_pool(8);
+    let dropped = CancellationToken::new();
+    let (p, d) = (pool.clone(), dropped.clone());
+    let scheduler = Scheduler::builder(pool.clone())
+        .max_poll_interval(ms(50))
+        .shutdown_timeout(ms(20))
+        .register_task::<Job, _, _>(move |ctx, _args| {
+            let (pool, guard) = (p.clone(), d.clone().drop_guard());
+            async move {
+                let _guard = guard;
+                let mut conn = SchedulerPool::acquire(&pool)
+                    .await
+                    .map_err(TaskError::retry)?;
+                conn.transaction::<_, SchedulerError, _>(async |c| {
+                    store::lock_owned(c, &ctx.lease).await?;
+                    diesel::sql_query("INSERT INTO effects VALUES ($1)")
+                        .bind::<diesel::sql_types::BigInt, _>(ctx.lease.task_id())
+                        .execute(c)
+                        .await?;
+                    store::complete(c, &ctx.lease).await
+                })
+                .await
+                .map_err(TaskError::retry)
+            }
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+    let run = start(scheduler);
+    let committing = format!(
+        "SELECT count(*) AS n FROM pg_stat_activity \
+         WHERE query = 'COMMIT' AND {gate_pid} = ANY(pg_blocking_pids(pid))"
+    );
+    assert!(
+        until(Duration::from_secs(10), async || {
+            db.scalar(&committing).await == 1
+        })
+        .await,
+        "the handler never sent COMMIT"
+    );
+    let stop = tokio::spawn(run.stop());
+    tokio::time::timeout(Duration::from_secs(5), dropped.cancelled())
+        .await
+        .expect("shutdown never dropped the handler");
+    let effects = "SELECT count(*) AS n FROM effects";
+    assert_eq!(db.scalar(effects).await, 0, "the commit had already ended");
+
+    gate.batch_execute("COMMIT").await.unwrap();
+    stop.await.unwrap();
+    wait_for(&db, id, TaskStatus::Done, Duration::from_secs(5)).await;
+    assert_eq!(db.scalar(effects).await, 1);
+    assert_eq!(outcomes(&db, id).await, [Some("done")]);
+    pool.close();
+    drop(gate);
     db.cleanup().await;
 }
 
@@ -1349,19 +1424,28 @@ async fn outbox_cleanup_failure_does_not_roll_back_task_deletes() {
     db.cleanup().await;
 }
 
-/// An aged outbox backlog of many windows drains while the worker serves a steady load whose
-/// tasks emit commands of their own. Every pending command survives, old and new, and a lease
-/// that expires meanwhile is recovered at the reaper's own pace.
+/// An aged outbox backlog of many windows drains while two schedulers with the same retention
+/// serve a steady load whose tasks emit commands of their own. Those become overdue in turn, so
+/// cleanup must also keep up with arrivals, and that is checked before the producer stops. Every
+/// command the relay holds back survives, old and new, and a lease that expires meanwhile is
+/// recovered at the reaper's own pace.
 #[tokio::test]
 async fn an_aged_outbox_drains_under_load_and_leases_still_recover() {
+    // The relay publishes the new commands except every fourth, and none of the old pending ones.
+    const PUBLISH: &str = "DELETE FROM queue_outbox_pending USING queue_outbox AS o \
+         WHERE o.id = outbox_id AND o.command_key LIKE 'new%' AND o.task_id % 4 <> 0";
+
     let db = TestDb::new().await;
     let mut conn = db.pool.get().await.unwrap();
     // Alternate runs of ten pending and thirty published rows, 400 in all: at least 8 windows.
-    for (pending, rows) in [(true, "g % 40 < 10"), (false, "g % 40 >= 10")] {
+    for (keys, pending, rows) in [
+        ("old-pending", true, "g % 40 < 10"),
+        ("old-published", false, "g % 40 >= 10"),
+    ] {
         conn.batch_execute(&common::with_outbox(
             &format!(
                 "INSERT INTO queue_outbox (task_id, command_key, created_at) \
-                 SELECT 1000000 + g, 'old' || g, now() - interval '9 days' + g * interval '1 second' \
+                 SELECT 1000000 + g, '{keys}' || g, now() - interval '9 days' + g * interval '1 second' \
                  FROM generate_series(0, 399) g WHERE {rows}"
             ),
             pending,
@@ -1369,72 +1453,128 @@ async fn an_aged_outbox_drains_under_load_and_leases_still_recover() {
         .await
         .unwrap();
     }
-    let pool = db.pool.clone();
-    let scheduler = Scheduler::builder(db.pool.clone())
-        .reaper_interval(ms(100))
-        .crash_retry_delay(Duration::from_secs(3600)) // it stays `queued` once recovered
-        .retention(Retention {
-            batch_size: NonZeroU32::new(50).unwrap(),
-            ..Default::default()
-        })
-        .register_task::<Job, _, _>(move |ctx, _args| {
-            let pool = pool.clone();
-            async move {
-                let command = pg_task_scheduler::OutboxCommand {
-                    command_key: format!("new{}", ctx.lease.task_id().0).try_into().unwrap(),
-                    topic: "orders".try_into().unwrap(),
-                    payload: json!({}),
-                };
-                let mut conn = pool.get().await.unwrap();
-                store::complete_with_outbox(&mut conn, &ctx.lease, &command)
-                    .await
-                    .map_err(TaskError::retry)
-            }
-        })
-        .unwrap()
-        .build()
-        .unwrap();
-    let run = start(scheduler);
-
-    for k in 0..100 {
-        enqueue_job(&db, &format!("load{k}"), EnqueueOptions::immediate()).await;
-        if k == 20 {
-            conn.batch_execute(&common::with_payloads(
-                "INSERT INTO queue_tasks (task_key, task_name, status, attempts, locked_by, locked_until) \
-                 VALUES ('lost', 'nobody', 'running', 1, 'gone', now())",
-            ))
-            .await
-            .unwrap();
-            let recovered = until(Duration::from_secs(5), async || {
-                db.scalar(
-                    "SELECT count(*) AS n FROM queue_tasks \
-                     WHERE task_key = 'lost' AND status = 'queued'",
-                )
-                .await
-                    == 1
+    let schedulers = [(); 2].map(|()| {
+        // Two handlers, the seven connections of the documented budget, and one per handler.
+        let pool = db.sized_pool(11);
+        let handler_pool = pool.clone();
+        let scheduler = Scheduler::builder(pool.clone())
+            .queue("default", n(2))
+            .unwrap()
+            .reaper_interval(ms(100))
+            .crash_retry_delay(Duration::from_secs(3600)) // it stays `queued` once recovered
+            .retention(Retention {
+                // 2 x about 150 commands a second x 0.1 s is 30: the documented size, rounded up.
+                batch_size: NonZeroU32::new(50).unwrap(),
+                outbox_published: Duration::from_secs(1),
+                ..Default::default()
             })
-            .await;
-            assert!(recovered, "cleanup held up lease recovery");
+            .register_task::<Job, _, _>(move |ctx, _args| {
+                let pool = handler_pool.clone();
+                async move {
+                    let command = pg_task_scheduler::OutboxCommand {
+                        command_key: format!("new{}", ctx.lease.task_id().0).try_into().unwrap(),
+                        topic: "orders".try_into().unwrap(),
+                        payload: json!({}),
+                    };
+                    let mut conn = pool.get().await.unwrap();
+                    store::complete_with_outbox(&mut conn, &ctx.lease, &command)
+                        .await
+                        .map_err(TaskError::retry)
+                }
+            })
+            .unwrap()
+            .build()
+            .unwrap();
+        (start(scheduler), pool)
+    });
+    let stop = CancellationToken::new();
+    let producer = tokio::spawn({
+        let (pool, stop) = (db.pool.clone(), stop.clone());
+        async move {
+            let mut conn = pool.get().await.unwrap();
+            let mut sent = 0;
+            while !stop.is_cancelled() {
+                let key = TaskKey::try_from(format!("load{sent}")).unwrap();
+                enqueue::<Job>(&mut conn, key, json!({}), EnqueueOptions::immediate())
+                    .await
+                    .unwrap();
+                sent += 1;
+                tokio::time::sleep(ms(5)).await;
+            }
+            sent
         }
-        tokio::time::sleep(ms(5)).await;
-    }
-    let pending = async |keys: &str| {
-        db.scalar(&format!(
-            "SELECT count(*) AS n FROM queue_outbox JOIN queue_outbox_pending ON outbox_id = id \
-             WHERE command_key LIKE '{keys}%'"
-        ))
-        .await
-    };
-    let drained = until(Duration::from_secs(20), async || {
-        db.scalar("SELECT count(*) AS n FROM queue_outbox WHERE command_key LIKE 'old%'")
+    });
+    let count = async |table: &str, filter: &str| {
+        db.scalar(&format!("SELECT count(*) AS n FROM {table} WHERE {filter}"))
             .await
-            == 100
-            && pending("new").await == 100
+    };
+
+    let started = until(Duration::from_secs(20), async || {
+        count("queue_outbox", "command_key LIKE 'old-published%'").await < 300
+    })
+    .await;
+    assert!(started, "cleanup never started");
+    conn.batch_execute(&common::with_payloads(
+        "INSERT INTO queue_tasks (task_key, task_name, status, attempts, locked_by, locked_until) \
+         VALUES ('lost', 'nobody', 'running', 1, 'gone', now())",
+    ))
+    .await
+    .unwrap();
+    let recovered = until(Duration::from_secs(5), async || {
+        count("queue_tasks", "task_key = 'lost' AND status = 'queued'").await == 1
+    })
+    .await;
+    assert!(recovered, "cleanup held up lease recovery");
+
+    // Still producing: the backlog is gone, and 50 commands of this load were emitted, published,
+    // became overdue and were deleted.
+    let drained = until(Duration::from_secs(20), async || {
+        conn.batch_execute(PUBLISH).await.unwrap();
+        count("queue_outbox", "command_key LIKE 'old-published%'").await == 0
+            && count(
+                "queue_tasks",
+                "status = 'done' AND NOT EXISTS \
+                 (SELECT 1 FROM queue_outbox AS o WHERE o.task_id = queue_tasks.id)",
+            )
+            .await
+                >= 50
     })
     .await;
     assert!(drained, "the published backlog did not drain under load");
-    assert_eq!(pending("old").await, 100, "a pending command was deleted");
-    run.stop().await;
+    assert!(!producer.is_finished(), "the load ended early");
+
+    stop.cancel();
+    let sent: i64 = producer.await.unwrap();
+    let settled = until(Duration::from_secs(20), async || {
+        conn.batch_execute(PUBLISH).await.unwrap();
+        count("queue_tasks", "status = 'done'").await == sent
+            && count(
+                "queue_outbox",
+                "NOT EXISTS (SELECT 1 FROM queue_outbox_pending WHERE outbox_id = id)",
+            )
+            .await
+                == 0
+    })
+    .await;
+    assert!(settled, "published commands outlived their retention");
+    // What is left is exactly what was held back.
+    let pending = "queue_outbox JOIN queue_outbox_pending ON outbox_id = id";
+    assert_eq!(
+        (
+            count(pending, "command_key LIKE 'old-pending%'").await,
+            count(pending, "command_key LIKE 'new%'").await,
+        ),
+        (
+            100,
+            count("queue_tasks", "status = 'done' AND id % 4 = 0").await
+        ),
+        "a pending command was deleted"
+    );
+
+    for (run, pool) in schedulers {
+        run.stop().await;
+        pool.close();
+    }
     db.cleanup().await;
 }
 
@@ -1619,6 +1759,37 @@ async fn slow_claims(db: &TestDb, delay: Duration, fail: bool) {
         delay.as_secs_f64()
     ))
     .await;
+}
+
+/// Shutdown drops a claim that is still running. Its tasks must be free for other workers at once,
+/// although this process and its pool live on and nothing borrows the connection again.
+#[tokio::test]
+async fn a_claim_cut_off_by_shutdown_frees_its_tasks() {
+    let db = TestDb::new().await;
+    slow_claims(&db, ms(500), false).await;
+    enqueue_job(&db, "k", EnqueueOptions::immediate()).await;
+    // A pool of its own: the test's queries must not recycle the worker's connections.
+    let pool = db.sized_pool(8);
+    let scheduler = Scheduler::builder(pool.clone())
+        .max_poll_interval(ms(50))
+        .register_task::<Job, _, _>(|_ctx, _args| async { Ok(()) })
+        .unwrap()
+        .build()
+        .unwrap();
+    let run = start(scheduler);
+    let free = "SELECT count(*) AS n FROM (SELECT FROM queue_tasks WHERE status = 'queued' \
+                FOR UPDATE SKIP LOCKED) t";
+    assert!(
+        until(Duration::from_secs(10), async || db.scalar(free).await == 0).await,
+        "the claim never started"
+    );
+    run.stop().await;
+    assert!(
+        until(Duration::from_secs(10), async || db.scalar(free).await == 1).await,
+        "the claim's transaction outlived the scheduler"
+    );
+    pool.close();
+    db.cleanup().await;
 }
 
 /// Each failed reap pass publishes and counts once, eagerly, while the claim loop is held in a
@@ -2013,14 +2184,68 @@ async fn healthy_task_in_a_batch_with_a_bad_payload_runs() {
         .unwrap()
         .build()
         .unwrap();
+    let health = scheduler.health();
     let run = start(scheduler);
 
-    wait_for(&db, good, TaskStatus::Done, Duration::from_secs(20)).await;
-    // Dead-lettered on its own task, after the dispatch.
-    wait_for(&db, bad, TaskStatus::Dead, Duration::from_secs(20)).await;
+    // The bad task is dead-lettered on its own task, after the dispatch.
+    for (id, status) in [(good, "done"), (bad, "dead")] {
+        let settled = until(Duration::from_secs(20), async || {
+            db.scalar(&format!(
+                "SELECT count(*) AS n FROM queue_tasks WHERE id = {} AND status = '{status}'",
+                id.0
+            ))
+            .await
+                == 1
+        })
+        .await;
+        if !settled {
+            let seen = health.borrow().clone();
+            let pool = db.pool.status();
+            panic!(
+                "task {} is not {status} (good {}, bad {})\nhealth: {seen:?}\npool: {pool:?}\n{}",
+                id.0,
+                good.0,
+                bad.0,
+                diagnose(&db).await
+            );
+        }
+    }
 
     run.stop().await;
     db.cleanup().await;
+}
+
+/// Every task and attempt in the schema and every session of this database that is not idle: what a
+/// task that never settled was waiting for. Other databases' queries are not ours to print. On a connection of its own and within 5 s, so neither a full
+/// pool nor a blocked read hides the failure it describes; a refused connection is an answer too.
+async fn diagnose(db: &TestDb) -> String {
+    let read = async {
+        let mut conn = AsyncPgConnection::establish(&common::database_url())
+            .await
+            .map_err(|e| format!("could not connect: {e}"))?;
+        diesel::sql_query(format!(
+            "SELECT concat_ws(E'\\n', \
+             (SELECT string_agg('task ' || to_jsonb(t)::text, E'\\n' ORDER BY id) \
+                FROM \"{0}\".queue_tasks t), \
+             (SELECT string_agg('attempt ' || to_jsonb(a)::text, E'\\n' ORDER BY task_id, lock_token) \
+                FROM \"{0}\".queue_task_attempts a), \
+             (SELECT format('sessions %s of %s', count(*), current_setting('max_connections')) \
+                FROM pg_stat_activity), \
+             (SELECT string_agg(format('pid=%s state=%s wait=%s/%s blocked_by=%s query=%s', pid, \
+                    state, wait_event_type, wait_event, pg_blocking_pids(pid), left(query, 100)), E'\\n') \
+                FROM pg_stat_activity WHERE state <> 'idle' AND pid <> pg_backend_pid() \
+                  AND datname = current_database())) AS line",
+            db.schema
+        ))
+        .get_result::<Line>(&mut conn)
+        .await
+        .map(|row| row.line)
+        .map_err(|e| format!("could not read: {e}"))
+    };
+    match tokio::time::timeout(Duration::from_secs(5), read).await {
+        Ok(Ok(text) | Err(text)) => text,
+        Err(_) => "diagnosis timed out after 5 s".to_owned(),
+    }
 }
 
 #[tokio::test]
@@ -2388,7 +2613,7 @@ struct PidPool {
 }
 
 impl pg_task_scheduler::SchedulerPool for PidPool {
-    type Conn = diesel_async::pooled_connection::deadpool::Object<AsyncPgConnection>;
+    type Conn = <Pool<AsyncPgConnection> as pg_task_scheduler::SchedulerPool>::Conn;
 
     async fn acquire(&self) -> Result<Self::Conn, pg_task_scheduler::PoolError> {
         if *self.deny.lock().unwrap() == Some(tokio::task::id()) {

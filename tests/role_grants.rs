@@ -419,11 +419,41 @@ async fn each_role_does_its_own_work() {
         let mut worker = roles.connect(WORKER).await;
         store::queue_stats(&mut worker).await.unwrap();
 
+        // The delete of a clean shutdown, on a row of its own: the worker's is best-effort.
+        let gone = store::WorkerRegistration {
+            worker_id: WorkerId::try_from("gone").unwrap(),
+            label: None,
+            status: store::WorkerStatus::Stopping,
+            last_error: None,
+            queues: vec![],
+            task_names: vec![],
+            lost_after: Duration::from_secs(60),
+        };
+        store::upsert_worker(&mut worker, &gone).await.unwrap();
+        store::remove_worker(&mut worker, &gone.worker_id)
+            .await
+            .unwrap();
+        roles
+            .until(
+                "SELECT count(*) AS n FROM queue_workers WHERE worker_id = 'gone'",
+                0,
+            )
+            .await;
+
         cancel.cancel();
         run.await.unwrap();
-        roles
-            .until("SELECT count(*) AS n FROM queue_workers", 0)
-            .await;
+        let stopped = std::time::Instant::now();
+        loop {
+            let left = store::workers(&mut worker).await.unwrap();
+            if !left.iter().any(store::WorkerView::serves) {
+                break;
+            }
+            assert!(
+                stopped.elapsed() < Duration::from_secs(20),
+                "the stopped worker still serves its queues: {left:?}"
+            );
+            tokio::time::sleep(ms(20)).await;
+        }
 
         // The relay runs the README's own statements.
         let statements = fences(&readme(), "### Transactional outbox", "sql");
