@@ -434,7 +434,7 @@ use pg_task_scheduler::{CancellationToken, Scheduler, TaskError};
 # #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 # struct SendEmailArgs { user_id: uuid::Uuid }
 # async fn deliver(_idempotency_key: &str, _args: SendEmailArgs) -> Result<(), std::io::Error> { Ok(()) }
-# pub async fn example(pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>) -> Result<(), Box<dyn std::error::Error>> {
+# pub async fn example(pool: impl pg_task_scheduler::SchedulerPool) -> Result<(), Box<dyn std::error::Error>> {
 let scheduler = Scheduler::builder(pool)
     .lease_duration(Duration::from_secs(60))
     .heartbeat_interval(Duration::from_secs(20))
@@ -501,7 +501,7 @@ impl Task for RebuildReport {
     type Args = serde_json::Value;
 }
 
-# async fn example(pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>) -> Result<(), Box<dyn std::error::Error>> {
+# async fn example(pool: impl pg_task_scheduler::SchedulerPool) -> Result<(), Box<dyn std::error::Error>> {
 let scheduler = Scheduler::builder(pool)
     .queue("default", NonZeroUsize::new(16).unwrap())?
     .queue("bulk", NonZeroUsize::new(4).unwrap())?
@@ -633,11 +633,11 @@ impl From<diesel::result::Error> for ShipError {
 }
 
 async fn ship_order(
-    pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
+    pool: impl pg_task_scheduler::SchedulerPool,
     ctx: TaskContext,
     order_id: i64,
 ) -> Result<(), TaskError> {
-    let mut conn = pool.get().await.map_err(TaskError::retry)?;
+    let mut conn = pool.acquire().await.map_err(TaskError::retry)?;
     conn.transaction::<_, ShipError, _>(async |c| {
         // Lock and validate ownership first; the reaper skips a locked row.
         store::lock_owned(c, &ctx.lease).await?;
