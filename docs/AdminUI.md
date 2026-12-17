@@ -1368,7 +1368,9 @@ changed and why.
   (5 s of releases, 0.5 s for the delete). On a slow but live database, a write
   that times out leaves the row to read as lost after 3 × `registry_interval`
   and be pruned after 24 h; display only, so harmless. A timed-out write counts
-  in `registry_failures_total`.
+  in `registry_failures_total`. The server gives up on a blocked write
+  within `stall_timeout`
+  ([Review decisions, entry 162](ReviewDecisions.md#162-the-final-registry-delete-has-the-same-limits-as-every-registry-write)).
 
 ### 6.9 A new worker reads `starting` until its second write
 
@@ -1394,8 +1396,9 @@ changed and why.
 
 - **Source:** Ledger note (Task 6).
 - **Decision:** A periodic upsert cut off by shutdown, or a `stopping` write that
-  timed out, may still execute on the server after the delete.
-- **Why:** Dropping a future does not cancel a statement already sent.
+  timed out, may still commit on the server after the delete, if its `COMMIT` was
+  already sent. Cut off any earlier, it rolls back.
+- **Why:** Dropping a future does not recall a `COMMIT` already sent.
 - **Expected behaviour:** Rarely, a cleanly stopped worker reappears, reads
   live for up to 3 × `registry_interval`, then lost, and is pruned after 24 h.
 

@@ -269,14 +269,17 @@ impl<P: SchedulerPool> Scheduler<P> {
         in_flight.shutdown().await;
         // It exits within REGISTRY_SHUTDOWN_TIMEOUT of `cancel`. That bounds shutdown, not the
         // server: a periodic upsert cut off by `cancel`, or a `stopping` write that timed out,
-        // may still execute after the delete below and re-create the row, which then reads
-        // live until its `lost_after` (docs/AdminUI.md §6.11).
+        // may still commit after the delete below if its COMMIT was already sent, and re-create
+        // the row, which then reads live until its `lost_after` (docs/AdminUI.md §6.11).
         if let Err(error) = registration.await {
             tracing::error!(%error, "registry task panicked");
         }
         registry_bounded(async {
             let mut conn = acquire(&pool, config.stall_timeout).await?;
-            store::remove_worker(&mut conn, &config.worker_id).await
+            bounded(&mut conn, config.stall_timeout, async |c| {
+                store::remove_worker(c, &config.worker_id).await
+            })
+            .await
         })
         .await;
         // `health` reports Stopped as it drops
