@@ -165,7 +165,9 @@ bounded by 5 s.
 
 ## Where to look in the source
 
-All in `src/`. It is meant to be read as a template.
+All in `src/`. It is meant to be read as a template. (`examples/recovery.rs` is not
+part of the demo: it kills workers and PostgreSQL to show that the queue recovers. See
+[Validation Status](../docs/Concurrency.md#validation-status).)
 
 | File | What it shows |
 | --- | --- |

@@ -573,6 +573,8 @@ by a cursor, so an old pending backlog cannot make it scan unbounded.
 
 ## Validation Status
 
+### Automated tests
+
 The integration suite covers every requirement of the
 [testing contract](SchedulerDesign.md#testing-contract). It also covers:
 heartbeats while a handler holds the row lock, replay followed by a reclaim,
@@ -588,14 +590,58 @@ retries and wakeups (`tests/pause.rs`). The race between a cancel's snapshot and
 a claim's commit is argued above, not tested: it cannot be forced
 deterministically.
 
-Not yet automated:
+Pool exhaustion inside one process is covered by
+`worker::an_exhausted_pool_reports_degraded_within_stall_timeout` and
+`worker::stalled_background_work_leaves_room_for_healthy_work`. No test kills a
+process or stops PostgreSQL.
 
-- process-kill fault injection at random points around claim, effect,
-  completion, and heartbeat;
-- database outages longer than a lease;
-- pool exhaustion (stalled reaper, retention, registry and dead-letter writes are
-  covered by `worker::stalled_background_work_leaves_room_for_healthy_work`);
-- throughput and latency at production scale.
+### Staging observation, 2026-12-16
 
-Run these with the host's PostgreSQL version, pool sizing, payload sizes, and
+[`example-app/examples/recovery.rs`](../example-app/examples/recovery.rs) does both. It
+runs two worker processes and a deduplicating receiver against a disposable
+PostgreSQL container, interrupts them one way at a time, and then accounts for every
+task, attempt, command and effect. It is run by hand; its header has the commands. CI
+only compiles it.
+
+One run, at commit `2ddd4c7`, passed all 34 of its checks. It took 28 minutes on one
+Linux machine with PostgreSQL 18.3.
+
+| Setting | Value |
+| --- | --- |
+| Load | 20 tasks a second, with 20 s at 40 a second; 50 ms handlers; 1 KiB payloads; one outbox command for each task |
+| Workers | two processes, each with 4 slots and a Deadpool of 16; `cron` on, with no schedules |
+| Timing | lease 30 s, heartbeat 10 s, reaper 20 s, crash retry 10 s, `tcp_user_timeout` 30 s |
+| Outbox | retention 60 s, `batch_size` 1,600; 8,000 overdue published rows and 100 old pending ones at the start; 100 new commands delivered but not acknowledged |
+| Between cases | at least 180 s of steady load |
+
+Steady limits were an oldest due age under 5 s and a 95th percentile from enqueue to
+completion under 2 s. Detection was allowed 60 s, and the return to steady 120 s.
+
+| Interruption | Detected after | Steady again after restoring | Seen |
+| --- | --- | --- | --- |
+| Worker killed (`SIGKILL`) after its claim, before any effect | 44.6 s, as `lease_expired` | at once | The other worker ran attempt 2. One effect. |
+| Worker killed after the receiver applied the effect | 40.6 s, as `lease_expired` | at once | The receiver got the key twice and applied it once. |
+| Worker frozen (`SIGSTOP`) past its lease, then resumed | 30.7 s, as `lease_expired` | at once | The other worker finished the task. The resumed one dropped its handler and went on with new work. |
+| PostgreSQL killed for 46 s with work in flight | 0.04 s, as `Degraded` on both workers | 18.7 s | The 5 tasks in flight ran again after their leases. Both workers recovered without a restart. At worst 875 tasks were queued and the oldest had been due for 6.4 s. |
+| A worker's pool held until an acquire timed out | 30.0 s, as `Degraded` | 0.9 s | The other worker carried the load. The first finished new work without a restart. |
+| Task out of attempts, then `queue::replay` | 2.0 s, in `queue_stats` | 0.9 s | No effect before the replay, one audit row, one effect after it. |
+
+- **Reconciled:** 32,309 enqueued keys were the 32,309 stored tasks, all `done`. Of
+  32,320 attempts, each was closed and no stale owner completed one. 32,316 effects
+  arrived and 32,309 were applied, one for each task. Every command arrived, the 200
+  held back included, and none was applied twice.
+- **Steady load:** the 95th percentile from enqueue to completion was 60 ms. The 8,000
+  overdue rows were gone in 40 s, and the queue's tables and indexes reached 65 MiB.
+
+What it does not show:
+
+- Capacity. The load was far below what two workers can do, and the workers, the
+  receiver and PostgreSQL shared one machine.
+- A commit whose reply was lost. 901 enqueues failed during the outage and succeeded on
+  a retry with the same key, but none of the failed calls had committed.
+- A network that goes silent, where `tcp_user_timeout` is the only bound. The killed
+  server refused connections at once, so the outage was detected at once.
+- Failover, restore, days of load, or process loss at random points in a handler.
+
+Measure those with the host's PostgreSQL version, pool sizing, payload sizes, and
 retention policy before relying on a capacity figure.

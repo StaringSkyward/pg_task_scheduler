@@ -143,11 +143,15 @@ it was a judgement call made during the work, open to change.
 ### 11. First release is plain `0.1.0`
 
 - **Source:** call.
-- **Decision:** Plain `0.1.0`, with no `-alpha` suffix. The README says the
-  crate is in early alpha.
+- **Decision:** Plain `0.1.0`, with no pre-release suffix. The README says the crate is
+  in beta, and says what that rests on: what was tested, what was not, that external
+  effects are not exactly-once, and that the admin crate is separate.
 - **Why:** Under Cargo's semver rules a new 0.x minor version may break the API,
   so `0.1.0` already promises little, and `cargo add` skips pre-release versions
   by default. Patch releases are different; see §13.
+- **Changed by the beta review:** the README said "early alpha" until the tests
+  repeated, the outbox sizing was corrected and recovery was demonstrated
+  ([Review decisions, entries 149, 150 and 153](ReviewDecisions.md#beta-review-2026-12-16-findings)).
 
 ### 12. The README describes the first release, not its history
 

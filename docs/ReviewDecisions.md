@@ -5459,3 +5459,29 @@ stays untouched (entry 130).
   is unchanged. CI builds the core docs with warnings denied, once without default
   features and once with all of them.
 - **Expected behaviour:** both builds pass (CI's `docs` job).
+
+### 153. Recovery is shown with real processes
+
+- **Finding:** the tests abort a handler and exhaust a pool inside one process. Nothing
+  had shown recovery after a worker process dies, or after PostgreSQL is away for
+  longer than a lease, under load and with the outcome reconciled.
+- **Source:** call. The beta review's "evidence still needed".
+- **Decision:**
+  - `example-app/examples/recovery.rs` runs the exercise, through the public API only
+    (SQL seeds the outbox, relays it with the README's query, and reads the results).
+  - Ruling: it is an example of the demo crate and not a crate of its own. CI already
+    lints and builds that crate, so the runner keeps compiling, and nothing runs it by
+    accident.
+  - Ruling: it has a sixth case beside the five planned, a worker frozen past its lease
+    and then resumed. A killed worker can never act as a stale owner; a frozen one can
+    try.
+  - The README's status is now beta, and says what was and was not tested.
+- **Why:** a team that depends on the queue needs to know how long each failure takes to
+  show, and that nothing is lost or done twice by it.
+- **Expected behaviour:** on 2026-12-16, at `2ddd4c7`, all 34 checks passed. The settings,
+  the times for each case, the totals and the limits are in
+  [Concurrency: Validation Status](Concurrency.md#staging-observation-2026-12-16). These
+  are observations of one run; the automated tests are listed separately there.
+- **Found on the way:** a rehearsal's check expected one attempt for each fencing token,
+  and failed on the replayed task. A replay takes a token too, as documented, so the
+  check now counts audited replays.

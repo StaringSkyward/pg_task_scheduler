@@ -5,9 +5,21 @@ using Diesel, `diesel-async`, and Tokio. PostgreSQL is the system of record for
 task state, scheduling, retries, ownership, and completion. Immediate tasks,
 scheduled tasks, and retries all use the same `due_at` mechanism.
 
-**Status: early alpha.** The API and the database schema may change in a new minor
-release (0.2.0, 0.3.0). Patch releases (0.1.x) stay compatible; see
-[Upgrading](#upgrading).
+**Status: beta.** Start with one queue whose work you could recover by hand.
+
+- **Tested:** the full test suite on PostgreSQL 14 and 18, and one recovery exercise
+  on PostgreSQL 18 with two worker processes and 20 tasks a second on a single
+  machine: killed and frozen workers, a database outage, an exhausted pool and a dead
+  task, with every task and command accounted for afterwards
+  ([what was run](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/docs/Concurrency.md#validation-status)).
+- **Not tested:** days of sustained load, failover, restore, or workers and database on
+  separate machines. Try those on your own deployment before you depend on them.
+- **Delivery:** a handler's external effect can happen zero, one or several times, so
+  the receiver must deduplicate. A `dead` task waits for you to replay it. See
+  [Guarantees](#guarantees).
+- **Compatibility:** patch releases (0.1.x) keep the API and the schema compatible. A
+  new minor release (0.2.0, 0.3.0) may change both; see [Upgrading](#upgrading).
+- **Admin UI:** a separate crate, on GitHub only for now (see [Admin UI](#admin-ui)).
 
 Requires PostgreSQL 14 or later, Rust 1.88 or later, Tokio, Diesel 2.3 and
 `diesel-async` 0.9. The migrations require a UTF8 database, and fail at once in
