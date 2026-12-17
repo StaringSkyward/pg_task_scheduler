@@ -222,12 +222,14 @@ can be yanked but not replaced.
    Install dependencies and verbatim samples, and runs its task to `done`. Also
    require CI's `consumer` (PostgreSQL 14 and 18), `audit`, `msrv` and `test`
    jobs to pass on the release commit.
-3. Run `cargo publish --dry-run --locked -p pg_task_scheduler`.
+3. Run `cargo +1.88 publish --dry-run --locked -p pg_task_scheduler`, then take the
+   checksum again. It must be step 1's: the dry run rebuilds the archive, and another
+   Cargo version writes the same files with different tar headers.
 4. Tag the release and push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
    The README's migrations link and both READMEs' git instructions for the
    admin crate point at it. Open that migrations link before going on: the
    published README cannot be corrected without a new release.
-5. Publish it: `cargo publish --locked -p pg_task_scheduler`. Then add the
+5. Publish it: `cargo +1.88 publish --locked -p pg_task_scheduler`. Then add the
    published version to a fresh project from crates.io and run the README's
    Enqueue and Worker samples once.
 6. For the next release, first decide patch or minor by §13, then bump:

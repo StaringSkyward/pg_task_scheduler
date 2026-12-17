@@ -1,6 +1,6 @@
 # Review Decisions and Expected Behaviour
 
-This records what was decided about each finding of the fifteen
+This records what was decided about each finding of the sixteen
 whole-repository reviews made before the first release, and what each decision
 looks like from outside. Most of the reviews are kept out of the repository, so
 each entry restates its finding.
@@ -45,6 +45,11 @@ each entry restates its finding.
   (docs/reviews/whole-repo-review-20261215-002.md), and planned in
   docs/plans/2026-12-16-beta-readiness.md. Entries 148–152 follow its findings 1–5
   in order; entry 153 is the recovery exercise it asked for.
+- **The beta follow-up of 2026-12-17** was run at `90ea9e2`, the head of PR #12, in
+  three passes (docs/reviews/whole-repo-review-20261217-001.md to -003.md). Entries
+  154–159 cover its findings in the README, the recovery runner, the
+  release steps, the admin UI and the test diagnostics. Its finding on the saved release
+  scripts concerns files kept outside the repository, and was fixed there.
 
 It describes the code as shipped. Each entry has a source: **(user)** means the
 user decided it; **(call)** means it was a judgement call, open to change.
@@ -53,7 +58,7 @@ affects. Where a later review changed an entry, that entry ends with a
 **Changed by review 02**, **Changed by review 03** or **Changed by review 04**
 line that says what is different now and links to the later entry. An entry
 that entry 47 changed has a **Changed by entry 47** line in the same way. A
-**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94, 96, 106, 113, 116, 119, 120, 134, 144, 148, 149, 150 or 151) says what that entry
+**Changed by entry N** pointer (47 to 52, 54 to 56, 62, 66, 68, 70, 72, 73, 74, 75, 77, 79, 80, 81, 86, 89, 90, 91, 92, 93, 94, 96, 106, 113, 116, 119, 120, 134, 144, 148, 149, 150, 151, 155, 156 or 158) says what that entry
 changed; when it changes one bullet only, it may sit inside that bullet instead
 of ending the entry.
 
@@ -5356,6 +5361,8 @@ stays untouched (entry 130).
     before anything changes.
   - Pages show a line break in a queue name as `\n` or `\r`, and a backslash as
     `\\`. Links keep the names in the URL, where percent-encoding is exact.
+    **Changed by entry 158:** every page does this, for task names and errors too, and
+    for tabs and characters that cannot be seen.
   - Ruling: a task name with a line break gets no bulk action, on the link as well
     as on the form. The operator types the name to confirm, and a browser's text
     box cannot hold a line break.
@@ -5485,3 +5492,109 @@ stays untouched (entry 130).
 - **Found on the way:** a rehearsal's check expected one attempt for each fencing token,
   and failed on the replayed task. A replay takes a token too, as documented, so the
   check now counts audited replays.
+- **Changed by entries 155 and 156:** the runner now rejects a run with samples missing,
+  and refuses a container that is not the server it is connected to.
+
+## Beta follow-up reviews 2026-12-17: findings
+
+### 154. The README's examples compile with any pool
+
+- **Finding:** the worker, queue and transactional-handler examples named Deadpool's
+  type, and the last called its `get()`. With `bb8` alone, or with no pool feature, three
+  of the eight examples did not compile. CI built the docs without Deadpool but never
+  compiled the examples that way.
+- **Source:** call.
+- **Decision:** they take `impl pg_task_scheduler::SchedulerPool` and call `acquire()`.
+  CI's `docs` job runs the examples with no default features and with `bb8` only.
+- **Why:** the README is the crate's front page, and a published one cannot be corrected
+  without a new release.
+- **Expected behaviour:** all eight examples compile with no features, `bb8`, `cron`, both,
+  the defaults and all features. The README consumer, which uses Deadpool, still runs its
+  task to `done` on Rust 1.88.
+
+### 155. The recovery runner notices samples it did not get
+
+- **Finding:** the runner kept only successful polls in memory. Ten good samples counted as
+  ten in a row even with two minutes of failed polls among them, so an outage could pass
+  as a recovery within 120 s.
+- **Source:** call.
+- **Decision:**
+  - Neighbouring samples must be at most 1.5 s apart: the one-second cadence and half a
+    second for scheduling delays. A failed poll leaves two seconds, and a stalled sampler
+    leaves more, so one rule covers both. A sample now carries the time its poll began;
+    with the time it ended, a slow poll could have narrowed the gap.
+  - The steady limits, which the review did not mention, had the same hole. They now fail
+    if any steady period has such a gap, its edges included.
+- **Expected behaviour:** tests in `recovery.rs`, with made-up times and no database, date
+  ten samples to the first, start again after an unhealthy sample or a missed one, and
+  date the review's timeline to 131.94 s, past the limit. Cargo runs an example's tests
+  only if its manifest says so; `example-app/Cargo.toml` does.
+- **The run in entry 153 stands:** its saved samples give the same six times under the new
+  rule, and its steady samples were at most 1.01 s apart.
+
+### 156. The recovery runner stops only the server it is connected to
+
+- **Finding:** `DATABASE_URL` and `CONTAINER` were read independently, so a stale container
+  name could get an unrelated PostgreSQL killed. If the workers then noticed nothing, the
+  wait timed out and the container was not started again.
+- **Source:** call.
+- **Decision:** before it creates anything, the runner compares the server's
+  `system_identifier` with the one `pg_controldata` reports inside the container, and
+  refuses to go on if they differ. The container is started again whether or not the
+  outage was detected.
+- **Alternative rejected:** having the runner create the container. It would own the image,
+  port and clean-up too, and the commands in its header already do that.
+- **Expected behaviour:** a mismatched or unreadable identifier is refused
+  (`another_server_s_container_is_refused`), and a failed detection still starts the server
+  (`a_failed_detection_still_restarts_the_server`). Neither test touches a container.
+- **Limit:** a replica, or a copy of a data directory, shares its original's identifier.
+
+### 157. One Cargo version makes every release archive
+
+- **Finding:** the release steps packaged with Cargo 1.88 but left the dry run and the
+  upload to the repository's toolchain. Both hold the same 38 files, but the tar headers
+  differ, so the published archive would not have matched the recorded checksum.
+- **Source:** call.
+- **Decision:** the dry run and the upload use `cargo +1.88` too, and the checksum is taken
+  again after the dry run ([Publishing: Release steps](Publishing.md#release-steps)).
+- **Expected behaviour:** the checksum after the dry run is the packaged one, which is the
+  archive the consumer check tested.
+
+### 158. Names and errors that differ look different
+
+- **Finding:** HTML collapses white space, so queues named with one space, two spaces or a
+  tab between the same words looked the same in the overview and on the confirm page, as
+  did errors that differ only in their line breaks. The forms changed the right one, but
+  the operator could not tell which row that was.
+- **Source:** call.
+- **Decision:**
+  - Every page shows queue names, task names and task keys with Rust's own escapes
+    (`str::escape_debug`, with quotes left alone): `\t`, `\n`, `\u{a0}`, `\u{200b}`. So do the
+    errors in lists, in failure groups and on the confirm page. The review named the
+    overview and the confirm page; the other lists had the same problem.
+  - The stylesheet keeps repeated spaces. Writing them as no-break spaces would have done
+    it without a style, but a name copied from the page would then be a different name.
+  - Ruling: the confirm page still shows the task name as it is, because the operator types
+    it there (entry 148). A name typed wrongly is refused.
+  - Ruling: a task's own page shows its errors as they were written, line breaks included.
+    There is no other task there to confuse them with.
+  - The overview offers no "Replay all" for a task name with a line break. The link led only
+    to a refusal.
+- **Limit:** letters that look alike, such as Latin and Cyrillic `a`, still do.
+- **Expected behaviour:** `actions::action_pages_tell_similar_queue_names_apart`,
+  `actions::pages_tell_similar_errors_apart`, `actions::lists_tell_similar_names_apart` and
+  `actions::a_failure_group_is_replayed_only_if_its_name_can_be_typed`. The tests cannot see
+  the stylesheet's part. On 2026-12-17, in headless Chrome 159 at desktop and phone widths,
+  ten names that differ only in this way all showed differently, and did not without the
+  stylesheet rule.
+
+### 159. Test diagnostics keep to the test database
+
+- **Finding:** when a worker test times out it prints every session that is not idle, with the
+  start of its query. On a shared server that includes other databases' SQL.
+- **Source:** call.
+- **Decision:** only sessions of the test database are listed.
+- **Suggestion not taken:** leaving the query text out as well. What remains is the test
+  suite's own SQL, and it is what names the statement that was stuck.
+- **Expected behaviour:** a query running in another database of the same server is not
+  printed; one in the test database is.
