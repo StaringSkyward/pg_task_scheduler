@@ -626,13 +626,7 @@ impl Driver {
     }
 
     fn append(&self, file: &str, line: &impl Serialize) {
-        let path = self.out.join(file);
-        let mut file = File::options()
-            .create(true)
-            .append(true)
-            .open(path)
-            .expect("journal");
-        writeln!(file, "{}", json!(line)).expect("journal line");
+        append(&self.out.join(file), line);
     }
 
     async fn count(&self, sql: &str) -> Result<i64, Error> {
@@ -1286,6 +1280,39 @@ impl Driver {
         Ok(())
     }
 
+    /// The saved journals can be read line by line, and hold what was counted in memory.
+    fn journals(&self) {
+        let read = |file: &str| journal(&self.out.join(file));
+        let saved = || -> Result<_, Error> {
+            let mut enqueued: Vec<(String, i64)> = read("enqueued.jsonl")?
+                .iter()
+                .map(|e| {
+                    let key = e["key"].as_str().unwrap_or_default();
+                    (key.into(), e["id"].as_i64().unwrap_or_default())
+                })
+                .collect();
+            enqueued.sort_unstable();
+            let others = read("health.jsonl")?.len() + read("samples.jsonl")?.len();
+            Ok((enqueued, read("receipts.jsonl")?.len(), others))
+        };
+        let state = self.state.lock().unwrap();
+        let counted = state.enqueued.iter().map(|(k, e)| (k.clone(), e.id));
+        let counted: BTreeMap<String, i64> = counted.collect();
+        drop(state);
+        let received = self.receiver.lock().unwrap().receipts.len();
+        match saved() {
+            Ok((enqueued, receipts, others)) => self.check(
+                enqueued.iter().cloned().eq(counted) && receipts == received,
+                format!(
+                    "journals hold {} enqueues, {receipts} receipts and {others} samples and \
+                     health changes",
+                    enqueued.len()
+                ),
+            ),
+            Err(e) => self.check(false, format!("journals: {e}")),
+        }
+    }
+
     /// The steady limits, outside each interruption and its recovery.
     fn steady(&self, started: DateTime<Utc>, tasks: &[TaskRow]) {
         let state = self.state.lock().unwrap();
@@ -1346,6 +1373,28 @@ impl Driver {
             format!("queue schema at most {} MiB", bytes >> 20),
         );
     }
+}
+
+/// Add `line` to the journal at `path`, in one write: several tasks append at once, and only a
+/// single write keeps a record whole.
+fn append(path: &Path, line: &impl Serialize) {
+    let mut file = File::options()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("journal");
+    let line = format!("{}\n", json!(line));
+    file.write_all(line.as_bytes()).expect("journal line");
+}
+
+/// The records of the journal at `path`: one JSON object on each line, and nothing else.
+fn journal(path: &Path) -> Result<Vec<Value>, Error> {
+    let text = std::fs::read_to_string(path)?;
+    let parse = |(i, line): (usize, &str)| match serde_json::from_str(line) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        _ => Err(format!("{}:{}: not one JSON object", path.display(), i + 1).into()),
+    };
+    text.lines().enumerate().map(parse).collect()
 }
 
 fn outcomes(attempts: &[AttemptRow]) -> Vec<&str> {
@@ -1581,6 +1630,7 @@ async fn drive(url: &str) -> Result<(), Error> {
         );
     }
     d.reconcile(started).await?;
+    d.journals();
 
     let state = d.state.lock().unwrap();
     let failed = state.checks.iter().filter(|(ok, _)| !ok).count();
@@ -1652,6 +1702,53 @@ mod tests {
         let found = settled(std::iter::once(0.95).chain((0..10).map(|i| 131.94 + f64::from(i))));
         assert_eq!(found, Some(131.94));
         assert!(found.unwrap() > MAX_RECOVER);
+    }
+
+    /// Many tasks write one journal at once. No record may be joined to another or cut by one,
+    /// however long it is.
+    #[test]
+    fn concurrent_journal_writers_keep_one_record_to_a_line() {
+        let path = std::env::temp_dir().join(format!("recovery-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::thread::scope(|s| {
+            for writer in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    for i in 0..500 {
+                        let pad = "x".repeat(i);
+                        append(path, &json!({"key": writer * 500 + i, "pad": pad}));
+                    }
+                });
+            }
+        });
+        let records = journal(&path);
+        std::fs::remove_file(&path).unwrap();
+        let mut keys: Vec<u64> = records
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_u64().unwrap())
+            .collect();
+        keys.sort_unstable();
+        assert!(keys.into_iter().eq(0..4000));
+    }
+
+    #[test]
+    fn a_journal_with_a_joined_split_or_empty_line_is_refused() {
+        let path = std::env::temp_dir().join(format!("damaged-{}.jsonl", std::process::id()));
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            journal(&path).map(|records| records.len()).ok()
+        };
+        assert_eq!(read("{\"a\":1}\n{\"a\":2}\n"), Some(2));
+        for damaged in [
+            "{\"a\":1}{\"a\":2}\n\n",
+            "{\"a\":1}\n\n",
+            "{\"a\"\n:1}\n",
+            "1\n",
+        ] {
+            assert_eq!(read(damaged), None, "{damaged}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

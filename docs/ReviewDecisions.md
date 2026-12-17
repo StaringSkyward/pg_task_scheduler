@@ -49,7 +49,8 @@ each entry restates its finding.
   three passes (docs/reviews/whole-repo-review-20261217-001.md to -003.md). Entries
   154–159 cover its findings in the README, the recovery runner, the
   release steps, the admin UI and the test diagnostics. A fourth pass (-004.md), at
-  `aab30b9`, gave entries 160 and 161. The findings on the saved release
+  `aab30b9`, gave entries 160 and 161, and a fifth (-005.md), at `288c993`, entries
+  162–164. The findings on the saved release
   scripts concern files kept outside the repository, and were fixed there.
 
 It describes the code as shipped. Each entry has a source: **(user)** means the
@@ -5619,6 +5620,7 @@ stays untouched (entry 130).
     a transaction. It is a type of the crate's own, no longer Deadpool's `Object`.
   - `SchedulerPool`'s docs ask the same of a custom pool.
   - The registry's `stopping` write sets the same timeouts as the periodic one. It had none.
+    The delete that follows it had none either, which entry 162 fixes.
 - **Suggestion not taken alone:** testing the delete grant directly and no longer expecting
   the worker's row to go. The test now does both, but that by itself would have hidden the
   cause.
@@ -5640,3 +5642,50 @@ stays untouched (entry 130).
   `actions::the_overview_tells_a_missing_error_from_an_empty_or_dash_one`. On 2026-12-17, in
   headless Chrome, groups with no error, an empty one, `—` and `no error` all looked
   different.
+
+### 162. The final registry delete has the same limits as every registry write
+
+- **Finding:** the delete of a worker's registry row at shutdown had no timeouts on the
+  server, although the README promises `stall_timeout` for every registry write. The
+  scheduler stopped waiting after 0.5 s, but a delete blocked by a lock went on waiting, on a
+  connection that the pool counted as free.
+- **Source:** **(user)** approved the review's fix.
+- **Decision:** the worker runs the delete in `bounded`, like its other registry writes.
+  `store::remove_worker` is unchanged: a direct caller sets its own timeouts.
+- **Trade-off:** a delete that misses the 0.5 s cut-off now rolls back. Before, it went
+  through once the lock cleared. The stopped worker then stays listed, reads as lost after
+  3 × `registry_interval` (45 s by default) and is pruned after 24 h. AdminUI.md §6.8 already
+  described that. It affects only the display.
+- **Expected behaviour:** `registry::a_blocked_delete_at_shutdown_ends_on_the_server`, which
+  failed before the change.
+
+### 163. The README does not promise a rollback once COMMIT is sent
+
+- **Finding:** the README said that a dropped handler whose connection came from
+  `SchedulerPool::acquire` rolls back. If `COMMIT` was already sent, PostgreSQL may still
+  commit. Entry 160's change had added that sentence.
+- **Source:** **(user)** approved corrected wording.
+- **Decision:** the README and Concurrency.md say what happens in both cases. The behaviour
+  is unchanged and safe: an effect and a completion in one transaction commit together or not
+  at all.
+- **Suggestion not taken:** telling the reader to check persisted state before retrying the
+  effect. The scheduler does that: a done task is not released or run again.
+- **Expected behaviour:**
+  `worker::a_handler_dropped_during_its_commit_leaves_the_task_done`.
+
+### 164. The recovery exercise writes each journal record in one go
+
+- **Finding:** concurrent producers could join two records of `enqueued.jsonl` on one line.
+  The passing run at `288c993` has 28 such lines, counting the blank ones. All 32,509 of its
+  records are there, and the exercise counts from memory, so its result stands.
+- **Source:** **(user)** approved the fix.
+- **Also found:** records longer than 128 bytes were written in pieces, so one could be cut
+  in two by another. That happened once in the `health.jsonl` of the run at `aab30b9`.
+- **Decision:** each record and its newline go to the file in a single append. At the end,
+  the exercise reads its journals back. It fails if a line is not one JSON object, or if the
+  enqueues or receipts differ from what it counted.
+- **Suggestion not taken:** a lock shared by the writers. One append is already whole on a
+  local Linux disk, which is where the exercise runs.
+- **Expected behaviour:** in `example-app/examples/recovery.rs`,
+  `concurrent_journal_writers_keep_one_record_to_a_line`, which failed before the change, and
+  `a_journal_with_a_joined_split_or_empty_line_is_refused`.
