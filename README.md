@@ -150,4 +150,4 @@ worker registry do, and why.
 - [Operations](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/docs/guide/Operations.md): retention, replay, cancel, health, connections, the
   timeout contract, observability and the admin UI
 - [Recurring Schedules](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/docs/guide/RecurringSchedules.md): cron schedules (the `cron` feature)
-- [Tests](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/docs/guide/Tests.md): running the test suite
+- [Tests](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/docs/Tests.md): running the test suite

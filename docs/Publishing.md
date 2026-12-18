@@ -206,7 +206,8 @@ it was a judgement call made during the work, open to change.
   - Users said the README was too big. It keeps the introduction, Install, Feature Flags
     and Guarantees, then links to one page per former section.
   - The pages have a directory of their own, apart from the design and decision records in
-    `docs/`, and are packaged with the crate.
+    `docs/`, and are packaged with the crate. `docs/Tests.md` is not one of them: it is
+    about running tests that the package does not contain.
   - The text moved as it was. Only headings, links, version numbers and phrases such as
     "this section" changed.
 - **Trade-off:** the crate's front page on crates.io and docs.rs no longer has a code
