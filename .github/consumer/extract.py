@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Copy the README's install and Rust samples into a scratch consumer."""
+"""Copy the README's Install block and the guide's Rust samples into a scratch consumer."""
 
 import json
 from pathlib import Path
 import sys
 
 
-def sample(readme: str, heading: str, language: str) -> list[str]:
-    lines = readme.splitlines()
+def sample(markdown: str, heading: str, language: str) -> list[str]:
+    lines = markdown.splitlines()
     start = lines.index(heading)
     level = len(heading) - len(heading.lstrip("#"))
     higher = tuple("#" * n + " " for n in range(1, level + 1))
@@ -34,15 +34,17 @@ def sample(readme: str, heading: str, language: str) -> list[str]:
     ]
 
 
-def rust_sample(readme: str, heading: str) -> str:
-    lines = sample(readme, heading, "rust")
+def rust_sample(markdown: str, heading: str) -> str:
+    lines = sample(markdown, heading, "rust")
     visible = [line[2:] if line.startswith("# ") else line for line in lines]
     return "\n".join(visible) + "\n"
 
 
 def main() -> None:
-    readme_path, consumer_path, packaged_path = map(Path, sys.argv[1:])
-    readme = readme_path.read_text()
+    root, consumer_path, packaged_path = map(Path, sys.argv[1:])
+    readme = (root / "README.md").read_text()
+    enqueue = (root / "docs/guide/Enqueue.md").read_text()
+    worker = (root / "docs/guide/Worker.md").read_text()
     consumer_path.mkdir(parents=True)
     (consumer_path / "src").mkdir()
 
@@ -64,13 +66,13 @@ publish = false
 
 """ + "\n".join(dependencies) + "\n"
     (consumer_path / "Cargo.toml").write_text(manifest)
-    (consumer_path / "src" / "enqueue.rs").write_text(rust_sample(readme, "## Enqueue"))
-    (consumer_path / "src" / "worker.rs").write_text(rust_sample(readme, "## Worker"))
+    (consumer_path / "src" / "enqueue.rs").write_text(rust_sample(enqueue, "# Enqueue"))
+    (consumer_path / "src" / "worker.rs").write_text(rust_sample(worker, "# Worker"))
     (consumer_path / "src" / "shipping.rs").write_text(
-        rust_sample(readme, "### PostgreSQL-contained work")
+        rust_sample(worker, "## PostgreSQL-contained work")
     )
     (consumer_path / "src" / "outbox.rs").write_text(
-        rust_sample(readme, "### Transactional outbox")
+        rust_sample(worker, "## Transactional outbox")
     )
 
 

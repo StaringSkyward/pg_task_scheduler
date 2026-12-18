@@ -733,7 +733,7 @@ fn days(n: i32) -> diesel::pg::data_types::PgInterval {
 }
 
 /// Schedulers that clean at the same moment look at the same rows, so their batches do not add
-/// up. README's sizing formula must therefore hold for one scheduler alone: 2 × 200 arrivals a
+/// up. RunningQueues.md's sizing formula must therefore hold for one scheduler alone: 2 × 200 arrivals a
 /// pass = 400 drains the backlog however the four passes line up. (Divided between them, 100
 /// each, the backlog grows by 100 a pass; that is not asserted, so that cleanup may improve.)
 #[tokio::test]

@@ -31,7 +31,7 @@ pending rows. The DDL enforces each row's shape; the crate's statements keep the
 lifecycle across rows (one open attempt for a running task, and a command's
 topic, payload and pending rows). Direct SQL may read, but must not insert or
 transition tasks, attempts or outbox rows. Producers in other languages are
-unsupported in 0.1.0, and there is no import validation.
+unsupported in 0.1.x, and there is no import validation.
 
 ## Invariants
 
@@ -757,7 +757,7 @@ recovers it after the lease expires.
   outcome always lands.
 - Observability goes through the `tracing` and `metrics` facades. The crate
   installs no subscriber or recorder. The metric names and labels are a public
-  contract, listed in the [README](../README.md#observability).
+  contract, listed in [Observability](guide/Operations.md#observability).
 
 ## Performance
 

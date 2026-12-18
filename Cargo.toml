@@ -10,7 +10,7 @@ repository = "https://github.com/StaringSkyward/pg_task_scheduler"
 
 [package]
 name = "pg_task_scheduler"
-version = "0.1.0"
+version = "0.1.1"
 description = "Embeddable PostgreSQL task queue for Diesel, diesel-async and Tokio"
 keywords = ["queue", "postgres", "jobs", "diesel", "scheduler"]
 categories = ["asynchronous", "database"]
@@ -19,7 +19,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-include = ["src", "migrations", "README.md", "LICENSE"]
+include = ["src", "migrations", "docs/guide", "README.md", "LICENSE"]
 
 [package.metadata.docs.rs]
 all-features = true

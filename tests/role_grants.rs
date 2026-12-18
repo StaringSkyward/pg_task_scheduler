@@ -1,7 +1,7 @@
-//! Runs the queue as the PostgreSQL roles documented in README.md's "Database roles".
+//! Runs the queue as the PostgreSQL roles documented in docs/guide/DatabaseRoles.md.
 //!
-//! The SQL is read from the README at run time, so the recipe and these tests cannot drift. Set
-//! `PGTS_README` to a scratch copy to prove that a missing grant fails.
+//! The SQL is read from the guide at run time, so the recipe and these tests cannot drift. Set
+//! `PGTS_GUIDE` to a scratch copy of `docs/guide` to prove that a missing grant fails.
 
 mod common;
 
@@ -45,20 +45,17 @@ const SCHEMA: &str = "task_queue";
 /// The roles a running application uses.
 const RUNTIME: [&str; 3] = [PRODUCER, WORKER, RELAY];
 
-fn readme() -> String {
-    let path = std::env::var("PGTS_README")
-        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/README.md").to_owned());
+fn guide(page: &str) -> String {
+    let dir = std::env::var("PGTS_GUIDE")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/docs/guide").to_owned());
+    let path = format!("{dir}/{page}");
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
 }
 
-/// The contents of each `lang` fence under `heading`, up to the next `## ` heading.
-fn fences(markdown: &str, heading: &str, lang: &str) -> Vec<String> {
-    let (_, rest) = markdown
-        .split_once(&format!("\n{heading}\n"))
-        .unwrap_or_else(|| panic!("README has no `{heading}` section"));
-    let section = rest.split("\n## ").next().unwrap();
-    section
-        .split(&format!("\n```{lang}\n"))
+/// The contents of each `sql` fence of a guide page.
+fn sql_fences(page: &str) -> Vec<String> {
+    guide(page)
+        .split("\n```sql\n")
         .skip(1)
         .map(|s| s.split_once("\n```").expect("closed fence").0.to_owned())
         .collect()
@@ -107,10 +104,10 @@ impl Install {
         Pool::builder(manager).build().unwrap()
     }
 
-    /// Follow the README: a superuser runs the first block; the migrator installs the schema,
+    /// Follow the page: a superuser runs the first block; the migrator installs the schema,
     /// then runs the grants, and the `cron` grants when the feature is on.
     async fn setup(&self) {
-        let blocks = fences(&readme(), "## Database roles", "sql");
+        let blocks = sql_fences("DatabaseRoles.md");
         let [roles, grants, cron] = &blocks[..] else {
             panic!("expected the roles, the grants and the cron grants: {blocks:?}");
         };
@@ -455,8 +452,8 @@ async fn each_role_does_its_own_work() {
             tokio::time::sleep(ms(20)).await;
         }
 
-        // The relay runs the README's own statements.
-        let statements = fences(&readme(), "### Transactional outbox", "sql");
+        // The relay runs the guide's own statements.
+        let statements = sql_fences("Worker.md");
         let [poll, publish] = &statements[..] else {
             panic!("expected the poll and the delete: {statements:?}");
         };

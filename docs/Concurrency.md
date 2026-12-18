@@ -538,8 +538,8 @@ by a cursor, so an old pending backlog cannot make it scan unbounded.
   average handler duration (Little's law). Each instance's limit is that number
   divided by the instance count, times 1.5 to 2 for bursts and retries. Keep
   (instances × pool `max_size`) under PostgreSQL's `max_connections`, with room
-  to spare. Queue layout, health signals and deploy advice are in the README's
-  [Running Queues](../README.md#running-queues).
+  to spare. Queue layout, health signals and deploy advice are in
+  [Running Queues](guide/RunningQueues.md).
 - **Lease duration:** keep it well above pool wait plus database latency, and
   above the longest DB-contained transaction. A database outage longer than the
   lease lets another worker start the task.

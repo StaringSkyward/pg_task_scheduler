@@ -361,7 +361,7 @@ pub async fn run(
     // The digest job is created at startup. `ensure_job` is safe on every
     // restart: it never resurrects a job an operator paused. It is
     // last-writer-wins on the definition, so changing the schedule needs the
-    // rollout order in the README's "Changing a task's arguments".
+    // rollout order in docs/guide/ChangingTaskArguments.md.
     let job = CreateJob::for_task::<Digest>(
         ScheduleName::try_from("digest")?,
         CronExpression::parse("*/5 * * * *")?,

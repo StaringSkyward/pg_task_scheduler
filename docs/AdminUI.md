@@ -4,7 +4,7 @@ This is the record of every decision behind the optional admin UI, and behind
 the core features it needs: the worker registry, cancel, bulk actions and pause.
 It says what was decided, why, and what an operator or maintainer should see as
 a result. Setup instructions are in [admin/README.md](../admin/README.md); the
-core API is in the [README](../README.md).
+core API is in the [guide](../README.md#documentation).
 
 It describes the code as shipped. Where that differs from the design spec
 (`docs/superpowers/specs/2026-11-11-optional-admin-ui-design.md`, kept out of
@@ -76,7 +76,7 @@ changed and why.
   dependencies.
 - **Expected behaviour:** The core crate has no axum, askama or argon2
   dependency, and no `axum` feature (a breaking change). Both crates are at
-  version 0.1.0 and move together.
+  the same version and move together.
 
 ### 1.3 Registry, cancel and pause are in core and always on
 
@@ -254,7 +254,7 @@ changed and why.
   rather than writing a second copy.
 - **Why:** Two copies of the same semantics drift apart.
 - **Expected behaviour:** Core semantics (cancel, bulk, pause, registry, upgrade
-  order) are in the README; UI setup is in `admin/README.md`; the reasoning and
+  order) are in the core guide (`docs/guide/`); UI setup is in `admin/README.md`; the reasoning and
   expected behaviour are here. Each links to the others instead of repeating
   them.
 

@@ -21,15 +21,15 @@ crate:
 
 ```toml
 [dependencies]
-pg_task_scheduler = { git = "https://github.com/StaringSkyward/pg_task_scheduler", tag = "v0.1.0" }
-pg_task_scheduler_admin = { git = "https://github.com/StaringSkyward/pg_task_scheduler", tag = "v0.1.0" }
+pg_task_scheduler = { git = "https://github.com/StaringSkyward/pg_task_scheduler", tag = "v0.1.1" }
+pg_task_scheduler_admin = { git = "https://github.com/StaringSkyward/pg_task_scheduler", tag = "v0.1.1" }
 ```
 
 Feedback on whether it is useful, and what it should do, is welcome in
 [GitHub issues](https://github.com/StaringSkyward/pg_task_scheduler/issues).
 
 The UI reads the queue tables directly, so it needs migration `0003` (see the
-core README's [Database Schema](https://github.com/StaringSkyward/pg_task_scheduler#database-schema)) and workers from the same
+core crate's [Database Schema](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/docs/guide/DatabaseSchema.md)) and workers from the same
 `pg_task_scheduler` version.
 
 ## Two ways to run it
@@ -87,7 +87,7 @@ The `pg-task-admin` binary serves the same router with its own pool. It needs
 only database credentials, not your application's code.
 
 ```sh
-cargo install --locked --git https://github.com/StaringSkyward/pg_task_scheduler --tag v0.1.0 pg_task_scheduler_admin
+cargo install --locked --git https://github.com/StaringSkyward/pg_task_scheduler --tag v0.1.1 pg_task_scheduler_admin
 pg-task-admin hash-password <<< 'secret' # prints an argon2id PHC string
 pg-task-admin --config admin.toml        # runs the server
 ```
@@ -281,7 +281,7 @@ GRANT SELECT, INSERT, DELETE ON public.scheduler_job_pauses TO task_admin;
 Run it as the role that owns the queue tables, or as a superuser. Every name carries
 its schema, so your session's `search_path` does not matter.
 
-If the queue has [a schema of its own](../README.md#database-roles), replace `public`
+If the queue has [a schema of its own](https://github.com/StaringSkyward/pg_task_scheduler/blob/main/docs/guide/DatabaseRoles.md), replace `public`
 with its name everywhere in the recipe. The server's own SQL names no schema, so the
 role must also find the tables at login:
 
