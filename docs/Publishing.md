@@ -33,26 +33,27 @@ it was a judgement call made during the work, open to change.
   its value and features. A published version cannot be deleted, only yanked,
   and it would make the crate's API a semver commitment.
 - **Expected behaviour:**
-  - Both READMEs say the crate is on GitHub but not published, pending user
-    feedback, and invite that feedback in GitHub issues.
+  - The admin README and the core guide's [Admin UI](guide/Operations.md#admin-ui)
+    section say the crate is on GitHub but not published, pending user feedback,
+    and invite that feedback in GitHub issues.
   - Embedding it means taking both crates from the same git tag. That resolves
     to one copy of the core crate; this was checked with `cargo tree` against a
     local git URL. Taking the core crate from crates.io and the admin crate from
     git builds two copies of the core crate.
   - The standalone server installs with
-    `cargo install --locked --git https://github.com/StaringSkyward/pg_task_scheduler --tag v0.1.0 pg_task_scheduler_admin`.
+    `cargo install --locked --git https://github.com/StaringSkyward/pg_task_scheduler --tag v0.1.1 pg_task_scheduler_admin`.
   - `cargo publish -p pg_task_scheduler_admin` refuses to run.
 
 ### 3. Packages contain only what a user builds or reads
 
 - **Source:** call.
 - **Decision:** Each crate has an `include` list:
-  - core: `src`, `migrations`, `README.md` and `LICENSE`;
+  - core: `src`, `migrations`, `docs/guide`, `README.md` and `LICENSE`;
   - admin, ready for when it is published: `src`, `assets`, `templates`,
     `README.md` and `LICENSE`. The admin crate's `LICENSE` is a symlink to the
     root one.
 
-  Tests, `docs/`, CI config, compose files, the justfiles and
+  Tests, the rest of `docs/`, CI config, compose files, the justfiles and
   `rust-toolchain.toml` stay in the repository.
 - **Why:** The integration tests need a database, and the rest is tooling for
   this repository.
@@ -64,7 +65,8 @@ it was a judgement call made during the work, open to change.
 - **Source:** call.
 - **Decision:** Links from either README to other files in the repository use
   `https://github.com/StaringSkyward/pg_task_scheduler/blob/main/...`. The
-  migrations link points at the release tag (`tree/v0.1.0/migrations`).
+  guide's pages are not a crate front page, so they use relative links, except that
+  the migrations link points at the release tag (`tree/v0.1.1/migrations`).
 - **Why:** Each README is also its crate's front page on docs.rs, through
   `#![doc = include_str!("../README.md")]`. docs.rs cannot resolve relative
   links to files outside the crate.
@@ -185,8 +187,8 @@ it was a judgement call made during the work, open to change.
   - Once `0.1.0` is published, `0001`–`0003` are never edited again. Each later
     schema change is a new numbered migration. A patch release can ship one only
     if the crate also works without it, such as an index.
-  - A release with upgrade steps adds them to the README's
-    [Upgrading](../README.md#upgrading) section, which is packaged with the crate.
+  - A release with upgrade steps adds them to [Upgrading](guide/Upgrading.md), which is
+    packaged with the crate.
 - **Why:** `cargo update` installs a patch release without asking. A patch that
   broke the build, or needed a migration nobody had applied, would break a
   working deployment.
@@ -195,6 +197,26 @@ it was a judgement call made during the work, open to change.
   upgrades by applying the migrations after its last one, then deploying.
   Editing migrations in place, as reviews 01 to 2026-11-30 did, ends with this
   release.
+
+### 14. The README is short, and the guide is in `docs/guide/`
+
+- **Source:** user, for what the README keeps and for moving the rest into files of their
+  own; call, for the rest of this entry.
+- **Decision:**
+  - Users said the README was too big. It keeps the introduction, Install, Feature Flags
+    and Guarantees, then links to one page per former section.
+  - The pages have a directory of their own, apart from the design and decision records in
+    `docs/`, and are packaged with the crate. `docs/Tests.md` is not one of them: it is
+    about running tests that the package does not contain.
+  - The text moved as it was. Only headings, links, version numbers and phrases such as
+    "this section" changed.
+- **Trade-off:** the crate's front page on crates.io and docs.rs no longer has a code
+  sample, and links to the guide on `main` (§4). The guide for an exact version is in its
+  package and at its tag.
+- **Expected behaviour:** the checks followed the text. The guide's Rust samples are still
+  doctests, `tests/role_grants.rs` runs the SQL in `DatabaseRoles.md` and `Worker.md`, and
+  CI's consumer builds from the README's Install block and the guide's samples. A build
+  does not need `docs/`.
 
 ## Release steps
 
@@ -207,37 +229,39 @@ can be yanked but not replaced.
    ```sh
    rm -rf target/package
    cargo +1.88 package -p pg_task_scheduler --locked
-   tar -tzf target/package/pg_task_scheduler-0.1.0.crate
-   tar -xzOf target/package/pg_task_scheduler-0.1.0.crate \
-     pg_task_scheduler-0.1.0/Cargo.lock | cargo audit --file -
-   sha256sum target/package/pg_task_scheduler-0.1.0.crate
+   tar -tzf target/package/pg_task_scheduler-0.1.1.crate
+   tar -xzOf target/package/pg_task_scheduler-0.1.1.crate \
+     pg_task_scheduler-0.1.1/Cargo.lock | cargo audit --file -
+   sha256sum target/package/pg_task_scheduler-0.1.1.crate
    ```
 
-   The list must hold `src`, `migrations`, `README.md` and `LICENSE` (§3). Record
+   The list must hold `src`, `migrations`, `docs/guide`, `README.md` and `LICENSE` (§3). Record
    the commit and the checksum.
 2. Run `.github/consumer/run.sh` against each supported PostgreSQL version. It
    refuses a checkout with uncommitted files, and an archive whose version or
    recorded commit is not the one checked out. It then builds a lockfile-free
    consumer from the unpacked archive on Rust 1.88, using exactly the README's
-   Install dependencies and verbatim samples, and runs its task to `done`. Also
+   Install dependencies and the guide's verbatim samples, and runs its task to `done`. Also
    require CI's `consumer` (PostgreSQL 14 and 18), `audit`, `msrv` and `test`
    jobs to pass on the release commit.
 3. Run `cargo +1.88 publish --dry-run --locked -p pg_task_scheduler`, then take the
    checksum again. It must be step 1's: the dry run rebuilds the archive, and another
    Cargo version writes the same files with different tar headers.
-4. Tag the release and push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
-   The README's migrations link and both READMEs' git instructions for the
-   admin crate point at it. Open that migrations link before going on: the
-   published README cannot be corrected without a new release.
+4. Tag the release and push the tag: `git tag v0.1.1 && git push origin v0.1.1`.
+   The migrations link in `docs/guide/DatabaseSchema.md`, and the git instructions for the
+   admin crate in `docs/guide/Operations.md` and `admin/README.md`, point at it. Open that
+   migrations link before going on: the packaged guide cannot be corrected without a new
+   release.
 5. Publish it: `cargo +1.88 publish --locked -p pg_task_scheduler`. Then add the
-   published version to a fresh project from crates.io and run the README's
+   published version to a fresh project from crates.io and run the guide's
    Enqueue and Worker samples once.
 6. For the next release, first decide patch or minor by §13, then bump:
    - both crates' `version`;
    - the admin crate's `pg_task_scheduler` dependency version;
-   - every `v0.1.0` in `README.md` and `admin/README.md`.
+   - every tag (such as `v0.1.1`) in `docs/guide/`, `admin/README.md` and this file.
 
 To publish the admin crate later:
 1. Remove `publish = false` from `admin/Cargo.toml`.
-2. Switch both READMEs' git instructions to crates.io ones.
+2. Switch the git instructions in `docs/guide/Operations.md` and `admin/README.md` to
+   crates.io ones.
 3. Publish it after the core crate.

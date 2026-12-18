@@ -3,6 +3,15 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+// The guide's Rust samples are doctests. Only then: a build must not need `docs/`. One item per
+// page, so that a failure names the right file and line.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/guide/Enqueue.md")]
+mod guide_enqueue {}
+#[cfg(doctest)]
+#[doc = include_str!("../docs/guide/Worker.md")]
+mod guide_worker {}
+
 // The isolation-level rustdoc line each direct store entry point shares. Defined before the
 // modules so `queue`, `jobs` and `store` all see it.
 macro_rules! isolation_doc {

@@ -187,7 +187,7 @@ practice:
 - **Migrations through Postgres's init hook.** `compose.yml` mounts the SQL files
   into `/docker-entrypoint-initdb.d/`. That runs once, on an empty volume. Real
   applications apply them with their own migration tool. See
-  [Database Schema](../README.md#database-schema).
+  [Database Schema](../docs/guide/DatabaseSchema.md).
 - **No TLS.** The admin UI uses basic auth over plain HTTP, so the port is bound
   to `127.0.0.1`. See [TLS](../admin/README.md#tls).
 - **A superuser database role.** Real deployments give the admin UI its own

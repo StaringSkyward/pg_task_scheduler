@@ -13,7 +13,7 @@ if [[ "$DATABASE_URL" == *"?"* ]]; then
     exit 1
 fi
 
-# The README and the consumer come from this checkout, so it must match the commit too.
+# The docs and the consumer come from this checkout, so it must match the commit too.
 if [[ -n "$(git status --porcelain)" ]]; then
     echo "the checkout has uncommitted or untracked files; test a clean release commit" >&2
     exit 1
@@ -42,7 +42,7 @@ echo "testing $archive from commit $commit"
 tar -xzf "$archive" -C "$work"
 packaged="$work/pg_task_scheduler-$version"
 consumer="$work/consumer"
-python3 .github/consumer/extract.py README.md "$consumer" "$packaged"
+python3 .github/consumer/extract.py . "$consumer" "$packaged"
 cp .github/consumer/main.rs "$consumer/src/main.rs"
 if [[ -e "$consumer/Cargo.lock" ]]; then
     echo "consumer must start without a lockfile" >&2

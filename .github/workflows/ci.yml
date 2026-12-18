@@ -35,7 +35,7 @@ jobs:
         run: cargo +1.88 check --workspace --all-features --locked
 
   # A custom pool's author builds the docs without the pool features, so both must be clean, and
-  # the README's examples must compile whichever pool is chosen.
+  # the guide's examples must compile whichever pool is chosen.
   docs:
     runs-on: ubuntu-latest
     env:
@@ -46,9 +46,9 @@ jobs:
         run: cargo doc -p pg_task_scheduler --no-default-features --no-deps --locked
       - name: Core docs with all features
         run: cargo doc -p pg_task_scheduler --all-features --no-deps --locked
-      - name: README examples without a pool feature
+      - name: Guide examples without a pool feature
         run: cargo test -p pg_task_scheduler --doc --locked --no-default-features
-      - name: README examples with bb8 only
+      - name: Guide examples with bb8 only
         run: cargo test -p pg_task_scheduler --doc --locked --no-default-features --features bb8
 
   audit:
@@ -94,7 +94,7 @@ jobs:
         run: |
           rm -rf target/package
           cargo +1.88 package -p pg_task_scheduler --locked
-      - name: Build and run the README consumer
+      - name: Build and run the docs consumer
         run: bash .github/consumer/run.sh
 
   test:

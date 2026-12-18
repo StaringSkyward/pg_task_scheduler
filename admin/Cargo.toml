@@ -1,6 +1,6 @@
 [package]
 name = "pg_task_scheduler_admin"
-version = "0.1.0"
+version = "0.1.1"
 # Held back from crates.io pending user feedback; see docs/Publishing.md.
 publish = false
 description = "Admin UI and JSON API for pg_task_scheduler: an axum router or a standalone server"
@@ -27,7 +27,7 @@ deadpool = ["pg_task_scheduler/deadpool", "diesel-async/deadpool"]
 cron = ["pg_task_scheduler/cron"]
 
 [dependencies]
-pg_task_scheduler = { path = "..", version = "0.1.0", default-features = false }
+pg_task_scheduler = { path = "..", version = "0.1.1", default-features = false }
 argon2 = "0.6.0"
 askama = "0.12.1"
 axum = "0.7"
